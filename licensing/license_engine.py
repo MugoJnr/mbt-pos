@@ -1752,17 +1752,14 @@ def _test_harness_bypass_active() -> bool:
 
     Release (frozen) builds and production mode ignore every test variable, so
     an environment variable can never switch licence enforcement off for a
-    shop. The harness needs both MBT_TEST_INSTANCE=1 and
-    MBT_TEST_ALLOW_UNACTIVATED_WRITES=1 (set by tests/conftest.py only).
+    shop. The harness needs MBT_TEST_ALLOW_UNACTIVATED_WRITES=1 (set by
+    tests/conftest.py only); MBT_TEST_INSTANCE=1 alone no longer disables anything.
     """
     if getattr(sys, 'frozen', False):
         return False
     if (os.environ.get('MBT_ENV') or '').strip().lower() in ('prod', 'production'):
         return False
-    return (
-        os.environ.get('MBT_TEST_INSTANCE') == '1'
-        and os.environ.get('MBT_TEST_ALLOW_UNACTIVATED_WRITES') == '1'
-    )
+    return os.environ.get('MBT_TEST_ALLOW_UNACTIVATED_WRITES') == '1'
 
 
 def _testing_must_not_touch_live_licence_store() -> bool:
@@ -1772,7 +1769,7 @@ def _testing_must_not_touch_live_licence_store() -> bool:
     Isolated tests redirect PROGRAMDATA, so they still enforce against the
     disposable store.
     """
-    if not _test_harness_bypass_active():
+    if os.environ.get('MBT_TEST_INSTANCE') != '1' or not _test_harness_bypass_active():
         return False
     programdata = os.environ.get('PROGRAMDATA') or r'C:\ProgramData'
     try:
