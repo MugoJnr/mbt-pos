@@ -188,15 +188,24 @@ def _security_headers(response):
     response.headers['Permissions-Policy'] = (
         'camera=(), microphone=(), geolocation=(), payment=()'
     )
-    response.headers['Content-Security-Policy'] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; "
-        "img-src 'self' data: https:; "
-        "connect-src 'self' https://*.supabase.co; "
-        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    )
+    # A handler that sets its own (stricter) CSP, e.g. the generated report
+    # pages, keeps it. API responses never need to run scripts (MBT-014).
+    if response.headers.get('Content-Security-Policy'):
+        pass
+    elif request.path.startswith('/api/'):
+        response.headers['Content-Security-Policy'] = (
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
+    else:
+        response.headers['Content-Security-Policy'] = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; "
+            "img-src 'self' data: https:; "
+            "connect-src 'self' https://*.supabase.co; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        )
     if request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https':
         response.headers['Strict-Transport-Security'] = (
             'max-age=63072000; includeSubDomains; preload'

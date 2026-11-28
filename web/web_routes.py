@@ -4794,6 +4794,11 @@ def html_report():
             return jsonify({'error': 'Forbidden'}), 403
 
         rdate = request.args.get('date', str(date.today()))
+        try:
+            # MBT-014: the date is echoed into the report; accept real dates only.
+            rdate = date.fromisoformat(str(rdate).strip()).isoformat()
+        except ValueError:
+            return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
         db    = _get_db()
 
         # ── Gather data ────────────────────────────────────────────────────
@@ -4847,9 +4852,24 @@ def html_report():
         address  = cfg.get('shop_address', '')
 
         # ── Build HTML ─────────────────────────────────────────────────────
-        top_json    = _json.dumps(top)
-        hourly_json = _json.dumps(hourly)
-        pay_json    = _json.dumps(by_pay)
+        import secrets as _secrets
+        from html import escape as _esc
+
+        def _js(value) -> str:
+            """JSON safe inside <script>: no '</script>', '<!--' or line-separator breakouts."""
+            return (_json.dumps(value)
+                    .replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+                    .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029'))
+
+        nonce       = _secrets.token_urlsafe(16)
+        top_json    = _js(top)
+        hourly_json = _js(hourly)
+        pay_json    = _js(by_pay)
+        currency_js = _js(str(currency))
+        # Every database-sourced string is HTML-escaped before it reaches markup.
+        shop_h, rdate_h = _esc(str(shop)), _esc(str(rdate))
+        address_h, phone_h = _esc(str(address)), _esc(str(phone))
+        currency_h = _esc(str(currency))
 
         rev   = float(summary.get('rev', 0))
         cnt   = int(summary.get('cnt', 0))
@@ -4858,9 +4878,9 @@ def html_report():
         avg   = round(rev / cnt, 2) if cnt > 0 else 0
 
         low_rows = ''.join(
-            f'<tr><td>{r["name"]}</td>'
-            f'<td style="color:#ef4444;font-weight:700">{r["stock"]} {r.get("unit","pcs")}</td>'
-            f'<td style="color:#9ca3af">min {r["min_stock"]}</td></tr>'
+            f'<tr><td>{_esc(str(r["name"]))}</td>'
+            f'<td style="color:#ef4444;font-weight:700">{_esc(str(r["stock"]))} {_esc(str(r.get("unit") or "pcs"))}</td>'
+            f'<td style="color:#9ca3af">min {_esc(str(r["min_stock"]))}</td></tr>'
             for r in low_stock
         ) or '<tr><td colspan="3" style="color:#10b981">All stock levels OK ✓</td></tr>'
 
@@ -4869,8 +4889,9 @@ def html_report():
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sales Report — {shop} — {rdate}</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{nonce}' https://cdnjs.cloudflare.com; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Sales Report — {shop_h} — {rdate_h}</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js" integrity="sha512-SIMGYRUjwY8+gKg7nn9EItdD8LCADSDfJNutF9TPrvEo86sQmFMh6MyralfIyhADlajSxqc7G0gs7+MwWF/ogQ==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
 body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
@@ -4906,17 +4927,17 @@ tr:hover td{{background:#263247}}
 <body>
 <div class="container">
   <div class="header">
-    <div class="shop-name">{shop}</div>
-    {"<div class='shop-meta'>" + address + "</div>" if address else ""}
-    {"<div class='shop-meta'>" + phone + "</div>" if phone else ""}
-    <div class="report-date">Daily Sales Report &nbsp;·&nbsp; {rdate} &nbsp;·&nbsp;
+    <div class="shop-name">{shop_h}</div>
+    {"<div class='shop-meta'>" + address_h + "</div>" if address else ""}
+    {"<div class='shop-meta'>" + phone_h + "</div>" if phone else ""}
+    <div class="report-date">Daily Sales Report &nbsp;·&nbsp; {rdate_h} &nbsp;·&nbsp;
       Generated {datetime.now().strftime("%Y-%m-%d %H:%M")}</div>
   </div>
 
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Total Revenue</div>
-      <div class="kpi-value" style="font-size:20px">{currency} {rev:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px">{currency_h} {rev:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Transactions</div>
@@ -4924,15 +4945,15 @@ tr:hover td{{background:#263247}}
     </div>
     <div class="kpi">
       <div class="kpi-label">Avg Transaction</div>
-      <div class="kpi-value" style="font-size:20px">{currency} {avg:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px">{currency_h} {avg:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Discounts Given</div>
-      <div class="kpi-value" style="font-size:20px;color:#f59e0b">{currency} {disc:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px;color:#f59e0b">{currency_h} {disc:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Tax Collected</div>
-      <div class="kpi-value" style="font-size:20px">{currency} {tax:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px">{currency_h} {tax:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Low Stock Items</div>
@@ -4956,7 +4977,7 @@ tr:hover td{{background:#263247}}
     <table>
       <thead><tr><th>Product</th><th>Units Sold</th><th>Revenue</th></tr></thead>
       <tbody>
-        {"".join(f'<tr><td>{p["product_name"]}</td><td>{float(p["qty"]):g}</td><td>{currency} {float(p["revenue"]):,.2f}</td></tr>' for p in top)
+        {"".join(f'<tr><td>{_esc(str(p["product_name"]))}</td><td>{float(p["qty"]):g}</td><td>{currency_h} {float(p["revenue"]):,.2f}</td></tr>' for p in top)
          or "<tr><td colspan='3' style='color:#64748b'>No sales today</td></tr>"}
       </tbody>
     </table>
@@ -4974,10 +4995,10 @@ tr:hover td{{background:#263247}}
     MBT POS &nbsp;·&nbsp; MugoByte Technologies &nbsp;·&nbsp; mugobyte.com
   </div>
 </div>
-<script>
+<script nonce="{nonce}">
 const hourly = {hourly_json};
 const payData = {pay_json};
-const currency = "{currency}";
+const currency = {currency_js};
 
 new Chart(document.getElementById('hourlyChart'), {{
   type: 'bar',
@@ -5026,6 +5047,11 @@ new Chart(document.getElementById('payChart'), {{
             html,
             mimetype='text/html',
             headers={
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': (
+                    f"default-src 'none'; script-src 'nonce-{nonce}' https://cdnjs.cloudflare.com; "
+                    "style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+                ),
                 'Content-Disposition':
                     f'attachment; filename="MBT_Report_{rdate}.html"'
             }
@@ -7011,14 +7037,22 @@ def reports_export():
         sales = bundle['sales']
 
         if fmt == 'html':
+            # MBT-014: this page is served inline on the app origin, so every
+            # database- or request-derived value is HTML-escaped and scripts
+            # are limited to one nonced block by CSP.
+            import secrets as _secrets
+            from html import escape as _e
+            _nonce = _secrets.token_urlsafe(16)
+            shop_h, cur_h, period_h, filt_h, who_h = (
+                _e(str(shop)), _e(str(cur)), _e(str(period)), _e(str(filt_desc)), _e(str(who)))
             rows_html = ''.join(
-                f"<tr><td>{s.get('receipt_number')}</td><td>{(s.get('created_at') or '')[:16]}</td>"
-                f"<td>{s.get('cashier_name') or ''}</td><td>{s.get('payment_method') or ''}</td>"
-                f"<td style='text-align:right'>{cur} {float(s.get('total') or 0):,.2f}</td></tr>"
+                f"<tr><td>{_e(str(s.get('receipt_number') or ''))}</td><td>{_e((s.get('created_at') or '')[:16])}</td>"
+                f"<td>{_e(str(s.get('cashier_name') or ''))}</td><td>{_e(str(s.get('payment_method') or ''))}</td>"
+                f"<td style='text-align:right'>{cur_h} {float(s.get('total') or 0):,.2f}</td></tr>"
                 for s in sales[:2000]
             )
             html = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>Sales Report — {shop}</title>
+<title>Sales Report — {shop_h}</title>
 <style>
 body{{font-family:Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px}}
 h1{{color:#f8fafc}} table{{width:100%;border-collapse:collapse;margin-top:16px}}
@@ -7027,23 +7061,30 @@ th{{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase}}
 .kpi{{display:inline-block;margin:8px 16px 8px 0}} .kpi b{{display:block;font-size:20px;color:#fbbf24}}
 @media print{{body{{background:#fff;color:#111}} th,td{{border-color:#ccc}}}}
 </style></head><body>
-<h1>{shop}</h1>
+<h1>{shop_h}</h1>
 <div style="margin:12px 0;padding:10px 12px;border:1px solid #b45309;background:#451a03;color:#fde68a">
 This printout is not encrypted. Anyone who can see the paper or this page can read it.
 Sale value is not the same as money collected. Credit is not cash.
 </div>
-<div>Sales Report · {period} · {filt_desc}</div>
-<div class="kpi"><span>Revenue</span><b>{cur} {summary['total_revenue']:,.2f}</b></div>
+<div>Sales Report · {period_h} · {filt_h}</div>
+<div class="kpi"><span>Revenue</span><b>{cur_h} {summary['total_revenue']:,.2f}</b></div>
 <div class="kpi"><span>Transactions</span><b>{summary['total_transactions']}</b></div>
-<div class="kpi"><span>Avg</span><b>{cur} {summary['avg_transaction']:,.2f}</b></div>
+<div class="kpi"><span>Avg</span><b>{cur_h} {summary['avg_transaction']:,.2f}</b></div>
 <table><thead><tr><th>Receipt</th><th>When</th><th>Cashier</th><th>Pay</th><th>Total</th></tr></thead>
 <tbody>{rows_html or '<tr><td colspan=5>No sales</td></tr>'}</tbody></table>
-<p style="margin-top:24px;font-size:12px;opacity:.6">MBT POS · Generated {datetime.now().isoformat(timespec='seconds')} · {who}</p>
-<script>window.onload=function(){{if(location.search.indexOf('print=1')>=0)window.print()}}</script>
+<p style="margin-top:24px;font-size:12px;opacity:.6">MBT POS · Generated {datetime.now().isoformat(timespec='seconds')} · {who_h}</p>
+<script nonce="{_nonce}">window.onload=function(){{if(location.search.indexOf('print=1')>=0)window.print()}}</script>
 </body></html>"""
             return Response(
                 html, mimetype='text/html',
-                headers={'Content-Disposition': f'inline; filename="MBT_Report_{stamp}.html"'},
+                headers={
+                    'Content-Disposition': f'inline; filename="MBT_Report_{stamp}.html"',
+                    'Content-Security-Policy': (
+                        f"default-src 'none'; script-src 'nonce-{_nonce}'; "
+                        "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+                    ),
+                    'X-Content-Type-Options': 'nosniff',
+                },
             )
 
         if fmt == 'csv':
