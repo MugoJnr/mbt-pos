@@ -1844,6 +1844,9 @@ def cloud_security_events():
             from backend.cloud.platform_service import service_select
             from urllib.parse import quote
             org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+            if not org_id and not _is_platform_admin():
+                # MBT-004: no organisation => no rows, never an unfiltered service-role query.
+                return jsonify({'audit_logs': [], 'license_history': [], 'org_id': ''})
             q = 'select=*&order=created_at.desc&limit=100'
             if org_id:
                 q = f'org_id=eq.{quote(org_id, safe="")}&{q}'
@@ -1938,8 +1941,12 @@ def cloud_reports_history():
     from backend.app import token_required
     @token_required
     def _inner():
-        org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+        org_id = ''
         try:
+            org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+            if not org_id and not _is_platform_admin():
+                # MBT-004: no organisation => no rows, never an unfiltered service-role query.
+                return jsonify({'reports': [], 'org_id': ''})
             from backend.cloud.platform_service import service_select
             from urllib.parse import quote
             q = 'select=*&order=created_at.desc&limit=100'
@@ -1947,6 +1954,8 @@ def cloud_reports_history():
                 q = f'org_id=eq.{quote(org_id, safe="")}&{q}'
             rows = service_select('reports', q) or []
             return jsonify({'reports': rows, 'org_id': org_id})
+        except PermissionError as e:
+            return _cloud_exception(e)
         except Exception as e:
             return jsonify({'reports': [], 'org_id': org_id, 'error': str(e)})
     return _inner()
@@ -2567,8 +2576,12 @@ def cloud_v1_notifications():
     from backend.app import token_required
     @token_required
     def _inner():
-        org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+        org_id = ''
         try:
+            org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+            if not org_id and not _is_platform_admin():
+                # MBT-004: no organisation => no rows, never an unfiltered service-role query.
+                return jsonify({'notifications': [], 'unread': 0})
             from backend.cloud.platform_service import service_select
             from urllib.parse import quote
             q = 'select=*&order=created_at.desc&limit=100'
