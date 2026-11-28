@@ -367,6 +367,33 @@ def has_permission(user: dict, action: str) -> bool:
     return action in effective_actions(user)
 
 
+def customer_write_denial(user: dict, data: dict, *, creating: bool) -> str:
+    """Why this account may not write this customer, or '' when allowed (MBT-003).
+
+    Creating a customer (name/phone etc.) needs debt.create or
+    debt.customer_manage. Anything that changes the credit limit, the active
+    flag, or an existing customer needs debt.customer_manage.
+    """
+    data = data if isinstance(data, dict) else {}
+    manage = has_permission(user, 'debt.customer_manage')
+    if creating:
+        if not (manage or has_permission(user, 'debt.create')):
+            return 'Your account cannot add customers.'
+        limit = data.get('credit_limit')
+        try:
+            wants_limit = limit not in (None, '') and float(limit) != 0
+        except (TypeError, ValueError):
+            wants_limit = True
+        if wants_limit and not manage:
+            return 'Your account cannot set a customer credit limit.'
+        return ''
+    if not manage:
+        if 'credit_limit' in data:
+            return 'Your account cannot change a customer credit limit.'
+        return 'Your account cannot edit customers.'
+    return ''
+
+
 def sees_management_figures(user: dict) -> bool:
     return has_permission(user, 'reports.view_all') or has_permission(user, 'accounting.view')
 

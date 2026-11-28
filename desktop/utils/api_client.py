@@ -8271,7 +8271,23 @@ class APIClient:
         finally:
             db.close()
 
+    def _customer_write_denied(self, data: dict, *, creating: bool):
+        """Domain-layer customer permission (MBT-003). Unknown/blank roles are
+        refused like create_product; known roles follow security.py."""
+        from desktop.utils.security import client_actor, customer_write_denial
+        role = (self._role or '').lower()
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known:
+            return {'error': 'Your account cannot change customers.', 'status': 403}
+        message = customer_write_denial(client_actor(self), data, creating=creating)
+        if message:
+            return {'error': message, 'status': 403}
+        return None
+
     def create_customer(self, data: dict) -> dict:
+        denied = self._customer_write_denied(data, creating=True)
+        if denied:
+            return denied
         db = _db()
         try:
             name = (data.get('name') or '').strip()
@@ -8329,6 +8345,9 @@ class APIClient:
             db.close()
 
     def update_customer(self, cid: int, data: dict) -> dict:
+        denied = self._customer_write_denied(data, creating=False)
+        if denied:
+            return denied
         db = _db()
         try:
             fields, values = [], []

@@ -2941,12 +2941,24 @@ def list_customers():
     return _inner()
 
 
+def _customer_write_denied(data, *, creating: bool):
+    """403 response when the signed-in account may not write this customer (MBT-003)."""
+    from desktop.utils.security import customer_write_denial
+    message = customer_write_denial(getattr(g, 'current_user', None) or {}, data or {}, creating=creating)
+    if message:
+        return jsonify({'error': message}), 403
+    return None
+
+
 @web.route('/api/customers', methods=['POST'])
 def create_customer():
     from backend.app import token_required
     @token_required
     def _inner():
         data = request.json or {}
+        denied = _customer_write_denied(data, creating=True)
+        if denied:
+            return denied
         if not data.get('name', '').strip():
             return jsonify({'error': 'Name is required'}), 400
         db = _get_db()
@@ -2972,6 +2984,9 @@ def update_customer(cid):
     @token_required
     def _inner():
         data = request.json or {}
+        denied = _customer_write_denied(data, creating=False)
+        if denied:
+            return denied
         db   = _get_db()
         fields, values = [], []
         for f in ('name','phone','email','address','credit_limit','notes','is_active'):
@@ -3229,10 +3244,17 @@ def list_debt_payments():
     from backend.app import token_required
     @token_required
     def _inner():
+        own = _perm('debt.view_own') and not _perm('debt.view')
+        if not _perm('debt.view') and not own:
+            return jsonify({'error': 'Forbidden'}), 403
         db    = _get_db()
         start = request.args.get('start','')
         end   = request.args.get('end','')
         clauses, params = [], []
+        if own:
+            # A cashier sees only invoices they raised or payments they collected.
+            clauses.append("(di.cashier_id=? OR dp.cashier_id=?)")
+            params.extend([g.current_user.get('id')] * 2)
         if start: clauses.append("date(dp.created_at)>=?"); params.append(start)
         if end:   clauses.append("date(dp.created_at)<=?"); params.append(end)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""

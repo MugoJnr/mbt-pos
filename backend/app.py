@@ -934,6 +934,19 @@ def token_required(f):
                         'is_active': 1,
                     }
                     g.auth_provider = 'supabase'
+                    # MBT-003: a valid platform login is not membership of THIS
+                    # shop. Shop-local data routes admit only the organisation
+                    # linked to this shop (or a server-controlled platform
+                    # admin); Portal-style routes do their own org checks.
+                    from backend.cloud_authz import (
+                        path_is_cloud_scoped, supabase_user_belongs_to_shop,
+                    )
+                    if not path_is_cloud_scoped(request.path) and not supabase_user_belongs_to_shop(
+                        str(g.current_user.get('id') or ''), g.current_user.get('role') or '',
+                    ):
+                        g.current_user = None
+                        g.auth_provider = ''
+                        return jsonify({'error': 'This account does not belong to this shop.'}), 403
                     return f(*args, **kwargs)
         except Exception as e:
             logger.debug('Supabase token check: %s', e)
