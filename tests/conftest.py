@@ -31,6 +31,13 @@ for package in ("backend", "desktop", "licensing", "printing", "diagnostics"):
         del sys.modules[package]
 
 
+# Source-tree test harness only (ignored by frozen release builds, see
+# licensing.license_engine._test_harness_bypass_active). Fixtures that build
+# a disposable shop without installing a licence rely on this. Security tests
+# that exercise the real fail-closed gate remove it with monkeypatch.delenv.
+os.environ.setdefault("MBT_TEST_ALLOW_UNACTIVATED_WRITES", "1")
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Bypass the known PyQt5 Windows interpreter-finalizer access violation.
 

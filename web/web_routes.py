@@ -637,6 +637,9 @@ def cloud_auth_forgot():
 
 def _recovery_test_developer() -> bool:
     """Loopback test session. Production never sets MBT_TEST_INSTANCE."""
+    import sys as _sys
+    if getattr(_sys, 'frozen', False):
+        return False  # release builds never honour test-auth variables
     if os.environ.get('MBT_TEST_INSTANCE') != '1':
         return False
     if os.environ.get('MBT_RECOVERY_TEST_AUTH') != '1':

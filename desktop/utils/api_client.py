@@ -1264,8 +1264,12 @@ def _license_write_block():
         reason = protected_write_block_reason()
     except Exception:
         logger.warning('License write gate failed', exc_info=True)
-        if os.environ.get('MBT_TEST_INSTANCE') == '1':
-            return None
+        try:
+            from licensing.license_engine import _test_harness_bypass_active
+            if _test_harness_bypass_active():
+                return None
+        except Exception:
+            pass
         reason = (
             'License could not be verified. Shop changes are blocked until the licence is valid.'
         )

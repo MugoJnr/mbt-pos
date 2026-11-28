@@ -1735,6 +1735,10 @@ class LicenseEngine:
 # A commercial read-only or export-after-expiry mode is not defined in this
 # codebase. Expired and otherwise invalid licences block shop mutations.
 # Existing rows and the licence record stay where they are.
+UNACTIVATED_SHOP_WRITE_MESSAGE = (
+    "This computer is not activated. Shop changes are blocked until a valid licence "
+    "is activated from the license screen. Your shop data is unchanged."
+)
 EXPIRED_SHOP_WRITE_MESSAGE = (
     "License expired. New sales, inventory changes, and other shop updates are blocked. "
     "Your existing shop data and licence record are unchanged. "
@@ -1743,13 +1747,32 @@ EXPIRED_SHOP_WRITE_MESSAGE = (
 _LIVE_PROGRAMDATA = os.path.normcase(r"C:\ProgramData")
 
 
+def _test_harness_bypass_active() -> bool:
+    """True only inside a source-tree test run that opted in explicitly.
+
+    Release (frozen) builds and production mode ignore every test variable, so
+    an environment variable can never switch licence enforcement off for a
+    shop. The harness needs both MBT_TEST_INSTANCE=1 and
+    MBT_TEST_ALLOW_UNACTIVATED_WRITES=1 (set by tests/conftest.py only).
+    """
+    if getattr(sys, 'frozen', False):
+        return False
+    if (os.environ.get('MBT_ENV') or '').strip().lower() in ('prod', 'production'):
+        return False
+    return (
+        os.environ.get('MBT_TEST_INSTANCE') == '1'
+        and os.environ.get('MBT_TEST_ALLOW_UNACTIVATED_WRITES') == '1'
+    )
+
+
 def _testing_must_not_touch_live_licence_store() -> bool:
     """Skip the write gate only for a test process pointed at the real store.
 
-    Production never sets MBT_TEST_INSTANCE. Isolated tests redirect
-    PROGRAMDATA, so they still enforce against the disposable store.
+    Honoured only by the source-tree test harness (never by a frozen build).
+    Isolated tests redirect PROGRAMDATA, so they still enforce against the
+    disposable store.
     """
-    if os.environ.get('MBT_TEST_INSTANCE') != '1':
+    if not _test_harness_bypass_active():
         return False
     programdata = os.environ.get('PROGRAMDATA') or r'C:\ProgramData'
     try:
@@ -1762,9 +1785,9 @@ def _testing_must_not_touch_live_licence_store() -> bool:
 def protected_write_block_reason(engine=None) -> str:
     """Empty when a shop mutation may proceed. Otherwise a message for the user.
 
-    Never-activated installs with no token are left to the startup activation
-    wall. Disposable shop tests that never install a licence keep working.
-    A token that is expired, revoked, tampered, or otherwise not valid blocks.
+    Fails CLOSED (MBT-007): no token / never activated, expired, revoked,
+    tampered, or an engine error all block. Only the source-tree test harness
+    (see _test_harness_bypass_active) may allow an unactivated store.
     """
     if engine is None and _testing_must_not_touch_live_licence_store():
         return ''
@@ -1782,7 +1805,9 @@ def protected_write_block_reason(engine=None) -> str:
         except Exception:
             has_token = bool(getattr(eng, '_license_data', None))
         if not has_token and state == STATE_UNACTIVATED:
-            return ''
+            if _test_harness_bypass_active():
+                return ''
+            return UNACTIVATED_SHOP_WRITE_MESSAGE
         if state == STATE_INACTIVE:
             return (
                 "License revoked. Shop changes are blocked. "
@@ -1799,7 +1824,7 @@ def protected_write_block_reason(engine=None) -> str:
         )
     except Exception:
         logger.warning('License write check failed', exc_info=True)
-        if created and os.environ.get('MBT_TEST_INSTANCE') == '1':
+        if created and _test_harness_bypass_active():
             return ''
         return (
             "License could not be verified. Shop changes are blocked until the licence is valid. "
