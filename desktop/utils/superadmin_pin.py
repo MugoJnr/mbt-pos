@@ -7,6 +7,7 @@ authorises only the action the caller presents. It does not change the cashier's
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 from datetime import datetime, timedelta
 
@@ -82,7 +83,7 @@ def verify_superadmin_user_pin(db, username: str, pin: str) -> dict:
             until = None
         if until and until > datetime.now():
             return {"error": "This PIN is locked. Try again later.", "locked": True}
-    if _hash(pin, row[5]) != row[4]:
+    if not hmac.compare_digest(_hash(pin, row[5]), str(row[4])):
         fails = int(row[6] or 0) + 1
         until = None
         if fails >= 5:

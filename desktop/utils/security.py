@@ -7,7 +7,7 @@ Central authority for:
   • Super-admin PIN verification
   • Action enforcement (cashier cannot touch stock, etc.)
 """
-import hashlib, os, json, logging
+import hashlib, hmac, os, sys, json, logging
 logger = logging.getLogger('security')
 
 # ── Roles ──────────────────────────────────────────────────────────────────────
@@ -470,11 +470,57 @@ def require_permission(user: dict, action: str, parent_widget=None) -> bool:
 # The PIN is hashed with PBKDF2 and stored in system_settings.
 # Default PIN is set during setup wizard. Never stored in plain text.
 
+_PIN_SCHEME = 'pbkdf2_sha256'
+_PIN_ITERATIONS = 600_000
+_LEGACY_PIN_SALT = b'MBT_POS_SUPERADMIN_SALT_2024'   # legacy only: verified, never written
+
+
+def _pin_iterations() -> int:
+    """600k in production; a source-tree test run may lower it (never a frozen build)."""
+    if (not getattr(sys, 'frozen', False)
+            and (os.environ.get('MBT_ENV') or '').strip().lower() not in ('prod', 'production')):
+        try:
+            override = int(os.environ.get('MBT_TEST_PIN_ITERATIONS') or 0)
+        except ValueError:
+            override = 0
+        if 1000 <= override < _PIN_ITERATIONS:
+            return override
+    return _PIN_ITERATIONS
+
+
 def _pin_hash(pin: str) -> str:
-    return hashlib.pbkdf2_hmac(
-        'sha256', pin.encode(),
-        b'MBT_POS_SUPERADMIN_SALT_2024', 200_000
-    ).hex()
+    """PBKDF2-SHA256 with a fresh random per-record salt (MBT-012).
+
+    Format: pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>. Two hashes of the
+    same PIN differ, so there is no global lookup table. Compare with
+    _pin_verify(), never with ==.
+    """
+    salt = os.urandom(16)
+    iterations = _pin_iterations()
+    digest = hashlib.pbkdf2_hmac('sha256', str(pin).encode(), salt, iterations)
+    return f'{_PIN_SCHEME}${iterations}${salt.hex()}${digest.hex()}'
+
+
+def _pin_is_legacy(stored: str) -> bool:
+    """True for the old static-salt 64-hex hash that should be re-hashed."""
+    return not str(stored or '').startswith(_PIN_SCHEME + '$')
+
+
+def _pin_verify(pin: str, stored: str) -> bool:
+    """Constant-time check of a PIN against a new-format or legacy stored hash."""
+    stored = str(stored or '').strip()
+    if not stored or not str(pin or ''):
+        return False
+    try:
+        if stored.startswith(_PIN_SCHEME + '$'):
+            _, iterations, salt_hex, digest_hex = stored.split('$')
+            candidate = hashlib.pbkdf2_hmac(
+                'sha256', str(pin).encode(), bytes.fromhex(salt_hex), int(iterations))
+            return hmac.compare_digest(candidate.hex(), digest_hex)
+        candidate = hashlib.pbkdf2_hmac('sha256', str(pin).encode(), _LEGACY_PIN_SALT, 200_000)
+        return hmac.compare_digest(candidate.hex(), stored)
+    except Exception:
+        return False
 
 
 def set_superadmin_pin(pin: str, api) -> bool:

@@ -26,30 +26,14 @@ except ImportError:
     _has_cors = False
 
 def hash_pw(pw):
-    """Hash new passwords with bcrypt; legacy hashes remain readable."""
-    import bcrypt
-    raw = pw.encode() if isinstance(pw, str) else pw
-    return bcrypt.hashpw(raw, bcrypt.gensalt(rounds=12)).decode()
+    """Hash new passwords with bcrypt (per-record salt); legacy hashes stay readable (MBT-012)."""
+    from desktop.utils.api_client import _hash_pw
+    return _hash_pw(pw.decode() if isinstance(pw, bytes) else pw)
 
 def check_pw(pw, h):
-    """Verify bcrypt or the legacy salt:sha256 format."""
-    import hashlib
-    h = h.decode() if isinstance(h, bytes) else h
-    pw_str = pw.decode() if isinstance(pw, bytes) else pw
-    # bcrypt hashes start with $2b$, $2a$, $2y$
-    if h.startswith(('$2b$', '$2a$', '$2y$')):
-        try:
-            import bcrypt as _bc
-            return _bc.checkpw(pw_str.encode(), h.encode())
-        except Exception:
-            return False
-    # Custom salt:sha256 format
-    parts = h.split(':', 1)
-    if len(parts) != 2:
-        return False
-    salt, stored = parts
-    actual = hashlib.sha256((salt + pw_str).encode()).hexdigest()
-    return secrets.compare_digest(actual, stored)
+    """Verify bcrypt or the legacy salt:sha256 format (constant-time)."""
+    from desktop.utils.api_client import _check_pw
+    return _check_pw(pw.decode() if isinstance(pw, bytes) else pw, h)
 
 app = Flask(__name__)
 _login_attempts = {}

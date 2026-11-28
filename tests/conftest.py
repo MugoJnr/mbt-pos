@@ -36,6 +36,11 @@ for package in ("backend", "desktop", "licensing", "printing", "diagnostics"):
 # a disposable shop without installing a licence rely on this. Security tests
 # that exercise the real fail-closed gate remove it with monkeypatch.delenv.
 os.environ.setdefault("MBT_TEST_ALLOW_UNACTIVATED_WRITES", "1")
+# Hashing cost knobs: honoured only by source-tree runs (never frozen/production),
+# so the suite does not spend minutes on bcrypt/PBKDF2 for throwaway users.
+# tests/test_authz_hardening_mbt012_hashing.py removes them to check the real cost.
+os.environ.setdefault("MBT_TEST_BCRYPT_ROUNDS", "4")
+os.environ.setdefault("MBT_TEST_PIN_ITERATIONS", "1000")
 
 
 def pytest_sessionfinish(session, exitstatus):

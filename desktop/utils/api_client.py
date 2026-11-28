@@ -11,6 +11,7 @@ import sys
 import json
 import sqlite3
 import hashlib
+import hmac
 import logging
 import secrets
 import threading
@@ -212,33 +213,73 @@ def _record_recovery_attempt(db, key: str, success: bool) -> None:
 
 
 # ── Password helpers (must match backend/app.py) ────────────────────────────────
+# MBT-012: new hashes are bcrypt (per-record random salt, cost 12). The legacy
+# `hexsalt:sha256` format is still *verified* so existing accounts keep working,
+# and is re-hashed to bcrypt on the next successful login.
+_BCRYPT_PREFIXES = ('$2b$', '$2a$', '$2y$')
+
+
+def _bcrypt_rounds() -> int:
+    """Cost factor. Only a source-tree test run may lower it (see conftest)."""
+    rounds = 12
+    if (not getattr(sys, 'frozen', False)
+            and (os.environ.get('MBT_ENV') or '').strip().lower() not in ('prod', 'production')):
+        try:
+            override = int(os.environ.get('MBT_TEST_BCRYPT_ROUNDS') or 0)
+        except ValueError:
+            override = 0
+        if 4 <= override < rounds:
+            rounds = override
+    return rounds
+
+
+def _bcrypt_input(pw) -> bytes:
+    """bcrypt reads at most 72 bytes; longer secrets are pre-hashed, not truncated."""
+    raw = pw if isinstance(pw, bytes) else str(pw).encode('utf-8')
+    if len(raw) > 72:
+        import base64
+        raw = base64.b64encode(hashlib.sha256(raw).digest())
+    return raw
+
+
+def _is_legacy_pw_hash(stored) -> bool:
+    text = stored.decode() if isinstance(stored, bytes) else str(stored or '')
+    return not text.startswith(_BCRYPT_PREFIXES)
+
+
 def _check_pw(pw: str, stored: str) -> bool:
-    """
-    Detect hash format first, then verify.
-    bcrypt hashes start with $2b$ or $2a$.
-    Our custom format is: hexsalt:sha256hex
-    """
-    if stored.startswith((b'$2b$', b'$2a$', b'$2y$')
-                         if isinstance(stored, bytes)
-                         else ('$2b$', '$2a$', '$2y$')):
+    """Verify a password against a bcrypt or legacy salt:sha256 hash (constant-time)."""
+    stored = stored.decode() if isinstance(stored, bytes) else str(stored or '')
+    if stored.startswith(_BCRYPT_PREFIXES):
         try:
             import bcrypt as _bc
-            return _bc.checkpw(pw.encode(), stored.encode()
-                               if isinstance(stored, str) else stored)
+            return _bc.checkpw(_bcrypt_input(pw), stored.encode())
         except Exception:
             return False
-    # Custom salt:sha256 format
     parts = stored.split(':', 1)
     if len(parts) != 2:
         return False
     salt, hashed = parts
-    return hashlib.sha256((salt + pw).encode()).hexdigest() == hashed
+    actual = hashlib.sha256((salt + str(pw)).encode()).hexdigest()
+    return hmac.compare_digest(actual, hashed)
 
 
 def _hash_pw(pw: str) -> str:
-    """Always use our custom salt:sha256 format for consistency."""
-    salt = os.urandom(16).hex()
-    return salt + ':' + hashlib.sha256((salt + pw).encode()).hexdigest()
+    """bcrypt with a per-record random salt (replaces single-round salted SHA-256)."""
+    import bcrypt as _bc
+    return _bc.hashpw(_bcrypt_input(pw), _bc.gensalt(rounds=_bcrypt_rounds())).decode()
+
+
+def _upgrade_pw_hash_if_legacy(db, user_id, password: str, stored) -> bool:
+    """After a successful login, re-hash a legacy password hash. Never raises."""
+    try:
+        if not _is_legacy_pw_hash(stored):
+            return False
+        db.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash_pw(password), user_id))
+        return True
+    except Exception:
+        logger.warning('password hash upgrade skipped', exc_info=True)
+        return False
 
 
 # ── Database connection ─────────────────────────────────────────────────────────
@@ -1470,6 +1511,7 @@ class APIClient:
                 _LOGIN_ATTEMPTS.pop(key, None)
                 _lockout_save_to_db(db, dict(_LOGIN_ATTEMPTS))
 
+            _upgrade_pw_hash_if_legacy(db, user['id'], password, user['password_hash'])
             db.execute("UPDATE users SET last_login=? WHERE id=?",
                        (datetime.now().isoformat(), user['id']))
             db.commit()
@@ -1566,7 +1608,7 @@ class APIClient:
             return {'error': 'Enter a new PIN of at least 6 characters and confirm it.'}
         if not new_pin.isdigit():
             return {'error': 'The Super-Admin PIN must be digits only.'}
-        from desktop.utils.security import _pin_hash, set_superadmin_pin
+        from desktop.utils.security import _pin_hash, _pin_verify, set_superadmin_pin
         cfg = self.get_settings() or {}
         stored = str(cfg.get('superadmin_pin_hash') or '')
         if stored:
@@ -1577,7 +1619,7 @@ class APIClient:
                     'status': 429,
                     'retry_after': retry_after,
                 }
-            if not current_pin or _pin_hash(current_pin) != stored:
+            if not current_pin or not _pin_verify(current_pin, stored):
                 _pin_failure_record(self._user_id)
                 return {'error': 'Current Super-Admin PIN is incorrect.', 'status': 403}
             _pin_failures_clear(self._user_id)
@@ -1595,7 +1637,7 @@ class APIClient:
         if not new_password or len(new_password) < 6:
             return {'error': 'New password must be at least 6 characters.'}
 
-        from desktop.utils.security import _pin_hash
+        from desktop.utils.security import _pin_hash, _pin_is_legacy, _pin_verify
         db = _db()
         try:
             recovery_key = f"pin:{target_username.strip().lower()}"
@@ -1607,10 +1649,16 @@ class APIClient:
             if not stored_pin_hash:
                 return {'error': 'Super-Admin PIN is not set on this system. Contact MugoByte support.'}
 
-            if _pin_hash(pin.strip()) != stored_pin_hash:
+            if not _pin_verify(pin.strip(), stored_pin_hash):
                 _record_recovery_attempt(db, recovery_key, False)
                 _audit(None, 'SYSTEM', 'EMERGENCY_RESET_FAIL', 'security', f"target={target_username} invalid_pin")
                 return {'error': 'Incorrect Super-Admin PIN.'}
+            if _pin_is_legacy(stored_pin_hash):
+                # MBT-012: move the legacy static-salt hash to a per-record salt.
+                db.execute(
+                    "UPDATE system_settings SET value=?, updated_at=? WHERE key='superadmin_pin_hash'",
+                    (_pin_hash(pin.strip()), datetime.now().isoformat()),
+                )
 
             user = _row(db.execute(
                 "SELECT id, username, role FROM users WHERE LOWER(username)=LOWER(?) AND is_active=1",

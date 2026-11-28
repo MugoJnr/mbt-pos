@@ -852,11 +852,11 @@ def export_inventory_snapshot(
 
 def authorize_protected_export(role: str, pin: str, stored_hash: str) -> dict:
     """A protected workbook is written only after the Super-Admin PIN matches."""
-    from desktop.utils.security import _pin_hash
+    from desktop.utils.security import _pin_verify
     if (role or '').lower() != 'superadmin':
         return {'error': 'Only a Super-Admin can export this workbook.', 'status': 403}
     supplied = '' if pin is None else str(pin)
-    if not supplied or not stored_hash or _pin_hash(supplied) != stored_hash:
+    if not supplied or not stored_hash or not _pin_verify(supplied, stored_hash):
         return {'error': 'Super-Admin PIN is required.', 'status': 403}
     return {'success': True}
 
