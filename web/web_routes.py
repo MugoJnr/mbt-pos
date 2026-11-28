@@ -14,6 +14,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime, date, timedelta
+import backend.cloud_authz as _cloud_authz
 from flask import Blueprint, send_from_directory, jsonify, request, g, current_app, abort, redirect
 
 web = Blueprint('web', __name__)
@@ -911,22 +912,29 @@ def cloud_auth_update_password():
 
 
 def _cloud_user_id():
-    """Prefer authenticated request user (Supabase UUID), else desktop identity."""
-    user = getattr(g, 'current_user', {}) or {}
-    uid = user.get('id')
-    if uid and not isinstance(uid, int):
-        return str(uid)
-    try:
-        from backend.cloud_backup.paths import load_identity
-        return load_identity().get('user_id') or ''
-    except Exception:
-        return ''
+    """Cloud identity for THIS request's session (MBT-002).
+
+    A Supabase session is its own identity. A local till session borrows the
+    shop's stored cloud identity only if the local account holds an explicit
+    permission (see backend.cloud_authz); a cashier gets no identity at all.
+    """
+    return _cloud_authz.cloud_identity_for_session(g)
+
+
+def _cloud_local_gate(permission: str):
+    """403 response when a LOCAL session lacks `permission`; None otherwise."""
+    message = _cloud_authz.local_action_denied(g, permission)
+    if message:
+        return jsonify({'error': message}), 403
+    return None
 
 
 def _resolve_request_org_id(explicit: str = '', *, admin: bool = False) -> str:
     """Resolve and authorize an org before any service-role Supabase access."""
     uid = _cloud_user_id()
-    platform_role = str((getattr(g, 'current_user', {}) or {}).get('role') or '')
+    platform_role = _cloud_authz.trusted_platform_role(g)
+    if not uid and platform_role.lower() != 'platform_admin':
+        raise PermissionError('Organization access denied')
     if explicit:
         from backend.cloud.platform_service import require_org_access
         require_org_access(uid, explicit, admin=admin, platform_role=platform_role)
@@ -970,17 +978,37 @@ def _cloud_exception(error: Exception, fallback_status: int = 400):
     return jsonify({'error': message}), status
 
 
-def _analytics_authorize():
-    """Validate org membership and analytics role before any service-role query."""
+def _analytics_authorize(finance: bool = False):
+    """Validate org membership and analytics role before any service-role query.
+
+    A LOCAL session additionally needs reports.view_all (and
+    accounting.view_reports for finance views); cost/profit visibility is
+    limited to accounts that may see product cost (MBT-002).
+    """
     org_id = (request.args.get('org_id') or '').strip()
     if not org_id:
         raise ValueError('org_id is required')
     from backend.cloud.platform_service import analytics_require_role, require_org_access
 
+    return _analytics_check(org_id, finance=finance)
+
+
+def _analytics_check(org_id: str, finance: bool = False):
+    from backend.cloud.platform_service import analytics_require_role, require_org_access
     uid = _cloud_user_id()
-    platform_role = str((getattr(g, 'current_user', {}) or {}).get('role') or '')
+    platform_role = _cloud_authz.trusted_platform_role(g)
+    if not uid and platform_role.lower() != 'platform_admin':
+        raise PermissionError('Organization access denied')
+    local = _cloud_authz.is_local_session(g)
+    if local:
+        if not _perm(_cloud_authz.ANALYTICS_PERMISSION):
+            raise PermissionError('Your account cannot view management analytics')
+        if finance and not _perm(_cloud_authz.FINANCE_ANALYTICS_PERMISSION):
+            raise PermissionError('Your account cannot view finance analytics')
     membership = require_org_access(uid, org_id, platform_role=platform_role)
     role, can_see_finance = analytics_require_role(membership)
+    if local:
+        can_see_finance = bool(can_see_finance and _sees_cost())
     return org_id, role, can_see_finance
 
 
@@ -1032,8 +1060,9 @@ def _authorize_license(license_id: str, *, admin: bool = False) -> str:
 
 
 def _is_platform_admin() -> bool:
-    role = str((getattr(g, 'current_user', {}) or {}).get('role') or '').lower()
-    return role == 'platform_admin'
+    # platform_admin is only trusted from server-validated sessions (MBT-002);
+    # a local account's stored role string can never confer it.
+    return _cloud_authz.trusted_platform_role(g).lower() == 'platform_admin'
 
 
 # Local POS shop roles + cloud org managers who may view license details.
@@ -1094,6 +1123,9 @@ def cloud_licenses_create():
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         org_id = data.get('org_id') or ''
         plan = data.get('plan') or 'monthly'
@@ -1133,6 +1165,9 @@ def cloud_licenses_activate():
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         license_key = (data.get('license_key') or data.get('key') or '').strip()
         device_id = (data.get('device_id') or '').strip()
@@ -1289,6 +1324,9 @@ def cloud_licenses_assign(license_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         clear = bool(data.get('clear'))
         assigned_email = (data.get('assigned_email') or data.get('email') or '').strip()
@@ -1330,6 +1368,9 @@ def cloud_licenses_claim():
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         device_id = (data.get('device_id') or '').strip()
         org_id = data.get('org_id') or ''
@@ -1389,6 +1430,9 @@ def cloud_devices_register():
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         org_id = (data.get('org_id') or '').strip()
         device_id = (data.get('device_id') or '').strip()
@@ -1402,7 +1446,7 @@ def cloud_devices_register():
             from backend.cloud.platform_service import register_or_refresh_device
             current = getattr(g, 'current_user', {}) or {}
             actor = str(current.get('id') or '')
-            platform_role = str(current.get('role') or '')
+            platform_role = _cloud_authz.trusted_platform_role(g)
             row = register_or_refresh_device(
                 org_id,
                 device_id=device_id,
@@ -1442,6 +1486,9 @@ def cloud_device_approve(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1466,6 +1513,9 @@ def cloud_device_reject(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1490,6 +1540,9 @@ def cloud_device_rename(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1513,6 +1566,9 @@ def cloud_device_deactivate(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1567,7 +1623,11 @@ def cloud_sync_batch():
         if not isinstance(entities, list) or not 1 <= len(entities) <= 500:
             return jsonify({'error': 'entities must contain 1 to 500 items'}), 400
         try:
-            _resolve_request_org_id(org_id)
+            # Sync batches come from the till's own cloud session (Supabase JWT).
+            # A local till/dashboard session never ingests entities (MBT-002/016).
+            if _cloud_authz.is_local_session(g):
+                return jsonify({'error': 'Sync batches require a cloud session.'}), 403
+            _resolve_request_org_id(org_id, admin=True)
             from backend.cloud.platform_service import ingest_sync_batch
             return jsonify(ingest_sync_batch(
                 org_id,
@@ -1587,6 +1647,9 @@ def cloud_bootstrap():
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud_backup.paths import is_cloud_configured
             from backend.cloud.platform_service import (
@@ -1621,6 +1684,9 @@ def cloud_license_revoke(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_revoke_license
             _authorize_license(license_id, admin=True)
@@ -1636,6 +1702,9 @@ def cloud_license_suspend(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_suspend_license
             _authorize_license(license_id, admin=True)
@@ -1651,6 +1720,9 @@ def cloud_license_unsuspend(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_unsuspend_license
             _authorize_license(license_id, admin=True)
@@ -1666,6 +1738,9 @@ def cloud_license_renew(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         days = int(data.get('days') or 30)
         try:
@@ -1683,6 +1758,9 @@ def cloud_license_force_validate(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_force_validate
             _authorize_license(license_id, admin=True)
@@ -1698,6 +1776,9 @@ def cloud_license_transfer(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         old_id = (data.get('old_device_id') or '').strip()
         new_id = (data.get('new_device_id') or '').strip()
@@ -1732,6 +1813,9 @@ def cloud_issue_command():
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         device_id = (data.get('device_id') or '').strip()
         command = (data.get('command') or '').strip()
@@ -1822,8 +1906,9 @@ def cloud_updates_publish():
     @token_required
     def _inner():
         user = getattr(g, 'current_user', None) or {}
-        role = (user.get('role') or '').lower()
-        if role not in ('superadmin', 'admin', 'platform_admin'):
+        # Publishing an update reaches every shop: platform operators only,
+        # judged from the server-validated session, never a shop role string.
+        if not _is_platform_admin():
             return jsonify({'error': 'Platform administrator only'}), 403
         data = request.json or {}
         version = (data.get('version') or '').strip()
@@ -1997,7 +2082,7 @@ def cloud_analytics_finance():
     @token_required
     def _inner():
         try:
-            org_id, role, can_see_finance = _analytics_authorize()
+            org_id, role, can_see_finance = _analytics_authorize(finance=True)
             args = _analytics_common_args()
             default_start, default_end = _analytics_default_range()
             from backend.cloud.platform_service import analytics_finance, analytics_redact_payload
@@ -2342,10 +2427,7 @@ def cloud_analytics_custom_report():
             if not org_id:
                 raise ValueError('org_id is required')
             from backend.cloud.platform_service import analytics_require_role, require_org_access
-            uid = _cloud_user_id()
-            platform_role = str((getattr(g, 'current_user', {}) or {}).get('role') or '')
-            membership = require_org_access(uid, org_id, platform_role=platform_role)
-            role, can_see_finance = analytics_require_role(membership)
+            org_id, role, can_see_finance = _analytics_check(org_id)
             body = request.json or {}
             sections = body.get('sections') or []
             fmt = str(body.get('format') or 'pdf').strip().lower()
