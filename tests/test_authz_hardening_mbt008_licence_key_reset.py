@@ -75,6 +75,24 @@ class Mbt008LicenceKeyReset(AuthzBase):
         self.assertTrue(r.get_json()['license_key'].endswith('9Z9Z'))
         self.assertNotIn(KEY, str(self.le.LicenseEngine().get_status_dict()))
 
+    def test_security_events_history_masks_the_key(self):
+        from authz_support import _CloudLogin
+        login = _CloudLogin(self, "owner-uid")
+
+        def fake_select(table, q, *a, **k):
+            if table == 'licenses':
+                return [{'id': 'lic-1', 'license_key': KEY}]
+            if table == 'license_history':
+                return [{'id': 'h1', 'action': 'renewed'}]
+            return []
+        with patch("backend.cloud_authz.supabase_user_belongs_to_shop", return_value=True), \
+             patch("web.web_routes._resolve_request_org_id", return_value="org-1"), \
+             patch("backend.cloud.platform_service.service_select", side_effect=fake_select):
+            r = self.client.get("/api/cloud/security-events?org_id=org-1", headers=login.headers)
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertNotIn(KEY, r.get_data(as_text=True))
+        self.assertTrue(r.get_json()['license_history'][0]['license_key'].endswith('9Z9Z'))
+
     def test_super_admin_pin_reset_still_works(self):
         from desktop.utils.security import _pin_hash
         db = self.ac._db()

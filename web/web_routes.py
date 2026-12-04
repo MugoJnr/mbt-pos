@@ -2008,7 +2008,9 @@ def cloud_security_events():
                         f'license_id=eq.{quote(lic["id"], safe="")}&select=*&order=created_at.desc&limit=20',
                     ) or []
                     for h in hist:
-                        h['license_key'] = lic.get('license_key')
+                        # MBT-008: history readers get a hint, never the raw key.
+                        from licensing.license_engine import mask_license_key
+                        h['license_key'] = mask_license_key(lic.get('license_key') or '')
                         history.append(h)
             return jsonify({'audit_logs': rows, 'license_history': history, 'org_id': org_id})
         except Exception as e:
