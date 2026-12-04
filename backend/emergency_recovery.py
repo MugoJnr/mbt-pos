@@ -78,13 +78,8 @@ def developer_recovery_decision(role: str, provider: str) -> dict:
         return denied
     if provider == 'supabase':
         return {'allowed': True, 'status': 200, 'error': ''}
-    import sys as _sys
-    test_ok = (
-        not getattr(_sys, 'frozen', False)
-        and provider == 'test-developer'
-        and os.environ.get('MBT_TEST_INSTANCE') == '1'
-        and os.environ.get('MBT_RECOVERY_TEST_AUTH') == '1'
-    )
+    from backend.dev_auth import test_auth_build_allowed
+    test_ok = provider == 'test-developer' and test_auth_build_allowed()
     if test_ok:
         return {'allowed': True, 'status': 200, 'error': ''}
     return denied

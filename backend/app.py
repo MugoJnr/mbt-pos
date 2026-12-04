@@ -837,20 +837,9 @@ def init_db():
 
 
 def _test_developer_user():
-    """Loopback developer session for disposable QA. Production never sets these flags."""
-    if getattr(sys, 'frozen', False):
-        return None  # release builds never honour test-auth variables (MBT-007/023)
-    if os.environ.get('MBT_TEST_INSTANCE') != '1':
-        return None
-    if os.environ.get('MBT_RECOVERY_TEST_AUTH') != '1':
-        return None
-    if request.remote_addr not in ('127.0.0.1', '::1'):
-        return None
-    expected = os.environ.get('MBT_RECOVERY_TEST_TOKEN') or ''
-    if len(expected) < 32:
-        return None
-    supplied = (request.headers.get('Authorization') or '').replace('Bearer ', '', 1).strip()
-    if not supplied or not secrets.compare_digest(supplied, expected):
+    """Loopback developer session for disposable QA. Dead in release builds (MBT-007/023)."""
+    from backend.dev_auth import test_developer_request_ok
+    if not test_developer_request_ok(request):
         return None
     return {
         'id': 'developer',

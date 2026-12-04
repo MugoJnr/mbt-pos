@@ -641,22 +641,9 @@ def cloud_auth_forgot():
 
 
 def _recovery_test_developer() -> bool:
-    """Loopback test session. Production never sets MBT_TEST_INSTANCE."""
-    import sys as _sys
-    if getattr(_sys, 'frozen', False):
-        return False  # release builds never honour test-auth variables
-    if os.environ.get('MBT_TEST_INSTANCE') != '1':
-        return False
-    if os.environ.get('MBT_RECOVERY_TEST_AUTH') != '1':
-        return False
-    if request.remote_addr not in ('127.0.0.1', '::1'):
-        return False
-    expected = os.environ.get('MBT_RECOVERY_TEST_TOKEN') or ''
-    if len(expected) < 32:
-        return False
-    import secrets as _secrets
-    supplied = (request.headers.get('Authorization') or '').replace('Bearer ', '', 1).strip()
-    if not supplied or not _secrets.compare_digest(supplied, expected):
+    """Loopback test session for disposable QA. Dead in release builds (MBT-023)."""
+    from backend.dev_auth import test_developer_request_ok
+    if not test_developer_request_ok(request):
         return False
     g.current_user = {
         'id': 'developer',
