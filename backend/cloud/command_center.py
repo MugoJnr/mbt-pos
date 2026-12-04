@@ -12,6 +12,7 @@ import threading
 from datetime import datetime
 from typing import Any, Callable
 from urllib.parse import quote
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger('cloud.commands')
 
@@ -223,7 +224,7 @@ class CommandCenter:
     def report_result(self, command_id: str, success: bool, result: dict | None = None, error: str = ''):
         try:
             from backend.cloud.platform_service import service_update
-            service_update('remote_commands', f'id=eq.{command_id}', {
+            service_update('remote_commands', f'id=eq.{_pg_eq(command_id)}', {
                 'status': 'completed' if success else 'failed',
                 'result': result or {},
                 'error': error,

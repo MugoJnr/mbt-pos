@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from backend.cloud_backup.paths import is_cloud_configured, load_cloud_config, load_identity
 from backend.cloud_backup.supabase_client import SupabaseClient, SupabaseError
 from backend.cloud.license_server import get_license_server
+from backend.cloud.pgrest import eq_value as _pg_eq, ilike_list as _pg_ilike, list_value as _pg_list
 
 logger = logging.getLogger('cloud.platform')
 
@@ -349,7 +350,7 @@ def ensure_org_for_business(business: dict, owner_user_id: str) -> dict:
         org = existing[0]
         if biz_id and not business.get('org_id'):
             try:
-                service_update('businesses', f'id=eq.{biz_id}', {'org_id': org['id']})
+                service_update('businesses', f'id=eq.{_pg_eq(biz_id)}', {'org_id': org['id']})
             except Exception:
                 pass
         return org
@@ -403,7 +404,7 @@ def ensure_org_for_business(business: dict, owner_user_id: str) -> dict:
         logger.warning('branch seed: %s', e)
     if biz_id:
         try:
-            service_update('businesses', f'id=eq.{biz_id}', {'org_id': org['id']})
+            service_update('businesses', f'id=eq.{_pg_eq(biz_id)}', {'org_id': org['id']})
         except Exception:
             pass
     return org
@@ -723,7 +724,7 @@ def list_devices_for_org(org_id: str) -> list[dict]:
     biz = service_select('businesses', f'org_id=eq.{quote(org_id, safe="")}&select=id') or []
     out = []
     for b in biz:
-        out.extend(service_select('devices', f'business_id=eq.{b["id"]}&select=*&order=last_seen_at.desc') or [])
+        out.extend(service_select('devices', f'business_id=eq.{_pg_eq(b["id"])}&select=*&order=last_seen_at.desc') or [])
     return out
 
 
@@ -826,7 +827,7 @@ def register_or_refresh_device(
     if existing:
         if _device_is_revoked(existing):
             # Heartbeat metadata only — never undo an explicit revocation.
-            service_update('devices', f'id=eq.{existing["id"]}', patch)
+            service_update('devices', f'id=eq.{_pg_eq(existing["id"])}', patch)
             row = {**existing, **patch}
             _log_device_event(org_id, existing['id'], 'heartbeat', actor_user_id, {
                 'device_id': device_id,
@@ -851,7 +852,7 @@ def register_or_refresh_device(
             patch['is_active'] = True
             event = 'heartbeat'
 
-        service_update('devices', f'id=eq.{existing["id"]}', patch)
+        service_update('devices', f'id=eq.{_pg_eq(existing["id"])}', patch)
         row = {**existing, **patch}
         _log_device_event(org_id, existing['id'], event, actor_user_id, {
             'device_id': device_id,
@@ -898,7 +899,7 @@ def register_or_refresh_device(
             'last_seen_at': now,
         }
         if inserted.get('id'):
-            service_update('devices', f'id=eq.{inserted["id"]}', approve_patch)
+            service_update('devices', f'id=eq.{_pg_eq(inserted["id"])}', approve_patch)
             inserted = {**inserted, **approve_patch}
     _log_device_event(org_id, inserted.get('id'), 'registered', actor_user_id, {
         'device_id': device_id,
@@ -952,7 +953,7 @@ def set_device_approval(
             'updated_at': now,
         }
         event = 'rejected'
-    service_update('devices', f'id=eq.{device["id"]}', patch)
+    service_update('devices', f'id=eq.{_pg_eq(device["id"])}', patch)
     _log_device_event(org_id, device['id'], event, actor_user_id, {
         'device_id': device.get('device_id'),
         'reason': reason or '',
@@ -974,7 +975,7 @@ def rename_device(org_id: str, device_identifier: str, computer_name: str,
         'hostname': name,
         'updated_at': now,
     }
-    service_update('devices', f'id=eq.{device["id"]}', patch)
+    service_update('devices', f'id=eq.{_pg_eq(device["id"])}', patch)
     _log_device_event(org_id, device['id'], 'renamed', actor_user_id, {
         'device_id': device.get('device_id'),
         'computer_name': name,
@@ -994,7 +995,7 @@ def deactivate_device(org_id: str, device_identifier: str,
         'approval_status': 'deactivated',
         'updated_at': now,
     }
-    service_update('devices', f'id=eq.{device["id"]}', patch)
+    service_update('devices', f'id=eq.{_pg_eq(device["id"])}', patch)
     _log_device_event(org_id, device['id'], 'deactivated', actor_user_id, {
         'device_id': device.get('device_id'),
         'reason': reason or '',
@@ -1595,7 +1596,7 @@ def _org_eq(org_id: str) -> str:
 
 
 def _ilike_or(columns: list[str], q: str) -> str:
-    term = quote(f'*{q}*', safe='*')
+    term = _pg_ilike(q)  # double-quoted: a comma or bracket in q cannot add conditions
     parts = ','.join(f'{col}.ilike.{term}' for col in columns)
     return f'or=({parts})'
 
@@ -1750,7 +1751,7 @@ def analytics_sale_detail(org_id: str, device_id: str, source_id: str) -> dict:
     items = service_select_strict(
         'cloud_sale_items',
         f'{oid}&device_id=eq.{sale_device}'
-        f'&or=(sale_source_id.eq.{sid},sale_id.eq.{sid})'
+        f'&or=(sale_source_id.eq.{_pg_list(source_id)},sale_id.eq.{_pg_list(source_id)})'
         f'&select=*&order=source_id.asc',
     )
     sale['items'] = [analytics_normalize_row(i) for i in (items or [])]
@@ -1766,7 +1767,7 @@ def analytics_sale_detail(org_id: str, device_id: str, source_id: str) -> dict:
     invoice = analytics_normalize_row(invoices[0]) if invoices else None
     payments = []
     if invoice:
-        inv_source = quote(str(invoice.get('source_id') or ''), safe='')
+        inv_source = _pg_list(invoice.get('source_id') or '')
         try:
             pay_rows = service_select(
                 'cloud_debt_payments',
@@ -1821,8 +1822,8 @@ def analytics_list_debts(
         parts.append(f'status=eq.{quote(status, safe="")}')
     if customer:
         parts.append(
-            f'or=(customer_name.ilike.{quote(f"*{customer}*", safe="*")},'
-            f'customer_phone.ilike.{quote(f"*{customer}*", safe="*")})'
+            f'or=(customer_name.ilike.{_pg_ilike(customer)},'
+            f'customer_phone.ilike.{_pg_ilike(customer)})'
         )
     if q:
         parts.append(_ilike_or(
@@ -1862,8 +1863,8 @@ def analytics_list_debts(
         clean['debt_status'] = logical_debt_status(clean)
         clean['age_bucket'] = debt_age_key(clean) or ''
         if include_payments:
-            inv_source = quote(str(clean.get('source_id') or ''), safe='')
-            inv_id = quote(str(clean.get('id') or clean.get('source_id') or ''), safe='')
+            inv_source = _pg_list(clean.get('source_id') or '')
+            inv_id = _pg_list(clean.get('id') or clean.get('source_id') or '')
             device = str(clean.get('device_id') or '').strip()
             pay_parts = [
                 _org_eq(org_id),
@@ -2388,7 +2389,7 @@ def analytics_debt_detail(org_id: str, device_id: str, source_id: str) -> dict:
     pay_rows = service_select(
         'cloud_debt_payments',
         f'{oid}&device_id=eq.{did}'
-        f'&or=(invoice_source_id.eq.{sid},invoice_id.eq.{sid})'
+        f'&or=(invoice_source_id.eq.{_pg_list(source_id)},invoice_id.eq.{_pg_list(source_id)})'
         f'&select=*&order=source_created_at.asc,source_id.asc',
     )
     invoice['payments'] = [analytics_normalize_row(p) for p in (pay_rows or [])]
@@ -2491,7 +2492,7 @@ def _synced_payloads(org_id: str, entity_type: str) -> list[dict]:
     rows = analytics_fetch_all(
         'sync_entities',
         (
-            f'{_org_eq(org_id)}&entity_type=eq.{entity_type}&deleted=eq.false'
+            f'{_org_eq(org_id)}&entity_type=eq.{_pg_eq(entity_type)}&deleted=eq.false'
             '&select=device_id,source_id,payload,source_updated_at'
             '&order=source_updated_at.desc,source_id.asc'
         ),
@@ -2906,8 +2907,8 @@ def analytics_export_rows(
             parts.append(f'status=eq.{quote(status, safe="")}')
         if customer:
             parts.append(
-                f'or=(customer_name.ilike.{quote(f"*{customer}*", safe="*")},'
-                f'customer_phone.ilike.{quote(f"*{customer}*", safe="*")})'
+                f'or=(customer_name.ilike.{_pg_ilike(customer)},'
+                f'customer_phone.ilike.{_pg_ilike(customer)})'
             )
         if q:
             parts.append(_ilike_or(

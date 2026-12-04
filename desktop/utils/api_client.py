@@ -7,6 +7,7 @@ Eliminates firewall / antivirus blocking completely.
 Works 100% offline by design.
 """
 import os
+import re
 import sys
 import json
 import sqlite3
@@ -18,6 +19,7 @@ import threading
 import jwt
 from datetime import datetime, date, timedelta
 from runtime_security import get_jwt_secret
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger(__name__)
 
@@ -1726,14 +1728,16 @@ class APIClient:
                 key_matched = True
 
             # If local key didn't match directly, try cloud query only if local key is not present
-            if not key_matched and not active_key:
+            # Only well-formed keys reach the cloud query (MBT-024).
+            key_well_formed = bool(re.fullmatch(r'[A-Z0-9-]{4,64}', clean_key or ''))
+            if not key_matched and not active_key and key_well_formed:
                 try:
                     from backend.cloud.platform_service import service_select
-                    rows = service_select('licenses', f"license_key=eq.{clean_key}&is_active=eq.true")
+                    rows = service_select('licenses', f"license_key=eq.{_pg_eq(clean_key)}&is_active=eq.true")
                     if rows and len(rows) > 0:
                         # Ensure this device is in license_activations for this key
                         did = engine.device_id
-                        acts = service_select('license_activations', f"license_id=eq.{rows[0]['id']}&is_active=eq.true")
+                        acts = service_select('license_activations', f"license_id=eq.{_pg_eq(rows[0]['id'])}&is_active=eq.true")
                         for a in acts:
                             if a.get('device_id') == did or a.get('device_alias') == did:
                                 key_matched = True

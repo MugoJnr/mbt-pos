@@ -23,6 +23,7 @@ from backend.cloud_backup.paths import (
 )
 from backend.cloud_backup.supabase_client import SupabaseClient, SupabaseError
 from backend.cloud_backup.sync_manager import _app_version
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger('cloud_backup.auth')
 
@@ -221,7 +222,7 @@ def login_existing(email: str, password: str) -> dict[str, Any]:
 
     rows = client.rest_select(
         'businesses',
-        f'owner_user_id=eq.{user_id}&select=*&limit=1',
+        f'owner_user_id=eq.{_pg_eq(user_id)}&select=*&limit=1',
     ) or []
     if not rows:
         # Create a business if missing (legacy account)

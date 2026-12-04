@@ -12,6 +12,7 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Any
 from runtime_security import get_activation_hmac_secret
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger('cloud.license')
 
@@ -359,7 +360,7 @@ class CloudLicenseServer:
 
     def _sync_activated_devices(self, license_id: str) -> int:
         count = self._count_active_seats(license_id)
-        self._update('licenses', f'id=eq.{license_id}', {'activated_devices': count})
+        self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {'activated_devices': count})
         return count
 
     def seats_available(self, lic: dict) -> bool:
@@ -403,7 +404,7 @@ class CloudLicenseServer:
         """Reuse an inactive seat for the same physical PC without consuming a new seat."""
         token_device = canonical_id or str(activation.get('device_id') or '')
         token = generate_activation_token(lic['license_key'], token_device)
-        self._update('license_activations', f'id=eq.{activation["id"]}', {
+        self._update('license_activations', f'id=eq.{_pg_eq(activation["id"])}', {
             'is_active': True,
             'activation_token': token,
             'device_id': token_device,
@@ -417,7 +418,7 @@ class CloudLicenseServer:
             patch['claimed_at'] = datetime.now().isoformat()
         if not lic.get('activated_at'):
             patch['activated_at'] = datetime.now().isoformat()
-        self._update('licenses', f'id=eq.{lic["id"]}', patch)
+        self._update('licenses', f'id=eq.{_pg_eq(lic["id"])}', patch)
         self._log_history(lic['id'], 'reactivated', actor or None, {
             'device_id': token_device,
         })
@@ -523,7 +524,7 @@ class CloudLicenseServer:
             'claim_status': 'claimed',
             'claimed_at': datetime.now().isoformat(),
         }
-        self._update('licenses', f'id=eq.{lic["id"]}', patch)
+        self._update('licenses', f'id=eq.{_pg_eq(lic["id"])}', patch)
         self._log_history(lic['id'], 'activated', actor or None, {
             'device_id': device_id,
             'actor_email': actor or None,
@@ -546,7 +547,7 @@ class CloudLicenseServer:
         if not activations:
             return False, 'Device not activated', None
 
-        self._update('license_activations', f'id=eq.{activations[0]["id"]}', {
+        self._update('license_activations', f'id=eq.{_pg_eq(activations[0]["id"])}', {
             'last_validated_at': datetime.now().isoformat(),
         })
         return True, 'Valid', {
@@ -556,43 +557,43 @@ class CloudLicenseServer:
         }
 
     def suspend(self, license_id: str, actor: str | None = None) -> bool:
-        self._update('licenses', f'id=eq.{license_id}', {
+        self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {
             'status': 'suspended',
             'activated_devices': 0,
         })
         # Stop activations immediately so validate() and re-activate cannot succeed.
         try:
-            self._update('license_activations', f'license_id=eq.{license_id}', {'is_active': False})
+            self._update('license_activations', f'license_id=eq.{_pg_eq(license_id)}', {'is_active': False})
         except Exception as e:
             logger.warning('suspend activations clear failed: %s', e)
         self._log_history(license_id, 'suspended', actor)
         return True
 
     def unsuspend(self, license_id: str, actor: str | None = None) -> bool:
-        rows = self._rows('licenses', f'id=eq.{license_id}&select=status,expires_at')
+        rows = self._rows('licenses', f'id=eq.{_pg_eq(license_id)}&select=status,expires_at')
         if not rows:
             return False
         if rows[0].get('status') != 'suspended':
             return False
-        self._update('licenses', f'id=eq.{license_id}', {'status': 'active'})
+        self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {'status': 'active'})
         self._log_history(license_id, 'unsuspended', actor)
         return True
 
     def revoke(self, license_id: str, actor: str | None = None) -> bool:
-        self._update('licenses', f'id=eq.{license_id}', {
+        self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {
             'status': 'revoked',
             'revoked_at': datetime.now().isoformat(),
             'activated_devices': 0,
         })
         try:
-            self._update('license_activations', f'license_id=eq.{license_id}', {'is_active': False})
+            self._update('license_activations', f'license_id=eq.{_pg_eq(license_id)}', {'is_active': False})
         except Exception as e:
             logger.warning('revoke activations clear failed: %s', e)
         self._log_history(license_id, 'revoked', actor)
         return True
 
     def renew(self, license_id: str, days: int = 30, actor: str | None = None) -> bool:
-        rows = self._rows('licenses', f'id=eq.{license_id}&select=expires_at')
+        rows = self._rows('licenses', f'id=eq.{_pg_eq(license_id)}&select=expires_at')
         if not rows:
             return False
         current = rows[0].get('expires_at')
@@ -603,7 +604,7 @@ class CloudLicenseServer:
         if base < datetime.now():
             base = datetime.now()
         new_expiry = base + timedelta(days=days)
-        self._update('licenses', f'id=eq.{license_id}', {
+        self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {
             'expires_at': new_expiry.isoformat(),
             'status': 'active',
         })
@@ -614,12 +615,12 @@ class CloudLicenseServer:
         from urllib.parse import quote
         self._update(
             'license_activations',
-            f'license_id=eq.{license_id}&device_id=eq.{quote(old_device_id, safe="")}',
+            f'license_id=eq.{_pg_eq(license_id)}&device_id=eq.{quote(old_device_id, safe="")}',
             {'is_active': False},
         )
         token = generate_activation_token('', new_device_id)
         # Need org_id for activation
-        lic = self._rows('licenses', f'id=eq.{license_id}&select=org_id')
+        lic = self._rows('licenses', f'id=eq.{_pg_eq(license_id)}&select=org_id')
         org_id = (lic[0].get('org_id') if lic else '') or ''
         self._insert('license_activations', {
             'license_id': license_id,
@@ -633,10 +634,10 @@ class CloudLicenseServer:
         return True, 'Device transferred'
 
     def list_licenses(self, org_id: str) -> list[dict]:
-        return self._rows('licenses', f'org_id=eq.{org_id}&select=*&order=created_at.desc')
+        return self._rows('licenses', f'org_id=eq.{_pg_eq(org_id)}&select=*&order=created_at.desc')
 
     def get_history(self, license_id: str) -> list[dict]:
-        return self._rows('license_history', f'license_id=eq.{license_id}&select=*&order=created_at.desc')
+        return self._rows('license_history', f'license_id=eq.{_pg_eq(license_id)}&select=*&order=created_at.desc')
 
     def _log_history(self, license_id: str, action: str, actor: str | None = None, details: dict | None = None):
         try:

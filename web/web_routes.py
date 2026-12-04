@@ -18,6 +18,7 @@ import sqlite3
 from datetime import datetime, date, timedelta
 import backend.cloud_authz as _cloud_authz
 from flask import Blueprint, send_from_directory, jsonify, request, g, current_app, abort, redirect
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 web = Blueprint('web', __name__)
 
@@ -2080,14 +2081,14 @@ def cloud_reports_upload():
             q = (
                 f"org_id=eq.{quote(org_id, safe='')}"
                 f"&report_type=eq.{quote(rtype, safe='')}"
-                + (f"&period_start=eq.{pstart}" if pstart else "&period_start=is.null")
-                + (f"&period_end=eq.{pend}" if pend else "&period_end=is.null")
+                + (f"&period_start=eq.{_pg_eq(pstart)}" if pstart else "&period_start=is.null")
+                + (f"&period_end=eq.{_pg_eq(pend)}" if pend else "&period_end=is.null")
                 + "&select=id&limit=1"
             )
             existing = service_select('reports', q) or []
             if existing:
                 rid = existing[0]['id']
-                service_update('reports', f"id=eq.{rid}", {
+                service_update('reports', f"id=eq.{_pg_eq(rid)}", {
                     'title': title, 'summary': summary, 'format': 'json',
                 })
                 return jsonify({'ok': True, 'id': rid, 'updated': True})

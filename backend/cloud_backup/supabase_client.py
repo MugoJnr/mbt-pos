@@ -20,6 +20,7 @@ from backend.cloud_backup.paths import (
     load_identity,
     save_identity,
 )
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger('cloud_backup.supabase')
 
@@ -389,7 +390,7 @@ class SupabaseClient:
         if rows:
             biz = rows[0]
             if name and biz.get('name') != name:
-                self.rest_update('businesses', f'id=eq.{biz["id"]}', {'name': name})
+                self.rest_update('businesses', f'id=eq.{_pg_eq(biz["id"])}', {'name': name})
                 biz['name'] = name
             return biz
         inserted = self.rest_insert('businesses', {
