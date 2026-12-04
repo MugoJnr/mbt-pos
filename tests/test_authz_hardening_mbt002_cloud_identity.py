@@ -62,13 +62,17 @@ class Mbt002LocalSessionNeverBorrowsOwner(AuthzBase):
         lic.create_license.assert_not_called()
         lic.renew.assert_not_called()
 
-    def test_superadmin_keeps_licence_admin(self):
+    def test_superadmin_passes_local_gate_but_cannot_self_issue(self):
+        # MBT-002 local gate lets the shop superadmin through; MBT-001 then
+        # refuses: only a platform_admin on the Portal host can mint licences
+        # (see test_authz_hardening_mbt001_licence_issuer.py for the positive case).
         lic, _ = self._spies()
         with patch("backend.cloud_authz.cloud_identity_for_session", return_value=OWNER_UID):
             r = self.client.post("/api/cloud/licenses", headers=self.login("boss"),
                                  json={"org_id": ORG, "plan": "yearly"})
-        self.assertEqual(r.status_code, 201, r.get_json())
-        lic.create_license.assert_called_once()
+        self.assertEqual(r.status_code, 403, r.get_json())
+        self.assertIn("Only MugoByte", r.get_json()["error"])
+        lic.create_license.assert_not_called()
 
     def test_cashier_cannot_approve_deactivate_devices_or_issue_commands(self):
         _, cc = self._spies()

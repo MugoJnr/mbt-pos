@@ -1058,6 +1058,29 @@ def _is_platform_admin() -> bool:
     return _cloud_authz.trusted_platform_role(g).lower() == 'platform_admin'
 
 
+_LICENCE_ISSUER_DENIED = (
+    'Only MugoByte can issue, extend or restore licences. '
+    'Buy or renew from portal.mugobyte.com, or contact MugoByte support.'
+)
+
+
+def _licence_issuer_denied():
+    """MBT-001: creating, renewing, unsuspending licences is vendor-only.
+
+    Needs a server-validated platform_admin session (Supabase app_metadata,
+    which customers cannot edit) on the Portal host (service role). Org owners
+    and admins, and every local till session, get 403.
+    """
+    try:
+        from backend.cloud.platform_service import has_service_role
+        portal_host = has_service_role()
+    except Exception:
+        portal_host = False
+    if _is_platform_admin() and portal_host:
+        return None
+    return jsonify({'error': _LICENCE_ISSUER_DENIED}), 403
+
+
 # Local POS shop roles + cloud org managers who may view license details.
 _LICENSE_VIEW_ROLES = frozenset({
     'admin', 'superadmin', 'manager', 'owner', 'platform_admin',
@@ -1117,6 +1140,9 @@ def cloud_licenses_create():
     @token_required
     def _inner():
         _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
+        _denied = _licence_issuer_denied()
         if _denied:
             return _denied
         data = request.json or {}
@@ -1362,6 +1388,65 @@ def public_licenses_activate():
         if status and 400 <= status < 500:
             login_limiter.record_failure(limit_path, limit_keys)
         return _cloud_exception(e)
+
+def _lease_rate_keys(license_key: str) -> dict:
+    keys = _public_activation_keys(license_key)
+    return {name: 'lease:' + value for name, value in keys.items()}
+
+
+@web.route('/api/public/licenses/lease', methods=['POST'])
+def public_licenses_lease():
+    """MBT-033: Portal signs a short-lived lease for a seat it already holds.
+
+    Credential: the licence key plus a device that has a seat on it (the same
+    proof the old validate path used). The till sends no plan, expiry or
+    entitlement; everything in the lease comes from the server's own rows.
+    Portal host only (service role + MBT_LICENSE_SIGNING_KEY).
+    """
+    data = request.json or {}
+    license_key = str(data.get('license_key') or data.get('key') or '').strip()
+    device_id = str(data.get('device_id') or '').strip()
+    client_nonce = str(data.get('client_nonce') or '').strip()
+    aliases = data.get('device_aliases') or []
+    if not isinstance(aliases, list):
+        aliases = []
+    aliases = [str(a).strip() for a in aliases[:8] if str(a or '').strip() and len(str(a)) <= 128]
+    if not license_key or not device_id:
+        return jsonify({'error': 'license_key and device_id required'}), 400
+    if (not license_key.upper().startswith('MBT-') or len(license_key) > 64
+            or len(device_id) > 128 or len(client_nonce) > 64):
+        return jsonify({'error': 'Invalid lease request'}), 400
+    try:
+        from backend.cloud.platform_service import has_service_role
+        if not has_service_role():
+            return jsonify({'error': 'Portal license service is not configured on this host'}), 503
+    except Exception:
+        return jsonify({'error': 'Portal license service is not configured on this host'}), 503
+
+    from backend import login_limiter
+    from backend.app import _login_failures_path
+    limit_path = _login_failures_path()
+    limit_keys = _lease_rate_keys(license_key)
+    limit_rules = _public_activation_rules()
+    blocked, retry_after = login_limiter.check(limit_path, limit_keys, limit_rules)
+    if blocked:
+        response = jsonify({'error': 'Too many requests. Try again later.'})
+        response.headers['Retry-After'] = str(retry_after)
+        return response, 429
+    try:
+        from backend.cloud.license_server import get_license_server
+        status, body = get_license_server().lease_for_device(
+            license_key, device_id, aliases, client_nonce,
+        )
+    except Exception as e:
+        current_app.logger.warning('lease issue failed: %s', e)
+        return jsonify({'error': 'Lease service error'}), 502
+    if status == 403:
+        login_limiter.record_failure(limit_path, limit_keys)
+    elif status == 200:
+        login_limiter.clear_success(limit_path, limit_keys)
+    return jsonify(body), status
+
 
 @web.route('/api/cloud/licenses/<license_id>/assign', methods=['POST'])
 def cloud_licenses_assign(license_id):
@@ -1674,7 +1759,14 @@ def cloud_sync_batch():
             if _cloud_authz.is_local_session(g):
                 return jsonify({'error': 'Sync batches require a cloud session.'}), 403
             _resolve_request_org_id(org_id, admin=True)
-            from backend.cloud.platform_service import ingest_sync_batch
+            from backend.cloud.platform_service import ingest_sync_batch, has_service_role
+            # Server-side entitlement (MBT-033/MBT-001): decided from the
+            # Portal's own licence rows, never from a plan sent by the client.
+            if has_service_role() and not _is_platform_admin():
+                from backend.cloud.license_server import get_license_server
+                entitled, why = get_license_server().org_has_entitlement(org_id, device_id)
+                if not entitled:
+                    return jsonify({'error': why, 'code': 'not_entitled'}), 403
             return jsonify(ingest_sync_batch(
                 org_id,
                 device_id,
@@ -1769,6 +1861,9 @@ def cloud_license_unsuspend(license_id):
         _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
         if _denied:
             return _denied
+        _denied = _licence_issuer_denied()
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_unsuspend_license
             _authorize_license(license_id, admin=True)
@@ -1787,8 +1882,14 @@ def cloud_license_renew(license_id):
         _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
         if _denied:
             return _denied
+        _denied = _licence_issuer_denied()
+        if _denied:
+            return _denied
         data = request.json or {}
-        days = int(data.get('days') or 30)
+        try:
+            days = max(1, min(3650, int(data.get('days') or 30)))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'days must be a whole number'}), 400
         try:
             from backend.cloud.platform_service import admin_renew_license
             _authorize_license(license_id, admin=True)

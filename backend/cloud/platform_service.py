@@ -1136,13 +1136,15 @@ def activate_license_on_device(
     device_aliases: list | None = None,
 ) -> dict:
     """Activate a cloud license key onto a device; also update local license engine when possible."""
+    # MBT-001/MBT-033: seats and leases are issued only by the Portal (service
+    # role + lease signing key). A shop PC never writes licence rows with the
+    # owner's JWT; it always asks the Portal.
+    if not has_service_role():
+        return _activate_license_via_portal(
+            license_key, device_id, actor_email=actor_email, product_id=product_id,
+        )
     rows = service_select('licenses', f'license_key=eq.{quote(license_key, safe="")}&select=*')
     if not rows:
-        # Shop installs cannot read foreign-org keys via RLS — use Portal.
-        if not has_service_role():
-            return _activate_license_via_portal(
-                license_key, device_id, actor_email=actor_email, product_id=product_id,
-            )
         raise SupabaseError('License key not found', 404)
     lic = rows[0]
     if lic.get('status') in ('revoked', 'suspended'):
@@ -1161,20 +1163,27 @@ def activate_license_on_device(
         device_aliases=device_aliases,
     )
     if not ok:
-        # Seat/reservation failures stay local; missing write rights → Portal.
-        if (not has_service_role()) and 'not found' in (msg or '').lower():
-            return _activate_license_via_portal(
-                license_key, device_id, actor_email=actor_email, product_id=product_id,
-            )
         raise SupabaseError(msg or 'Activation failed', 403)
     # Refresh license row after activation (claim_status etc.)
     refreshed = service_select('licenses', f'license_key=eq.{quote(license_key, safe="")}&select=*')
-    return {
+    out = {
         'ok': True,
         'message': msg,
         'license': refreshed[0] if refreshed else lic,
         'activation': data,
     }
+    # Signed lease for the new seat (MBT-033). Older tills ignore the field.
+    try:
+        from backend.cloud import lease_signer
+        if lease_signer.signer_configured():
+            _status, body = get_license_server().lease_for_device(
+                license_key, device_id, device_aliases,
+            )
+            if body.get('lease'):
+                out['lease'] = body['lease']
+    except Exception as e:
+        logger.warning('lease issue after activation failed: %s', e)
+    return out
 
 
 def claim_license_via_portal(

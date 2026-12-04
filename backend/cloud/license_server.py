@@ -635,14 +635,109 @@ class CloudLicenseServer:
         if not activations:
             return False, 'Device not activated', None
 
-        self._update('license_activations', f'id=eq.{_pg_eq(activations[0]["id"])}', {
-            'last_validated_at': datetime.now().isoformat(),
-        })
+        try:
+            self._update('license_activations', f'id=eq.{_pg_eq(activations[0]["id"])}', {
+                'last_validated_at': datetime.now().isoformat(),
+            })
+        except Exception as e:
+            # Shop tills read with the owner's JWT; once tenant writes are
+            # revoked (MBT-001 migration) this stamp is Portal-only.
+            logger.debug('last_validated_at not stamped: %s', e)
         return True, 'Valid', {
             'plan': lic['plan'],
             'expires_at': lic.get('expires_at'),
             'max_devices': lic.get('max_devices'),
         }
+
+    def lease_for_device(self, license_key: str, device_id: str,
+                         device_aliases: list | None = None,
+                         client_nonce: str = '') -> tuple[int, dict]:
+        """Portal only: a signed lease for a seat that is active on the server.
+
+        The till cannot mint or extend its own entitlement (MBT-033/MBT-001).
+        Unknown keys and PCs without a seat get the same 403. A known seat on a
+        revoked, suspended or expired licence gets a signed notice so the till
+        locks even when its local cache says otherwise.
+        """
+        from urllib.parse import quote
+        from backend.cloud import lease_signer
+        if not lease_signer.signer_configured():
+            return 503, {'error': 'Lease signing is not configured on this host'}
+        denied = (403, {'error': 'No active seat for this key on this PC.'})
+        rows = self._rows('licenses', f'license_key=eq.{quote(license_key, safe="")}&select=*')
+        if not rows:
+            return denied
+        lic = rows[0]
+        ids = self.resolve_device_ids(lic, device_id, device_aliases)
+        seat = self._find_activation(lic['id'], ids, active_only=False, expand=False)
+        if not seat:
+            return denied
+        seat_id = str(seat.get('device_id') or device_id)
+        lease_ids = [i for i in ids if i][:6]
+        status = str(lic.get('status') or '').lower()
+        exp = lease_signer.iso_to_unix(lic.get('expires_at'))
+        now = int(datetime.now().timestamp())
+        if status in ('revoked', 'suspended'):
+            out_status = status
+        elif not seat.get('is_active', True):
+            out_status = 'revoked'
+        elif exp and exp < now:
+            out_status = 'expired'
+        elif status in ('active', 'trial'):
+            out_status = 'active'
+        else:
+            out_status = 'revoked'
+        token = lease_signer.issue(
+            lic, device_id=seat_id, device_ids=lease_ids, status=out_status,
+            client_nonce=client_nonce,
+        )
+        if out_status == 'active':
+            try:
+                self._update('license_activations', f'id=eq.{_pg_eq(seat["id"])}', {
+                    'last_validated_at': datetime.now().isoformat(),
+                })
+            except Exception as e:
+                logger.debug('lease last_validated_at skipped: %s', e)
+        return 200, {
+            'ok': out_status == 'active',
+            'status': out_status,
+            'lease': token,
+            'server_time': now,
+        }
+
+    def org_has_entitlement(self, org_id: str, device_id: str = '') -> tuple[bool, str]:
+        """Server-side entitlement for gated cloud features (no client flags).
+
+        The organisation needs at least one active, in-date licence. When the
+        calling device holds a seat on one of the org's licences, that seat
+        must still be active (a revoked or moved seat cannot keep using it).
+        """
+        from urllib.parse import quote
+        if not org_id:
+            return False, 'No organisation'
+        lics = self._rows('licenses', f'org_id=eq.{quote(str(org_id), safe="")}&select=*') or []
+        now = int(datetime.now().timestamp())
+        from backend.cloud.lease_signer import iso_to_unix
+        live = []
+        for lic in lics:
+            st = str(lic.get('status') or '').lower()
+            exp = iso_to_unix(lic.get('expires_at'))
+            if st in ('active', 'trial') and (not exp or exp >= now):
+                live.append(lic)
+        if not live:
+            return False, 'This organisation has no active MBT POS licence.'
+        did = str(device_id or '').strip()
+        if did:
+            seats = self._rows(
+                'license_activations',
+                f'org_id=eq.{quote(str(org_id), safe="")}&device_id=eq.{quote(did, safe="")}&select=*',
+            ) or []
+            live_ids = {str(l.get('id')) for l in live}
+            if seats and not any(
+                s.get('is_active', True) and str(s.get('license_id')) in live_ids for s in seats
+            ):
+                return False, 'This device no longer holds an active licence seat.'
+        return True, 'Entitled'
 
     def suspend(self, license_id: str, actor: str | None = None) -> bool:
         self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {
@@ -701,6 +796,10 @@ class CloudLicenseServer:
 
     def transfer_device(self, license_id: str, old_device_id: str, new_device_id: str, actor: str | None = None) -> tuple[bool, str]:
         from urllib.parse import quote
+        # MBT-001: a transfer moves an existing active seat. It must not
+        # create a new one when old_device_id holds no seat.
+        if not self._find_activation(license_id, [old_device_id], active_only=True, expand=False):
+            return False, 'The old device has no active seat on this licence'
         self._update(
             'license_activations',
             f'license_id=eq.{_pg_eq(license_id)}&device_id=eq.{quote(old_device_id, safe="")}',
