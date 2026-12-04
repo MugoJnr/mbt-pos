@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Any
@@ -48,6 +49,24 @@ KNOWN_PRODUCT_IDS = frozenset({
     'developer',
 })
 DEFAULT_PRODUCT_ID = 'mbt-pos'
+
+# MBT-031: device aliases sent by a client are only hints. MBT-PC-* ids are
+# short (32-bit) and shown in the UI, so one only counts as "this PC" when the
+# server's own devices table (in the licence's organisation) links it to the
+# primary id. 40/64-hex hardware fingerprints are long hashes of the Windows
+# MachineGuid and are used as before. Anything else is ignored.
+_MBT_PC_ID_RE = re.compile(r'^MBT-PC-[A-Z0-9]{4,16}$')
+_FINGERPRINT_RE = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
+MAX_DEVICE_ALIASES = 4
+
+
+def _is_fingerprint(value: str) -> bool:
+    return bool(_FINGERPRINT_RE.match(str(value or '').strip().lower()))
+
+
+def _alias_format_ok(value: str) -> bool:
+    v = str(value or '').strip()
+    return bool(_MBT_PC_ID_RE.match(v)) or _is_fingerprint(v)
 
 
 def normalize_product_id(product_id: str | None) -> str:
@@ -305,22 +324,72 @@ class CloudLicenseServer:
 
     def _activation_device_ids(self, device_id: str, aliases: list | None) -> list[str]:
         ids: list[str] = []
-        for raw in (device_id, *(aliases or [])):
+        primary = str(device_id or '').strip()
+        if primary:
+            ids.append(primary)
+        extra = 0
+        for raw in (aliases or []):
             did = str(raw or '').strip()
-            if did and did not in ids:
-                ids.append(did)
+            if not did or did in ids:
+                continue
+            if not _alias_format_ok(did) or extra >= MAX_DEVICE_ALIASES:
+                continue
+            ids.append(did)
+            extra += 1
         return ids
 
-    def _expand_device_aliases(self, device_ids: list[str]) -> list[str]:
+    def _devices_linked(self, a: str, b: str, org_id: str = '') -> bool:
+        """True when a devices row (in org_id, if given) pairs a and b."""
+        from urllib.parse import quote
+        if not a or not b:
+            return False
+        org_q = f'&org_id=eq.{quote(org_id, safe="")}' if org_id else ''
+        for x, y in ((a, b), (b, a)):
+            try:
+                rows = self._rows(
+                    'devices',
+                    f'device_id=eq.{quote(x, safe="")}&hardware_fingerprint=eq.{quote(y, safe="")}'
+                    f'{org_q}&select=device_id,hardware_fingerprint&limit=1',
+                ) or []
+            except Exception:
+                rows = []
+            if rows:
+                return True
+        return False
+
+    def resolve_device_ids(self, lic: dict, device_id: str, aliases: list | None) -> list[str]:
+        """Ids that may stand for the calling PC when matching an existing seat.
+
+        The primary id is kept. A hardware-fingerprint alias is kept. An
+        MBT-PC-* alias is kept only when the devices table links it to the
+        primary id. The result is then expanded through devices rows in the
+        licence's organisation only, so a devices row registered in another
+        organisation cannot pull in someone else's seat (MBT-031).
+        """
+        org = str((lic or {}).get('org_id') or '').strip()
+        ids = self._activation_device_ids(device_id, aliases)
+        if not ids:
+            return []
+        primary = ids[0]
+        trusted = [primary]
+        for alias in ids[1:]:
+            if _is_fingerprint(alias) or self._devices_linked(primary, alias, org):
+                trusted.append(alias)
+            else:
+                logger.info('Ignoring unlinked device alias %s for %s', alias, primary)
+        return self._expand_device_aliases(trusted, org_id=org)
+
+    def _expand_device_aliases(self, device_ids: list[str], org_id: str = '') -> list[str]:
         """Include MBT-PC-* and hardware_fingerprint for the same physical PC."""
         from urllib.parse import quote
         out = list(device_ids)
+        org_q = f'&org_id=eq.{quote(org_id, safe="")}' if org_id else ''
         for did in list(device_ids):
             if not did:
                 continue
             for q in (
-                f'device_id=eq.{quote(did, safe="")}&select=device_id,hardware_fingerprint&limit=5',
-                f'hardware_fingerprint=eq.{quote(did, safe="")}&select=device_id,hardware_fingerprint&limit=5',
+                f'device_id=eq.{quote(did, safe="")}{org_q}&select=device_id,hardware_fingerprint&limit=5',
+                f'hardware_fingerprint=eq.{quote(did, safe="")}{org_q}&select=device_id,hardware_fingerprint&limit=5',
             ):
                 try:
                     rows = self._rows('devices', q) or []
@@ -376,10 +445,14 @@ class CloudLicenseServer:
 
     def _find_activation(
         self, license_id: str, device_ids: list[str], *, active_only: bool = True,
+        expand: bool = True,
     ) -> dict | None:
         from urllib.parse import quote
         active_filter = '&is_active=eq.true' if active_only else ''
-        for did in self._expand_device_aliases(device_ids):
+        candidates = self._expand_device_aliases(device_ids) if expand else list(device_ids)
+        for did in candidates:
+            if not did:
+                continue
             rows = self._rows(
                 'license_activations',
                 f'license_id=eq.{quote(str(license_id), safe="")}'
@@ -390,8 +463,23 @@ class CloudLicenseServer:
                 return rows[0]
         return None
 
-    def _find_active_activation(self, license_id: str, device_ids: list[str]) -> dict | None:
-        return self._find_activation(license_id, device_ids, active_only=True)
+    def _find_active_activation(self, license_id: str, device_ids: list[str],
+                                *, expand: bool = True) -> dict | None:
+        return self._find_activation(license_id, device_ids, active_only=True, expand=expand)
+
+    def _new_seat_device_id(self, license_id: str, trusted: list[str], hinted: list[str],
+                            fallback: str) -> str:
+        """Id to store for a new seat. A client-hinted MBT-PC-* id is only used
+        when no seat on this licence already carries it, so a new seat can
+        never overwrite another PC's activation row."""
+        pick = self._pick_canonical_device_id(trusted)
+        if pick.startswith('MBT-PC-'):
+            return pick
+        for did in hinted:
+            if did.startswith('MBT-PC-') and did not in trusted:
+                if not self._find_activation(license_id, [did], active_only=False, expand=False):
+                    return did
+        return pick or fallback
 
     def _reactivate_seat(
         self,
@@ -471,7 +559,7 @@ class CloudLicenseServer:
                     f'This key is reserved for {assigned}, not {actor}.'
                 ), None
         ids = self._activation_device_ids(device_id, device_aliases)
-        expanded = self._expand_device_aliases(ids)
+        expanded = self.resolve_device_ids(lic, device_id, device_aliases)
         if reserved and ids and reserved not in expanded:
             return False, (
                 'This key is reserved for a different device. '
@@ -480,7 +568,7 @@ class CloudLicenseServer:
 
         # Same physical PC (hardware id or persisted MBT-PC-*) must not consume
         # another seat or require a new key after restart / retry.
-        existing = self._find_active_activation(lic['id'], ids)
+        existing = self._find_active_activation(lic['id'], expanded, expand=False)
         if existing:
             self._sync_activated_devices(lic['id'])
             token = existing.get('activation_token') or generate_activation_token(
@@ -492,7 +580,7 @@ class CloudLicenseServer:
                 'expires_at': lic.get('expires_at'),
             }
 
-        inactive = self._find_activation(lic['id'], ids, active_only=False)
+        inactive = self._find_activation(lic['id'], expanded, active_only=False, expand=False)
         if inactive and not inactive.get('is_active', True):
             canonical = self._pick_canonical_device_id(expanded or ids)
             return self._reactivate_seat(
@@ -507,7 +595,7 @@ class CloudLicenseServer:
             if synced >= max_dev:
                 return False, f'Device limit reached ({max_dev})', None
 
-        canonical_id = self._pick_canonical_device_id(expanded or ids) or device_id
+        canonical_id = self._new_seat_device_id(lic['id'], expanded, ids, device_id)
         token = generate_activation_token(license_key, canonical_id)
         self._insert('license_activations', {
             'license_id': lic['id'],
@@ -541,8 +629,8 @@ class CloudLicenseServer:
         if lic['status'] != 'active':
             return False, f'License {lic["status"]}', None
 
-        ids = self._activation_device_ids(device_id, device_aliases)
-        found = self._find_active_activation(lic['id'], ids)
+        ids = self.resolve_device_ids(lic, device_id, device_aliases)
+        found = self._find_active_activation(lic['id'], ids, expand=False)
         activations = [found] if found else []
         if not activations:
             return False, 'Device not activated', None

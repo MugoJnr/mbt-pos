@@ -1293,13 +1293,24 @@ def claim_license_for_identity(
     expanded = server._expand_device_aliases(ids)
 
     def _on_this_pc(lic: dict) -> bool:
+        # MBT-031: match seats with the server-checked id list for this licence.
+        if hasattr(server, 'resolve_device_ids'):
+            here = server.resolve_device_ids(lic, device_id, device_aliases)
+            try:
+                found = server._find_active_activation(
+                    str(lic.get('id') or ''), here, expand=False)
+            except Exception:
+                found = None
+        else:
+            here = expanded
+            try:
+                found = server._find_active_activation(str(lic.get('id') or ''), ids)
+            except Exception:
+                found = None
         reserved_dev = str(lic.get('reserved_device_id') or '').strip()
-        if reserved_dev and reserved_dev in expanded:
+        if reserved_dev and reserved_dev in here:
             return True
-        try:
-            return bool(server._find_active_activation(str(lic.get('id') or ''), ids))
-        except Exception:
-            return False
+        return bool(found)
 
     chosen = None
     # Same till already licensed — remirror locally. Do not require a free seat

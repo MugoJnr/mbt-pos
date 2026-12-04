@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import platform
-import random
+import secrets
 import string
 from datetime import datetime, timezone
 
@@ -18,11 +18,14 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def _random_suffix(n: int = 4) -> str:
+def _random_suffix(n: int = 8) -> str:
     alphabet = string.ascii_uppercase + string.digits
     # Avoid ambiguous 0/O/1/I
     alphabet = alphabet.replace('0', '').replace('O', '').replace('1', '').replace('I', '')
-    return ''.join(random.choice(alphabet) for _ in range(n))
+    # MBT-031: cryptographic randomness and 8 characters (about 40 bits) for
+    # PCs without a MachineGuid; the old 4-character random.choice id was
+    # easy to guess or collide.
+    return ''.join(secrets.choice(alphabet) for _ in range(n))
 
 
 def generate_device_id() -> str:
@@ -36,7 +39,7 @@ def generate_device_id() -> str:
         import hashlib
         suffix = hashlib.sha256(f'mbt-pc:{mg}'.encode()).hexdigest()[:8].upper()
         return f'MBT-PC-{suffix}'
-    return f'MBT-PC-{_random_suffix(4)}'
+    return f'MBT-PC-{_random_suffix(8)}'
 
 
 def get_or_create_device_id() -> str:
