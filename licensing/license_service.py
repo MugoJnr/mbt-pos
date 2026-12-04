@@ -150,6 +150,9 @@ class LicenseService(threading.Thread):
 
             # Cloud license validation (revoked / suspended / expiry sync)
             self._cloud_validate_license()
+            # Signed lease (MBT-033): fetch on first contact (migration of a
+            # pre-lease install) and before the current lease runs short.
+            self._refresh_lease_if_due()
 
             self.engine.store.set('last_sync_ts', now)
             self.engine.store.log('SYNC', f'Remote sync OK at {datetime.now().strftime("%H:%M")}')
@@ -158,6 +161,20 @@ class LicenseService(threading.Thread):
 
         except Exception as e:
             logger.warning(f"Remote sync error: {e}")
+
+    def _refresh_lease_if_due(self):
+        try:
+            if self.engine.lease_refresh_due():
+                before = self.engine.state
+                ok, msg = self.engine.refresh_lease()
+                if ok:
+                    logger.info('Licence lease refreshed')
+                else:
+                    logger.info('Licence lease not refreshed: %s', msg)
+                if self.engine.state != before:
+                    self._on_remote_state_change()
+        except Exception as e:
+            logger.debug('Lease refresh skipped: %s', e)
 
     def _cloud_validate_license(self):
         """Confirm this device's license is still valid in Supabase."""

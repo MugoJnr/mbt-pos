@@ -15,6 +15,7 @@ import sqlite3, platform, threading, logging, requests
 import glob
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Tuple
+from licensing import lease as _lease
 logger = logging.getLogger('license_engine')
 
 # Local license crypto secret — lazy-loaded; co-located with lc.db (see below).
@@ -906,8 +907,36 @@ class LicenseStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event TEXT NOT NULL, detail TEXT,
                 ts INTEGER DEFAULT (strftime('%s','now')));
+            CREATE TABLE IF NOT EXISTS lease_cache (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, ts INTEGER DEFAULT 0);
         """)
         db.commit(); db.close()
+
+    # Signed Portal leases (MBT-033). Stored as-is: the signature is the
+    # protection, so this table is an untrusted cache, not a secret.
+    def get_lease(self) -> str:
+        try:
+            db = sqlite3.connect(self.db_path)
+            row = db.execute("SELECT value FROM lease_cache WHERE key='current'").fetchone()
+            db.close()
+            return str(row[0]) if row and row[0] else ''
+        except Exception:
+            return ''
+
+    def set_lease(self, token: str) -> None:
+        db = sqlite3.connect(self.db_path)
+        db.execute(
+            "INSERT OR REPLACE INTO lease_cache (key,value,ts) VALUES ('current',?,?)",
+            (token, int(time.time())))
+        db.commit(); db.close()
+
+    def clear_lease(self) -> None:
+        try:
+            db = sqlite3.connect(self.db_path)
+            db.execute("DELETE FROM lease_cache WHERE key='current'")
+            db.commit(); db.close()
+        except Exception:
+            pass
 
     def set(self, key: str, value):
         enc = encrypt_payload({'v': value}, self.device_id)
@@ -1050,6 +1079,29 @@ def _fetch_trusted_time(*, allow_network: bool = True) -> Optional[int]:
     return None
 
 
+# Lease fetch back-off: three failures open the breaker; the cool-down doubles
+# per further failure up to an hour. Shared by every engine in the process.
+from backend.cloud.circuit_breaker import CircuitBreaker as _CircuitBreaker
+_LEASE_BREAKER = _CircuitBreaker(failure_limit=3, cool_down_s=60.0)
+
+
+def _lease_breaker_failure() -> None:
+    _LEASE_BREAKER.record_failure()
+    if _LEASE_BREAKER.failures >= _LEASE_BREAKER.failure_limit:
+        extra = _LEASE_BREAKER.failures - _LEASE_BREAKER.failure_limit
+        _LEASE_BREAKER.cool_down_s = min(3600.0, 60.0 * (2 ** min(extra, 6)))
+
+
+def mask_license_key(key: str) -> str:
+    """MBT-…-ABCD style hint; the full key is never shown or returned."""
+    k = str(key or '').strip()
+    if not k:
+        return ''
+    tail = k.replace('-', '')[-4:]
+    head = k.split('-', 1)[0] if '-' in k else ''
+    return (head + '-' if head else '') + '••••-' + tail
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # MAIN LICENSE ENGINE
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1068,11 +1120,29 @@ class LicenseEngine:
         self._last_sync    = 0
         self._tamper_count = 0
         self._lock         = threading.Lock()
+        # MBT-033: with a pinned Portal public key the signed lease decides.
+        self._lease_mode     = _lease.lease_enforcement_active()
+        self._lease_payload: Optional[dict] = None
+        self._lease_decision = None
+        self._lease_error    = ''
+        self._lease_ids: Optional[list] = None
+        self._needs_online   = False
+        self._legacy_data: dict = {}
+        self._derived: Optional[dict] = None
         self._load_from_store()
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _load_from_store(self):
+        self._load_legacy_from_store()
+        if self._license_data is not self._derived:
+            self._legacy_data = self._license_data or {}
+        if self._lease_mode:
+            self._load_lease()
+            if self._lease_payload is not None or self._license_data:
+                self._evaluate_state()
+
+    def _load_legacy_from_store(self):
         inner, matched_did = _resolve_inner_license_token()
         if matched_did and matched_did != self.device_id:
             self.device_id = matched_did
@@ -1177,7 +1247,114 @@ class LicenseEngine:
         self.store.set('tampered', False)
         self.store.log('TAMPER_CLEARED', 'Valid license — removed stale tamper flag')
 
+    # ── Signed lease (MBT-033 / MBT-034 / MBT-006) ───────────────────────────
+
+    def _lease_device_candidates(self) -> list:
+        if self._lease_ids is None:
+            ids = []
+            for did in (self.device_id, _read_cached_device_id(), _get_device_fingerprint(),
+                        *_cloud_identity_device_ids()):
+                d = str(did or '').strip()
+                if d and d not in ids:
+                    ids.append(d)
+            self._lease_ids = ids
+        out = list(self._lease_ids)
+        if self.device_id and self.device_id not in out:
+            out.insert(0, self.device_id)
+        return out
+
+    def _load_lease(self) -> None:
+        token = self.store.get_lease()
+        self._lease_payload = None
+        self._lease_error = ''
+        if not token:
+            return
+        try:
+            self._lease_payload = _lease.verify_lease(token)
+        except _lease.LeaseError as e:
+            self._lease_error = e.code
+            if self.store.get_lease() == token:
+                self.store.log('LEASE_INVALID', f'{e.code}: cached lease ignored')
+
+    def lease_usable(self) -> bool:
+        d = self._lease_decision
+        return (self._lease_mode and self._lease_payload is not None and d is not None
+                and d.decision != _lease.DECISION_WRONG_DEVICE)
+
+    def _apply_lease_state(self) -> bool:
+        """Decide state from the signed lease. False = no usable lease."""
+        p = self._lease_payload
+        if p is None:
+            self._lease_decision = None
+            return False
+        local_now = int(time.time())
+        highest = int(self.store.get('highest_ts_seen', 0) or 0)
+        now = _authorization_now(highest)
+        d = _lease.decide(p, device_ids=self._lease_device_candidates(), now=now)
+        self._lease_decision = d
+        if d.decision == _lease.DECISION_WRONG_DEVICE:
+            return False
+        if local_now > highest:
+            # Local high-water mark: a speed bump only. The signed issued_at
+            # is the real floor for "now" (see lease.decide).
+            self.store.set('highest_ts_seen', local_now)
+        if self._license_data is not self._derived and self._license_data:
+            self._legacy_data = self._license_data
+        if d.decision == _lease.DECISION_REVOKED:
+            self._derived = None
+            self._license_data = {}
+            self._needs_online = False
+            self._state = STATE_INACTIVE
+            return True
+        lic_exp = p.get('license_expires_at') if isinstance(p.get('license_expires_at'), int) else 0
+        legacy = self._legacy_data or {}
+        derived = {
+            'device_id': self.device_id,
+            'plan': str(p.get('plan') or 'basic'),
+            'issued_at': int(p['issued_at']),
+            'expires_at': int(lic_exp or (int(p['issued_at']) + 36500 * 86400)),
+            'activated_at': legacy.get('activated_at') or int(p['issued_at']),
+            'issued_by': 'MugoByte Platform',
+            'license_key': legacy.get('license_key') or '',
+            'source': 'mbt_cloud',
+            'lease': True,
+            'org_id': p.get('org_id') or '',
+            'license_id': p.get('license_id') or '',
+            'entitlements': dict(p.get('entitlements') or {}),
+            'lease_not_after': int(p['not_after']),
+            'lease_grace_until': int(p.get('grace_until') or p['not_after']),
+            'version': 3,
+        }
+        self._derived = derived
+        self._license_data = derived
+        if d.decision == _lease.DECISION_EXPIRED:
+            self._needs_online = False
+            self._state = STATE_EXPIRED
+        elif d.decision == _lease.DECISION_NEEDS_ONLINE:
+            self._needs_online = True
+            self._state = STATE_EXPIRED
+        elif d.decision == _lease.DECISION_GRACE:
+            self._needs_online = True
+            self._state = STATE_CRITICAL
+        else:
+            self._needs_online = False
+            days_left = max(0, (lic_exp - d.now) // 86400) if lic_exp else 36500
+            if days_left <= 3:    self._state = STATE_CRITICAL
+            elif days_left <= 7:  self._state = STATE_WARNING
+            elif days_left <= 14: self._state = STATE_EXPIRING
+            else:                 self._state = STATE_ACTIVE
+        return True
+
     def _evaluate_state(self):
+        if self._lease_mode:
+            if self._apply_lease_state():
+                return
+            if self._license_data is self._derived:
+                self._license_data = self._legacy_data or {}
+            self._derived = None
+        self._evaluate_legacy_state()
+
+    def _evaluate_legacy_state(self):
         if not self._license_data:
             self._state = STATE_INACTIVE if self.store.get('revoked') else STATE_UNACTIVATED
             return
@@ -1221,6 +1398,12 @@ class LicenseEngine:
         expiry_now = _authorization_now(highest)
 
         expires   = self._license_data.get('expires_at', 0)
+        if self._lease_mode:
+            # Pre-lease token on a build that requires leases: honoured only
+            # until the sunset date and only until the first lease arrives.
+            # Its own expiry can never reach past the sunset (MBT-033).
+            self._needs_online = True
+            expires = min(int(expires or 0), _lease.legacy_sunset_ts())
         days_left = max(0, (expires - expiry_now) // 86400)
 
         if expiry_now > expires:        self._state = STATE_EXPIRED
@@ -1344,6 +1527,7 @@ class LicenseEngine:
                     ),
                     license_key=key_str,
                     source='mbt_cloud',
+                    lease=str(result.get('lease') or ''),
                 )
                 if ok:
                     self._wire_cloud_backup_after_activation(result)
@@ -1392,8 +1576,13 @@ class LicenseEngine:
         license_key: str = '',
         duration_days: int | None = None,
         source: str = 'mbt_cloud',
+        lease: str = '',
     ) -> Tuple[bool, str]:
-        """Mirror a server-validated cloud license onto this device (no local key signature)."""
+        """Mirror a server-validated cloud license onto this device (no local key signature).
+
+        With leases required (MBT-033) the Portal's signed lease is what grants
+        use; the local mirror only remembers the key for the next lease fetch.
+        """
         local_now = int(time.time())
         allocated = duration_days
         if not allocated and expires_at:
@@ -1448,6 +1637,18 @@ class LicenseEngine:
                 self._license_data = {}
                 self._state = STATE_UNACTIVATED
                 return False, 'Activation could not be saved on this PC — try again.'
+            self._legacy_data = lic
+        if self._lease_mode:
+            ok_lease, lease_msg = (False, '')
+            if lease:
+                ok_lease, lease_msg = self.install_lease(lease)
+            if not ok_lease:
+                ok_lease, lease_msg = self.refresh_lease(timeout=6.0)
+            if not ok_lease:
+                logger.warning('Activated without a lease yet: %s', lease_msg)
+            plan_name = PLANS.get(self.plan, {}).get('name', self.plan)
+            if ok_lease:
+                return True, f"Cloud license activated! Plan: {plan_name}"
         plan_name = PLANS.get(lic['plan'], {}).get('name', lic['plan'])
         return True, f"Cloud license activated! Plan: {plan_name} ({allocated} days)"
 
@@ -1499,6 +1700,13 @@ class LicenseEngine:
             self.store.set('tampered', False)
             self.store.set('revoked', True)
             self.store.set('cloud_license_key', '')
+            # A revoke only ever reduces entitlement, so an unsigned one is
+            # honoured; the cached lease goes with it.
+            self.store.clear_lease()
+            self._lease_payload = None
+            self._lease_decision = None
+            self._derived = None
+            self._legacy_data = {}
             self._license_data = {}
             self._state = STATE_INACTIVE
             self.store.log('REVOKED', reason)
@@ -1550,6 +1758,17 @@ class LicenseEngine:
                 self.store.set('highest_ts_seen', local_now)
             self._evaluate_state()
             self.store.log('EXTENDED', f"+{extra_days} days · {reason}")
+        if self._lease_mode and expires_at:
+            # The local mirror never grants more than the lease. When the
+            # server reports a different expiry, fetch a fresh lease.
+            p = self._lease_payload or {}
+            try:
+                new_ts = int(datetime.fromisoformat(
+                    str(expires_at).replace('Z', '+00:00')).timestamp())
+            except Exception:
+                new_ts = 0
+            if not p or (new_ts and new_ts != p.get('license_expires_at')):
+                self.refresh_lease_async()
         return True, f"License extended by {extra_days} days."
 
     def apply_cloud_validation(self, ok: bool, payload: dict | None = None, message: str = '') -> Tuple[bool, str]:
@@ -1583,6 +1802,17 @@ class LicenseEngine:
         Force online confirmation after grace_days without a successful cloud check.
         Returns (still_allowed, message).
         """
+        if self._lease_mode:
+            with self._lock:
+                self._evaluate_state()
+            if self.lease_usable():
+                d = self._lease_decision
+                if d.decision == _lease.DECISION_VALID:
+                    return True, f'Lease valid ({d.seconds_left // 86400}d left offline)'
+                if d.decision == _lease.DECISION_GRACE:
+                    return False, (f'Connect to the internet to confirm the licence '
+                                   f'({max(1, d.seconds_left // 86400)}d grace left)')
+                return False, 'Connect to the internet to confirm the licence'
         last_ok = int(self.store.get('last_cloud_ok_ts') or 0)
         # First cloud sync: seed last_ok on first successful online path only
         if not last_ok:
@@ -1614,6 +1844,12 @@ class LicenseEngine:
 
     @property
     def state(self) -> str:
+        if self._lease_mode:
+            # Signed lease decides; forgeable store flags are not consulted.
+            with self._lock:
+                self._evaluate_state()
+                if self.lease_usable():
+                    return self._state
         with self._lock:
             # Stale clock-tamper flags must not override a decryptable license.
             if self.store.get('tampered') and not self._license_data:
@@ -1644,6 +1880,13 @@ class LicenseEngine:
         an already-activated shop — that maps to STATE_CRITICAL and still opens.
         Hard blocks: tamper, revoke without token, expired, unactivated.
         """
+        if self._lease_mode:
+            with self._lock:
+                self._evaluate_state()
+                if self.lease_usable():
+                    return self._state in (
+                        STATE_ACTIVE, STATE_EXPIRING, STATE_WARNING, STATE_CRITICAL,
+                    )
         if self.store.get('tampered') and not self._license_data:
             return False
         if self.store.get('tampered') and self._license_data:
@@ -1665,12 +1908,16 @@ class LicenseEngine:
         inner, _did = _resolve_inner_license_token()
         if inner:
             return True
+        if self._lease_mode and self._lease_payload is not None:
+            return True
         return bool(self._license_data and self._license_data.get('expires_at'))
 
     @property
     def days_remaining(self) -> int:
         exp = self._license_data.get('expires_at', 0)
         if not exp: return 0
+        if self._lease_mode and not self.lease_usable():
+            exp = min(int(exp), _lease.legacy_sunset_ts())
         highest = int(self.store.get('highest_ts_seen', 0) or 0)
         actual_now = _authorization_now(highest)
         return max(0, (exp - actual_now) // 86400)
@@ -1715,15 +1962,156 @@ class LicenseEngine:
             'last_sync':       self.store.get('last_sync_ts', 0),
             'tamper_count':    self._tamper_count,
             'source':          lic.get('source') or ('mbt_cloud' if lic.get('license_key') else 'license_engine'),
+            # MBT-008: never hand out the full key (it used to reset admin
+            # passwords and is still the activation credential).
             'license_key':     lic.get('license_key') or self.store.get('cloud_license_key') or '',
             'revoked':         bool(self.store.get('revoked')),
             'tampered':        bool(self.store.get('tampered')),
-            'requires_online': bool(self.store.get('requires_online') or self.store.get('offline_lock')),
+            'requires_online': bool(self.store.get('requires_online') or self.store.get('offline_lock')
+                                    or self._needs_online),
             'offline_lock':    bool(self.store.get('offline_lock')),
             'last_cloud_ok':   last_ok,
             'last_cloud_check': last_check,
             'offline_days':    offline_days,
+            'lease':           self._lease_status(),
         }
+
+    def _lease_status(self) -> dict:
+        if not self._lease_mode:
+            return {'required': False}
+        p = self._lease_payload or {}
+        d = self._lease_decision
+        return {
+            'required': True,
+            'present': bool(p),
+            'decision': d.decision if d is not None else (self._lease_error or 'none'),
+            'issued_at': p.get('issued_at'),
+            'not_after': p.get('not_after'),
+            'grace_until': p.get('grace_until'),
+            'needs_online': bool(self._needs_online),
+        }
+
+    # ── Lease install / refresh (network only here, never on the hot path) ──
+
+    def install_lease(self, token: str, *, expected_nonce: str = '') -> Tuple[bool, str]:
+        """Verify and cache a Portal lease. Tampered or foreign leases are refused."""
+        try:
+            p = _lease.verify_lease(token)
+        except _lease.LeaseError as e:
+            self.store.log('LEASE_REJECTED', e.code)
+            return False, f'Lease rejected ({e.code})'
+        if expected_nonce and p.get('client_nonce') != expected_nonce:
+            self.store.log('LEASE_REJECTED', 'nonce mismatch')
+            return False, 'Lease rejected (stale reply)'
+        now = _authorization_now(int(self.store.get('highest_ts_seen', 0) or 0))
+        d = _lease.decide(p, device_ids=self._lease_device_candidates(), now=now)
+        if d.decision == _lease.DECISION_WRONG_DEVICE:
+            self.store.log('LEASE_REJECTED', 'lease is for another device')
+            return False, 'Lease rejected (other device)'
+        cur = self._lease_payload
+        if cur is None:
+            try:
+                cur = _lease.verify_lease(self.store.get_lease())
+            except _lease.LeaseError:
+                cur = None
+        if cur and int(p.get('issued_at') or 0) < int(cur.get('issued_at') or 0):
+            self.store.log('LEASE_REJECTED', 'older than the cached lease')
+            return False, 'Lease rejected (older than current)'
+        with self._lock:
+            self.store.set_lease(token)
+            self._lease_payload = p
+            self._lease_error = ''
+            if expected_nonce:
+                # Fresh, nonce-bound reply: the signed issued_at is server time.
+                _TRUSTED_TIME_CACHE['ts'] = int(p['issued_at'])
+                _TRUSTED_TIME_CACHE['fetched_at'] = time.time()
+                _TRUSTED_TIME_CACHE['fail_until'] = 0.0
+            self._evaluate_state()
+        self.store.log('LEASE_INSTALLED',
+                       f"{p.get('typ')}/{p.get('status')} plan={p.get('plan')} "
+                       f"not_after={p.get('not_after')}")
+        return True, 'Lease installed'
+
+    def lease_refresh_due(self) -> bool:
+        if not self._lease_mode:
+            return False
+        with self._lock:
+            self._evaluate_state()
+        if not self.lease_usable():
+            return True
+        d = self._lease_decision
+        if d.decision != _lease.DECISION_VALID:
+            return True
+        p = self._lease_payload or {}
+        issued = int(p.get('issued_at') or 0)
+        window = max(1, int(p.get('not_after') or 0) - issued)
+        age = max(0, int(time.time()) - issued)
+        return age > 86400 or d.seconds_left < window // 2
+
+    def refresh_lease(self, timeout: float = 8.0) -> Tuple[bool, str]:
+        """Ask the Portal for a fresh lease. Bounded, backed off, never raises."""
+        if not self._lease_mode:
+            return False, 'Leases are not required by this build'
+        if not _LEASE_BREAKER.allow():
+            return False, 'Licence server was unreachable recently; will retry later'
+        key = str((self._legacy_data or {}).get('license_key')
+                  or self.store.get('cloud_license_key') or '').strip()
+        if not key:
+            return False, 'No licence key on this PC'
+        try:
+            from backend.cloud.net_gate import network_up, bounded_timeout
+            if not network_up(1.0):
+                return False, 'Offline'
+            read_timeout = bounded_timeout(timeout, ceiling=15.0)
+        except Exception:
+            read_timeout = min(float(timeout or 8.0), 15.0)
+        try:
+            from backend.cloud.platform_service import portal_api_base
+            base = portal_api_base()
+        except Exception:
+            base = (os.environ.get('MBT_PORTAL_URL') or 'https://portal.mugobyte.com').rstrip('/')
+        primary = ''
+        try:
+            from backend.cloud_backup.device_manager import get_or_create_device_id
+            primary = str(get_or_create_device_id() or '')
+        except Exception:
+            primary = ''
+        ids = self._lease_device_candidates()
+        primary = primary or (ids[0] if ids else self.device_id)
+        aliases = [i for i in ids if i != primary][:4]
+        import secrets as _secrets
+        nonce = _secrets.token_hex(16)
+        try:
+            r = requests.post(
+                f'{base}/api/public/licenses/lease',
+                json={'license_key': key, 'device_id': primary,
+                      'device_aliases': aliases, 'client_nonce': nonce},
+                headers={'Accept': 'application/json'},
+                timeout=(3.0, read_timeout),
+            )
+        except Exception as e:
+            _lease_breaker_failure()
+            logger.info('Lease refresh failed: %s', e)
+            return False, 'Licence server unreachable'
+        try:
+            body = r.json() if r.content else {}
+        except Exception:
+            body = {}
+        if r.status_code >= 500:
+            _lease_breaker_failure()
+            return False, str((body or {}).get('error') or f'Licence server error {r.status_code}')
+        _LEASE_BREAKER.record_success()
+        token = str((body or {}).get('lease') or '')
+        if r.status_code >= 400 or not token:
+            # An unsigned refusal never removes a signed lease; it just ends naturally.
+            self.store.log('LEASE_REFRESH_DENIED', str((body or {}).get('error') or r.status_code)[:200])
+            return False, str((body or {}).get('error') or 'Lease refused')
+        return self.install_lease(token, expected_nonce=nonce)
+
+    def refresh_lease_async(self) -> None:
+        if not self._lease_mode:
+            return
+        threading.Thread(target=self.refresh_lease, name='LeaseRefresh', daemon=True).start()
 
     def revalidate(self):
         with self._lock:
@@ -1738,6 +2126,10 @@ class LicenseEngine:
 UNACTIVATED_SHOP_WRITE_MESSAGE = (
     "This computer is not activated. Shop changes are blocked until a valid licence "
     "is activated from the license screen. Your shop data is unchanged."
+)
+LEASE_NEEDS_ONLINE_MESSAGE = (
+    "This computer must confirm its licence online. New sales and other shop "
+    "updates are blocked until it reconnects to the internet. Your shop data is unchanged."
 )
 EXPIRED_SHOP_WRITE_MESSAGE = (
     "License expired. New sales, inventory changes, and other shop updates are blocked. "
@@ -1795,6 +2187,8 @@ def protected_write_block_reason(engine=None) -> str:
             return ''
         state = eng.state
         if state == STATE_EXPIRED:
+            if getattr(eng, '_needs_online', False):
+                return LEASE_NEEDS_ONLINE_MESSAGE
             return EXPIRED_SHOP_WRITE_MESSAGE
         has_token = False
         try:
