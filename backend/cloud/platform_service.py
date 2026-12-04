@@ -229,12 +229,62 @@ def service_rpc(function_name: str, payload: dict) -> Any:
     return r.json() if r.content else None
 
 
+SYNC_MAX_SOURCE_VERSION = 2_147_483_647
+SYNC_MAX_FUTURE = timedelta(days=1)
+
+
+def sync_payload_hash(payload: dict) -> str:
+    import hashlib
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def clean_sync_entities(entities: list, now: datetime | None = None) -> list[dict]:
+    """Check client entities before ingest (MBT-016). Raises ValueError.
+
+    payload_hash is always recomputed here; the client value is dropped.
+    source_version must be a whole number 1..2^31-1 (a huge version used to
+    freeze a row against later updates). source_updated_at may not be more
+    than a day ahead.
+    """
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for i, ent in enumerate(entities or []):
+        if not isinstance(ent, dict):
+            raise ValueError(f'entity {i}: must be an object')
+        payload = ent.get('payload')
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError(f'entity {i}: payload must be an object')
+        ver = ent.get('source_version')
+        if isinstance(ver, bool) or not isinstance(ver, int):
+            raise ValueError(f'entity {i}: source_version must be a whole number')
+        if not 1 <= ver <= SYNC_MAX_SOURCE_VERSION:
+            raise ValueError(f'entity {i}: source_version out of range')
+        raw_ts = str(ent.get('source_updated_at') or '').strip()
+        try:
+            ts = datetime.fromisoformat(raw_ts.replace('Z', '+00:00'))
+        except ValueError:
+            raise ValueError(f'entity {i}: source_updated_at is not a date') from None
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if ts > now + SYNC_MAX_FUTURE:
+            raise ValueError(f'entity {i}: source_updated_at is in the future')
+        clean = dict(ent)
+        clean['payload'] = payload
+        clean['payload_hash'] = sync_payload_hash(payload)
+        out.append(clean)
+    return out
+
+
 def ingest_sync_batch(
     org_id: str,
     device_identifier: str,
     idempotency_key: str,
     entities: list[dict],
 ) -> dict:
+    entities = clean_sync_entities(entities)
     devices = service_select(
         'devices',
         f'device_id=eq.{quote(str(device_identifier), safe="")}'
