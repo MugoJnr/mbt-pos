@@ -158,6 +158,11 @@ def get_jwt_secret() -> str:
     return _read_or_create_secret("MBT_JWT_SECRET", ".jwt_secret")
 
 
+def get_audit_chain_secret() -> str:
+    """Local key for the audit log hash chain (MBT-017)."""
+    return _read_or_create_secret("MBT_AUDIT_CHAIN_KEY", ".audit_chain_key")
+
+
 def get_activation_hmac_secret() -> str:
     """Server-side activation HMAC secret. Never expose to a desktop client."""
     return _read_or_create_secret(

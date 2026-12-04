@@ -1220,6 +1220,14 @@ def _protect_audit_log(conn: sqlite3.Connection):
         "BEFORE DELETE ON audit_log BEGIN "
         "SELECT RAISE(ABORT, 'audit history cannot be deleted'); END"
     )
+    # Hash chain + anchor file: a dropped trigger and an edited or deleted
+    # row is reported at the next start (MBT-017).
+    try:
+        from desktop.utils import audit_chain
+        audit_chain.ensure_schema(conn)
+        audit_chain.startup_check(conn)
+    except Exception:
+        logger.warning('audit chain start-up check failed', exc_info=True)
 def _sale_day_expr(alias: str = '') -> str:
     """SQL: business/reporting day for a sale (sale_date or date(created_at))."""
     from desktop.utils.shop_time import sale_day_sql
@@ -1258,9 +1266,41 @@ def set_audit_source(source: str) -> None:
     _audit_source.set(source or 'till')
 
 
-def _audit(user_id, username, action, module='system', details='', conn=None, source=None, ip_address=None):
+class AuditWriteError(RuntimeError):
+    """A privileged change could not be audited, so it must not happen."""
+
+
+# Actions that change money, stock, users, roles or security settings. If
+# the audit row for one of these cannot be written inside the caller's
+# transaction, the error is raised so the change is rolled back (MBT-017).
+_PRIVILEGED_AUDIT_WORDS = (
+    'VOID', 'REFUND', 'RETURN', 'DELETE', 'ADJUST', 'PRICE', 'DISCOUNT',
+    'ROLE', 'PERMISSION', 'PASSWORD', 'PIN', 'USER', 'RESET', 'REVERS',
+    'CORRECT', 'APPROVE', 'SETTINGS', 'LICENSE', 'RESTORE', 'WRITE_OFF',
+    'ARCHIVE', 'CANCEL',
+)
+
+
+def _is_privileged_action(action) -> bool:
+    name = str(action or '').upper()
+    if any(word in name for word in ('FAIL', 'DENIED', 'BLOCKED')):
+        return False
+    return any(word in name for word in _PRIVILEGED_AUDIT_WORDS)
+
+
+def _audit(user_id, username, action, module='system', details='', conn=None, source=None,
+           ip_address=None, strict=None):
+    """Write one audit row and chain it.
+
+    strict=None: raise AuditWriteError when a privileged action cannot be
+    recorded inside the caller's transaction (conn given). With its own
+    connection the change has already been committed elsewhere, so a failure
+    is logged and False is returned.
+    """
+    if strict is None:
+        strict = conn is not None and _is_privileged_action(action)
+    own = conn is None
     try:
-        own = conn is None
         db = conn if conn is not None else _db_light()
         cols = {r[1] for r in db.execute("PRAGMA table_info(audit_log)").fetchall()}
         role = ''
@@ -1288,11 +1328,28 @@ def _audit(user_id, username, action, module='system', details='', conn=None, so
             f"INSERT INTO audit_log ({','.join(fields)}) VALUES ({placeholders})",
             values,
         )
+        try:
+            from desktop.utils import audit_chain
+            audit_chain.seal_pending(db)
+        except Exception as e:
+            # The row is written; it is sealed by the next write or start-up.
+            logger.warning(f"Audit chain seal deferred: {e}")
         if own:
             db.commit()
             db.close()
+        return True
     except Exception as e:
         logger.warning(f"Audit log: {e}")
+        if own:
+            try:
+                db.close()
+            except Exception:
+                pass
+        if strict:
+            raise AuditWriteError(
+                f'This change was not saved because it could not be recorded in the audit log ({e}).'
+            ) from e
+        return False
 
 
 # ══════════════════════════════════════════════════════════════════════════════
