@@ -36,31 +36,38 @@ def check_pw(pw, h):
     return _check_pw(pw.decode() if isinstance(pw, bytes) else pw, h)
 
 app = Flask(__name__)
-_login_attempts = {}
-_login_attempts_lock = threading.Lock()
-_LOGIN_WINDOW_SECONDS = int(os.environ.get('MBT_LOGIN_WINDOW_SECONDS', '300'))
-_LOGIN_MAX_ATTEMPTS = int(os.environ.get('MBT_LOGIN_MAX_ATTEMPTS', '10'))
+# MBT-013: failed sign-ins are counted per real visitor IP (CF-Connecting-IP
+# behind the tunnel), per account and per IP, and persist across restarts.
+from backend import login_limiter as _login_limiter
+from backend.request_ip import client_ip as _request_client_ip
+
+_login_attempts = _login_limiter._memory  # in-memory fallback; tests may clear it
 
 
-def _login_rate_limited(client_key: str) -> tuple[bool, int]:
-    """Small fixed-window limiter for the local/Portal login edge."""
-    now = time.time()
-    with _login_attempts_lock:
-        attempts = [
-            ts for ts in _login_attempts.get(client_key, [])
-            if now - ts < _LOGIN_WINDOW_SECONDS
-        ]
-        _login_attempts[client_key] = attempts
-        if len(attempts) >= _LOGIN_MAX_ATTEMPTS:
-            retry_after = max(1, int(_LOGIN_WINDOW_SECONDS - (now - attempts[0])))
-            return True, retry_after
-        attempts.append(now)
-        return False, 0
+def _login_failures_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), 'login_failures.db')
 
 
-def _clear_login_attempts(client_key: str) -> None:
-    with _login_attempts_lock:
-        _login_attempts.pop(client_key, None)
+def _login_keys(account: str, scope: str = 'local') -> dict:
+    return _login_limiter.bucket_keys(_request_client_ip(request), account, scope)
+
+
+def _login_blocked(keys: dict) -> tuple[bool, int]:
+    return _login_limiter.check(_login_failures_path(), keys)
+
+
+def _login_failed(keys: dict) -> None:
+    _login_limiter.record_failure(_login_failures_path(), keys)
+
+
+def _login_succeeded(keys: dict) -> None:
+    _login_limiter.clear_success(_login_failures_path(), keys)
+
+
+def _too_many_logins(retry_after: int):
+    response = jsonify({'error': 'Too many login attempts. Try again later.'})
+    response.headers['Retry-After'] = str(retry_after)
+    return response, 429
 
 
 _ALLOWED_ORIGINS = {
@@ -1046,7 +1053,7 @@ def log_action(action, module='system', details=''):
             user.get('username') or 'system',
             action, module, details,
             source='web',
-            ip_address=request.remote_addr,
+            ip_address=_request_client_ip(request),
         )
     except Exception as e:
         logger.error(f"Audit log error: {e}")
@@ -1059,12 +1066,10 @@ def login():
     data = request.json or {}
     username = (data.get('username') or '').strip()
     password = data.get('password', '').encode()
-    client_key = f"{request.remote_addr or 'unknown'}:{username.lower()}"
-    limited, retry_after = _login_rate_limited(client_key)
+    login_keys = _login_keys(username)
+    limited, retry_after = _login_blocked(login_keys)
     if limited:
-        response = jsonify({'error': 'Too many login attempts. Try again later.'})
-        response.headers['Retry-After'] = str(retry_after)
-        return response, 429
+        return _too_many_logins(retry_after)
 
     db = get_db()
     # Case-insensitive username (Admin == admin == ADMIN)
@@ -1080,12 +1085,14 @@ def login():
                 user['id'] if user else None,
                 username or 'unknown',
                 'LOGIN_FAIL', 'auth', 'invalid credentials', source='web',
+                ip_address=_request_client_ip(request),
             )
         except Exception:
             logger.debug('login failure was not recorded', exc_info=True)
+        _login_failed(login_keys)
         return jsonify({'error': 'Invalid credentials'}), 401
 
-    _clear_login_attempts(client_key)
+    _login_succeeded(login_keys)
     password_text = password.decode() if isinstance(password, bytes) else str(password)
     if not str(user['password_hash']).startswith(('$2b$', '$2a$', '$2y$')):
         db.execute(
@@ -1096,7 +1103,7 @@ def login():
         db.execute("UPDATE users SET last_login=? WHERE id=?",
                    (datetime.now().isoformat(), user['id']))
     from desktop.utils.account_sessions import open_web_session
-    sid = open_web_session(db, dict(user), request.remote_addr or '')
+    sid = open_web_session(db, dict(user), _request_client_ip(request))
     db.commit()
 
     token = jwt.encode({

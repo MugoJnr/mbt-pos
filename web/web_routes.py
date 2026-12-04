@@ -520,14 +520,14 @@ def cloud_auth_login():
     password = data.get('password') or ''
     if not email or not password:
         return jsonify({'error': 'Email and password required'}), 400
+    from backend.app import (
+        _login_blocked, _login_failed, _login_keys, _login_succeeded, _too_many_logins,
+    )
+    login_keys = _login_keys(email, scope='cloud')
+    limited, retry_after = _login_blocked(login_keys)
+    if limited:
+        return _too_many_logins(retry_after)
     try:
-        from backend.app import _clear_login_attempts, _login_rate_limited
-        client_key = f"{request.remote_addr or 'unknown'}:{email}"
-        limited, retry_after = _login_rate_limited(client_key)
-        if limited:
-            response = jsonify({'error': 'Too many login attempts. Try again later.'})
-            response.headers['Retry-After'] = str(retry_after)
-            return response, 429
         from backend.cloud.platform_service import cloud_sign_in
         from backend.cloud_backup.paths import is_cloud_configured
         if not is_cloud_configured():
@@ -545,7 +545,7 @@ def cloud_auth_login():
                 max_age=60 * 60 * 24 * 30,
                 path='/api/cloud/auth',
             )
-        _clear_login_attempts(client_key)
+        _login_succeeded(login_keys)
         return response
     except Exception as e:
         from backend.cloud_backup.supabase_client import SupabaseError
@@ -553,6 +553,8 @@ def cloud_auth_login():
         msg = str(e) or ''
         low = msg.lower()
         status = getattr(e, 'status', 0) or 401
+        if isinstance(e, SupabaseError) and 400 <= status < 500 and status != 402:
+            _login_failed(login_keys)  # wrong credentials, not an outage
         # Infra outages: don't blame credentials, and don't leak vendor/quota details to visitors.
         if status == 402 or 'exceed_storage' in low or 'payment required' in low or 'restricted' in low:
             current_app.logger.error('cloud auth login blocked by supabase: %s', msg)
