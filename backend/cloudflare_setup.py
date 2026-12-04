@@ -29,7 +29,8 @@ logger = logging.getLogger('cloudflare_setup')
 
 BASE_DOMAIN = 'mugobyte.com'
 DEFAULT_PORT = 5050
-_CF_RELEASE = 'https://github.com/cloudflare/cloudflared/releases/latest/download'
+# Downloads go through backend.cloudflared_pin (pinned version + SHA-256).
+_CF_RELEASE = 'https://github.com/cloudflare/cloudflared/releases/download/2026.11.2'
 
 # Subdomains that must never be auto-assigned to a shop portal
 RESERVED_SUBDOMAINS = frozenset({
@@ -1515,11 +1516,13 @@ def download_cloudflared(log: _SetupLog) -> Path:
     if bundled and bundled.is_file():
         log.ok(f'Using bundled cloudflared: {bundled}')
         return bundled
-    url, _ = _cloudflared_download_url()
     dest = _cloudflared_bin()
     log.info('Downloading cloudflared…')
+    from backend.cloudflared_pin import CLOUDFLARED_VERSION, download_verified
     try:
-        urllib.request.urlretrieve(url, str(dest))
+        # Pinned release, SHA-256 (and Authenticode on Windows) checked
+        # before the file is put in place (MBT-020).
+        download_verified(dest)
     except Exception as e:
         raise RuntimeError(
             f'Download failed: {e}\n'
@@ -1527,9 +1530,7 @@ def download_cloudflared(log: _SetupLog) -> Path:
         ) from e
     if not dest.is_file():
         raise RuntimeError('cloudflared download did not create the file')
-    if sys.platform != 'win32':
-        dest.chmod(0o755)
-    log.ok(f'Downloaded cloudflared → {dest}')
+    log.ok(f'Downloaded cloudflared {CLOUDFLARED_VERSION} (verified) → {dest}')
     save_web_config({'cloudflared_exe': str(dest)})
     return dest
 
