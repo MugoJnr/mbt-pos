@@ -1,5 +1,9 @@
 """Portal confirm for 3.0.49. Mask keys. Do not download shop DBs."""
 from __future__ import annotations
+import os as _lg_os, sys as _lg_sys  # MBT-030 live guard
+_lg_sys.path.insert(0, _lg_os.path.dirname(_lg_os.path.abspath(__file__)))
+from _live_guard import require_live_ok as _require_live_ok  # noqa: E402
+_require_live_ok(__file__)
 
 import json
 import os

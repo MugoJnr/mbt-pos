@@ -252,6 +252,11 @@ def main() -> None:
     if args.install:
         silent_install()
     if args.publish:
+        # MBT-030: publishing writes GitHub releases and the live Portal
+        # app_updates table (service-role key). Fail closed unless confirmed.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _live_guard import require_live_ok
+        require_live_ok(__file__)
         source_published = False
         try:
             publish_source_release(vj)
