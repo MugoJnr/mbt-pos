@@ -516,12 +516,22 @@ def _brand_data_root() -> str:
     return os.path.join(base, 'MugoByte', 'MBT POS')
 
 
+def _update_job_dir() -> str:
+    # The elevated helper runs as SYSTEM, whose LOCALAPPDATA is the system
+    # profile, so on Windows the job is exchanged under ProgramData. The
+    # helper treats the job as untrusted and checks the release signature.
+    if sys.platform == 'win32':
+        prog = os.environ.get('ProgramData') or r'C:\ProgramData'
+        return os.path.join(prog, 'MugoByte', 'MBT POS', 'update_jobs')
+    return _brand_data_root()
+
+
 def update_job_path() -> str:
-    return os.path.join(_brand_data_root(), 'update_job.json')
+    return os.path.join(_update_job_dir(), 'update_job.json')
 
 
 def update_job_result_path() -> str:
-    return os.path.join(_brand_data_root(), 'update_job_result.json')
+    return os.path.join(_update_job_dir(), 'update_job_result.json')
 
 
 def install_state_path() -> str:
@@ -769,8 +779,13 @@ def build_helper_register_command(helper_script: str) -> list[str]:
     ]
 
 
-def write_update_job(installer_path: str, sha256: str, version: str) -> str:
-    """Write constrained job file for the elevated helper. Returns request_id."""
+def write_update_job(installer_path: str, sha256: str, version: str,
+                     signature: str = '') -> str:
+    """Write constrained job file for the elevated helper. Returns request_id.
+
+    The helper re-checks everything here against the release signature, so
+    a hand-written job file cannot get an unsigned installer run as SYSTEM.
+    """
     if not is_safe_installer_path(installer_path):
         raise ValueError('installer path not allowlisted')
     want = normalize_checksum(sha256)
@@ -782,6 +797,7 @@ def write_update_job(installer_path: str, sha256: str, version: str) -> str:
         'installer_path': os.path.abspath(installer_path),
         'sha256': want,
         'version': (version or '').lstrip('v'),
+        'signature': ''.join((signature or '').split()),
         'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
         # Explicitly no command / args field — helper hardcodes /S only
     }
@@ -1015,6 +1031,7 @@ class UpdateChecker:
         self._pending_version = None
         self._pending_asset_url = ''
         self._pending_checksum = ''
+        self._pending_signature = ''
         self._pending_notes = ''
         self._expected_bytes = 0
         self._download_warned_version = ''
@@ -1114,6 +1131,26 @@ class UpdateChecker:
     def has_verified_checksum(self) -> bool:
         return bool(normalize_checksum(self._pending_checksum))
 
+    def _ensure_release_signature(self) -> str:
+        """Fetch <asset>.sig once if the release has one. '' when absent."""
+        if not self._pending_signature and self._pending_asset_url:
+            from backend.update_signing import fetch_sidecar_signature
+            headers = {'User-Agent': f'MBT-POS/{self.current_version}'}
+            try:
+                self._pending_signature = fetch_sidecar_signature(
+                    self._pending_asset_url,
+                    lambda url: _http_get_text(url, headers))
+            except Exception as e:
+                logger.info('release signature fetch failed: %s', e)
+        return self._pending_signature or ''
+
+    def release_signature_status(self, checksum: str | None = None) -> tuple[bool, str]:
+        """(ok, detail) for the pending release against the pinned key."""
+        from backend.update_signing import verify_release
+        want = normalize_checksum(checksum or self._pending_checksum)
+        return verify_release(self._pending_version or '', want,
+                              self._ensure_release_signature())
+
     def can_unattended_install(self) -> tuple[bool, str]:
         """Whether silent auto-install is allowed right now (no UAC path)."""
         if not self._installer_path or not os.path.isfile(self._installer_path):
@@ -1130,6 +1167,9 @@ class UpdateChecker:
             return False, detail
         if not is_update_helper_registered():
             return False, 'helper_not_registered'
+        ok_sig, sig_detail = self.release_signature_status()
+        if not ok_sig:
+            return False, f'release_not_signed:{sig_detail}'
         return True, ''
 
     # ── Core loop ──────────────────────────────────────────────────────────────
@@ -1883,7 +1923,24 @@ class UpdateChecker:
                 'Publish SHA-256 with the GitHub release (notes tag or '
                 '.sha256 sidecar), then check for updates again.')
 
+        ok_sig, sig_detail = self.release_signature_status(checksum)
+        if not ok_sig and sig_detail == 'bad_signature':
+            # A signature is there but does not match: treat as tampered.
+            return False, (
+                'Update file failed signature verification.\n\n'
+                'The installer will not run. MBT POS will re-download it.')
+
         use_helper = is_update_helper_registered()
+        if use_helper and not ok_sig:
+            if unattended:
+                return False, (
+                    'Automatic install blocked: this release is not signed '
+                    f'with the MBT POS release key ({sig_detail}).\n\n'
+                    'Click Update and approve the Windows permission prompt '
+                    'to install it.')
+            # Manual Update: the elevated helper only runs signed releases,
+            # so fall back to the Windows UAC prompt the user approves.
+            use_helper = False
         if unattended and not use_helper:
             return False, (
                 'Automatic install blocked: elevated update helper is not '
@@ -1917,10 +1974,12 @@ class UpdateChecker:
                             'Elevated helper requires a SHA-256 checksum.\n\n'
                             'Re-download the update after the release publishes '
                             'checksum metadata, or install manually from USB.')
-                    write_update_job(installer_path, checksum, install_ver)
+                    write_update_job(installer_path, checksum, install_ver,
+                                     signature=self._pending_signature)
                 except Exception as e:
                     return False, f'Could not prepare update job: {e}'
 
+                result_file = update_job_result_path()
                 lines = [
                     '@echo off',
                     f':: MBT POS unattended update — PID {pid}',
@@ -1942,14 +2001,14 @@ class UpdateChecker:
                     ':: Wait for helper result (up to ~10 minutes)',
                     'set /a waits=0',
                     ':waitresult',
-                    f'if exist "%LOCALAPPDATA%\\MugoByte\\MBT POS\\update_job_result.json" goto gotresult',
+                    f'if exist "{result_file}" goto gotresult',
                     'timeout /t 2 /nobreak >nul',
                     'set /a waits+=1',
                     'if %waits% lss 300 goto waitresult',
                     f'echo [%date% %time%] Install FAILED v{install_ver} err=timeout >> "{update_log}"',
                     'goto end',
                     ':gotresult',
-                    f'findstr /C:"\\"ok\\": true" /C:"\\"ok\\":true" "%LOCALAPPDATA%\\MugoByte\\MBT POS\\update_job_result.json" >nul',
+                    f'findstr /C:"\\"ok\\": true" /C:"\\"ok\\":true" "{result_file}" >nul',
                     'if errorlevel 1 (',
                     f'  echo [%date% %time%] Install FAILED v{install_ver} err=helper_result >> "{update_log}"',
                     '  goto end',
@@ -2088,5 +2147,6 @@ class UpdateChecker:
         self._installer_path  = None
         self._pending_version = None
         self._pending_checksum = ''
+        self._pending_signature = ''
         self._pending_asset_url = ''
         self._expected_bytes = 0
