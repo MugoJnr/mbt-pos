@@ -224,3 +224,38 @@ def startup_check(conn: sqlite3.Connection) -> dict:
     except Exception as exc:
         logger.warning('audit chain seal failed: %s', exc)
     return result
+
+
+def after_restore(conn: sqlite3.Connection, details: str) -> None:
+    """Re-seal a database that was just restored and record the restore.
+
+    A backup made on another PC (or before a reinstall) was chained with a
+    different key, so its chain is kept aside as audit_chain_before_restore_*
+    and a new chain starts here. The old anchor file belonged to the replaced
+    database and is rewritten.
+    """
+    import time
+    ensure_schema(conn)
+    try:
+        ok = verify_chain_ignoring_anchor(conn)
+    except Exception:
+        ok = False
+    if not ok:
+        stamp = time.strftime('%Y%m%d%H%M%S')
+        conn.execute('DROP TRIGGER IF EXISTS audit_chain_no_update')
+        conn.execute('DROP TRIGGER IF EXISTS audit_chain_no_delete')
+        conn.execute(f'ALTER TABLE audit_chain RENAME TO audit_chain_before_restore_{stamp}')
+        ensure_schema(conn)
+        details += f' | previous chain kept as audit_chain_before_restore_{stamp}'
+    conn.execute(
+        "INSERT INTO audit_log (user_id, username, action, module, details) "
+        "VALUES (NULL, 'system', 'DATABASE_RESTORED', 'security', ?)", (details[:2000],))
+    seal_pending(conn)
+    conn.commit()
+    write_anchor(conn)
+
+
+def verify_chain_ignoring_anchor(conn: sqlite3.Connection) -> bool:
+    result = verify_chain(conn)
+    rest = [p for p in result['problems'] if 'anchor' not in p and 'missing or changed' not in p]
+    return not rest

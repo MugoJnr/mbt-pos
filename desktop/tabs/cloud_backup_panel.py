@@ -436,6 +436,8 @@ class CloudBackupPanel(QWidget):
     # Restore checks that need the owner to say yes (MBT-010 / MBT-027).
     _CONFIRM_FLAGS = {
         'legacy_format': 'allow_legacy',
+        'rollback': 'allow_rollback',
+        'foreign_shop': 'allow_foreign_shop',
     }
 
     def _start_restore(self, bak, flags: dict):

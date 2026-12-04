@@ -129,16 +129,110 @@ def sqlite_snapshot_ok(path: str) -> bool:
         conn.close()
 
 
-def install_verified_snapshot(live: str, snapshot: str) -> str:
+REQUIRED_SHOP_TABLES = ('users', 'products', 'sales', 'audit_log')
+
+
+def _ro(path: str):
+    return sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=5)
+
+
+def _tables(conn) -> set:
+    return {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+
+def _one(conn, sql, default=None):
+    try:
+        row = conn.execute(sql).fetchone()
+    except sqlite3.Error:
+        return default
+    return row[0] if row and row[0] is not None else default
+
+
+def assess_snapshot(live: str, snapshot: str) -> dict:
+    """Compare a snapshot with the shop database it would replace (MBT-027).
+
+    shop_db: the live file is an MBT shop database (has users and sales).
+    in_use: the live shop has recorded sales (not a fresh install).
+    foreign: both carry a shop_instance_id and they differ.
+    rollback_sales: live sales newer than the newest sale in the snapshot.
+    """
+    out = {'shop_db': False, 'in_use': False, 'missing_tables': [], 'foreign': False,
+           'rollback_sales': 0, 'live_shop': '', 'snapshot_shop': '',
+           'snapshot_newest': '', 'live_newest': ''}
+    if not os.path.isfile(live):
+        return out
+    try:
+        lc = _ro(live)
+    except sqlite3.Error:
+        return out
+    try:
+        lt = _tables(lc)
+        if not {'users', 'sales'} <= lt:
+            return out
+        out['shop_db'] = True
+        out['in_use'] = bool(_one(lc, 'SELECT COUNT(*) FROM sales', 0))
+        out['live_shop'] = str(_one(
+            lc, "SELECT value FROM system_settings WHERE key='shop_instance_id'", '') or '')
+        out['live_newest'] = str(_one(lc, 'SELECT MAX(created_at) FROM sales', '') or '')
+        sc = _ro(snapshot)
+        try:
+            st = _tables(sc)
+            out['missing_tables'] = [t for t in REQUIRED_SHOP_TABLES if t not in st]
+            out['snapshot_shop'] = str(_one(
+                sc, "SELECT value FROM system_settings WHERE key='shop_instance_id'", '') or '')
+            out['snapshot_newest'] = str(_one(sc, 'SELECT MAX(created_at) FROM sales', '') or '')
+        finally:
+            sc.close()
+        out['foreign'] = bool(out['live_shop'] and out['snapshot_shop']
+                              and out['live_shop'] != out['snapshot_shop'])
+        if out['in_use']:
+            newest = out['snapshot_newest']
+            try:
+                out['rollback_sales'] = int(lc.execute(
+                    'SELECT COUNT(*) FROM sales WHERE created_at > ?', (newest,)
+                ).fetchone()[0]) if newest else int(_one(lc, 'SELECT COUNT(*) FROM sales', 0))
+            except sqlite3.Error:
+                out['rollback_sales'] = 0
+    finally:
+        lc.close()
+    return out
+
+
+def install_verified_snapshot(live: str, snapshot: str, *, allow_rollback: bool = False,
+                              allow_foreign_shop: bool = False) -> str:
     """Replace the shop database with a snapshot that has already been checked.
 
     A damaged or unreadable snapshot raises RestoreError and leaves the shop
     file where it was. The previous shop file is copied aside before the swap.
+
+    When the live file is a shop database that is in use, the snapshot must
+    be a shop database too, and replacing it with another shop's data or
+    with an older copy (which brings back old users, passwords, prices and
+    removes later sales and audit rows) needs allow_foreign_shop /
+    allow_rollback, which the owner gives after a warning. The restore is
+    written to the restored audit log (MBT-027).
     """
     if not sqlite_snapshot_ok(snapshot):
         raise RestoreError(
             'This backup is damaged and was not restored. The shop on this computer was not changed.'
         )
+    facts = assess_snapshot(live, snapshot)
+    if facts['shop_db'] and facts['missing_tables']:
+        raise RestoreError(
+            'This file is not an MBT POS shop database (missing: '
+            + ', '.join(facts['missing_tables']) + '). Nothing was changed.')
+    if facts['in_use'] and facts['foreign'] and not allow_foreign_shop:
+        raise RestoreConfirmationRequired(
+            'This backup is from a different shop database. Restoring it replaces '
+            'every user, sale and setting on this till with that shop\'s data.',
+            'foreign_shop')
+    if facts['in_use'] and facts['rollback_sales'] and not allow_rollback:
+        raise RestoreConfirmationRequired(
+            f"This backup is older than the shop on this till. {facts['rollback_sales']} "
+            'sale(s) recorded after it, and any later user, password, price and audit '
+            'changes, will be removed from this till (a copy of the current database is kept).',
+            'rollback')
     live = os.path.abspath(live)
     parent = os.path.dirname(live) or '.'
     os.makedirs(parent, exist_ok=True)
@@ -177,6 +271,8 @@ def install_verified_snapshot(live: str, snapshot: str) -> str:
                     os.remove(side)
                 except OSError:
                     pass
+        if facts['shop_db']:
+            _record_restore(live, pre, facts)
         return pre
     except RestoreError:
         raise
@@ -190,6 +286,26 @@ def install_verified_snapshot(live: str, snapshot: str) -> str:
                 os.remove(incoming)
             except OSError:
                 pass
+
+
+def _record_restore(live: str, pre: str, facts: dict) -> None:
+    """Write the restore into the restored audit log and re-seal its chain."""
+    details = (
+        f"Database replaced from backup. Previous copy: {os.path.basename(pre) or '-'}. "
+        f"Snapshot newest sale {facts.get('snapshot_newest') or '-'}, "
+        f"live newest sale {facts.get('live_newest') or '-'}, "
+        f"sales rolled back {facts.get('rollback_sales') or 0}, "
+        f"other shop {'yes' if facts.get('foreign') else 'no'}."
+    )
+    try:
+        conn = sqlite3.connect(live, timeout=5)
+        try:
+            from desktop.utils import audit_chain
+            audit_chain.after_restore(conn, details)
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning('restore was not written to the audit log', exc_info=True)
 
 
 def _utc_now() -> str:
@@ -286,6 +402,8 @@ class RestoreManager:
         password: str = '',
         replace: bool = True,
         allow_legacy: bool = False,
+        allow_rollback: bool = False,
+        allow_foreign_shop: bool = False,
     ) -> dict:
         """
         Download → decrypt → unzip → replace live DB (with .pre_restore backup).
@@ -348,7 +466,8 @@ class RestoreManager:
             live = get_db_path()
             if replace:
                 self._emit('Replacing local database…', 80)
-                install_verified_snapshot(live, snap)
+                install_verified_snapshot(live, snap, allow_rollback=allow_rollback,
+                                          allow_foreign_shop=allow_foreign_shop)
 
             try:
                 client.log_restore({
@@ -380,9 +499,12 @@ class RestoreManager:
             except Exception:
                 pass
 
-    def restore_latest(self, password: str = '', allow_legacy: bool = False) -> dict:
+    def restore_latest(self, password: str = '', allow_legacy: bool = False,
+                       allow_rollback: bool = False, allow_foreign_shop: bool = False) -> dict:
         latest = self.latest_backup()
         if not latest:
             raise RestoreError('No cloud backups found for this business')
         return self.restore_from_meta(latest, password=password,
-                                      allow_legacy=allow_legacy)
+                                      allow_legacy=allow_legacy,
+                                      allow_rollback=allow_rollback,
+                                      allow_foreign_shop=allow_foreign_shop)
