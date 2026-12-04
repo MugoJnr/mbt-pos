@@ -303,6 +303,11 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
         _ensure_schema(conn)
         _SCHEMA_READY = True
         try:
+            from desktop.utils.db_guards import install as _install_db_guards
+            _install_db_guards(conn)
+        except Exception:
+            logger.warning('database guards could not be installed', exc_info=True)
+        try:
             from desktop.utils.stocktake import repair_uncosted_stocktake_shortages
             repair_uncosted_stocktake_shortages(conn)
         except Exception:
