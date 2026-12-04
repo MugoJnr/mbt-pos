@@ -65,8 +65,10 @@ def generate_license_key(plan: str = 'trial', product_id: str | None = None) -> 
     """Generate a unique license key (MBT-… for all portal products)."""
     _ = normalize_product_id(product_id)  # reserved for future per-product prefixes
     prefix = plan.upper()[:3]
-    token = secrets.token_hex(12).upper()
-    return f'MBT-{prefix}-{token[:4]}-{token[4:8]}-{token[8:12]}'
+    # 80 random bits in five groups (was 48 bits in three, MBT-015). Older
+    # three-group keys stay valid: nothing parses the group count.
+    token = secrets.token_hex(10).upper()
+    return 'MBT-' + prefix + '-' + '-'.join(token[i:i + 4] for i in range(0, 20, 4))
 
 
 def generate_activation_token(license_key: str, device_id: str, secret: str = '') -> str:

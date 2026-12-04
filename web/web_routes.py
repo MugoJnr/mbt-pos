@@ -12,6 +12,8 @@ Adds to the existing Flask backend:
 import os
 import json
 import re
+import hashlib
+import hmac
 import sqlite3
 from datetime import datetime, date, timedelta
 import backend.cloud_authz as _cloud_authz
@@ -1253,6 +1255,38 @@ def cloud_licenses_activate():
     return _inner()
 
 
+# MBT-015: the public activation endpoint must not tell a stranger whether a
+# key exists or whom it is reserved for, and must slow guessing down.
+_PUBLIC_ACTIVATION_DENIED = (
+    'This key could not be activated with these details. Check the key, or '
+    'sign in with the account it was issued to (Option A).'
+)
+
+
+def _public_activation_rules() -> list:
+    def _env(name, default):
+        try:
+            return max(1, int(os.environ.get(name, str(default))))
+        except ValueError:
+            return default
+    return [
+        ('ipkey', _env('MBT_LICACT_IP_KEY_MAX_FAILURES', 5), 900),
+        ('ip', _env('MBT_LICACT_IP_MAX_FAILURES', 10), 900),
+        ('key', _env('MBT_LICACT_KEY_MAX_FAILURES', 10), 3600),
+    ]
+
+
+def _public_activation_keys(license_key: str) -> dict:
+    from backend.request_ip import client_ip
+    ip = client_ip(request)
+    key_id = hashlib.sha256(license_key.strip().upper().encode()).hexdigest()[:32]
+    return {
+        'ipkey': f'licact:ipkey:{ip}:{key_id}',
+        'ip': f'licact:ip:{ip}',
+        'key': f'licact:key:{key_id}',
+    }
+
+
 @web.route('/api/public/licenses/activate', methods=['POST'])
 def public_licenses_activate():
     """
@@ -1260,6 +1294,8 @@ def public_licenses_activate():
 
     The license key is the credential. When assigned_email is set, the request
     must include that email (or the caller must already be signed in elsewhere).
+    Unknown key and wrong email get the same answer; failures are counted per
+    visitor IP and per key (MBT-015).
     """
     data = request.json or {}
     license_key = (data.get('license_key') or data.get('key') or '').strip()
@@ -1270,8 +1306,26 @@ def public_licenses_activate():
         return jsonify({'error': 'license_key required'}), 400
     if not device_id:
         return jsonify({'error': 'device_id required'}), 400
-    if not license_key.upper().startswith('MBT-'):
+    if not license_key.upper().startswith('MBT-') or len(license_key) > 64:
         return jsonify({'error': 'Online MBT-… license key required'}), 400
+    if len(device_id) > 128 or len(actor_email) > 254:
+        return jsonify({'error': 'Invalid activation details'}), 400
+
+    from backend import login_limiter
+    from backend.app import _login_failures_path
+    limit_path = _login_failures_path()
+    limit_keys = _public_activation_keys(license_key)
+    limit_rules = _public_activation_rules()
+    blocked, retry_after = login_limiter.check(limit_path, limit_keys, limit_rules)
+    if blocked:
+        response = jsonify({'error': 'Too many activation attempts. Try again later.'})
+        response.headers['Retry-After'] = str(retry_after)
+        return response, 429
+
+    def _denied():
+        login_limiter.record_failure(limit_path, limit_keys)
+        return jsonify({'error': _PUBLIC_ACTIVATION_DENIED}), 403
+
     try:
         from backend.cloud.platform_service import (
             activate_license_on_device,
@@ -1296,17 +1350,12 @@ def public_licenses_activate():
                 '&select=id,org_id,assigned_email,status,reserved_device_id&limit=1',
             ) or []
         if not rows:
-            return jsonify({'error': 'License key not found'}), 404
+            return _denied()
         lic = rows[0]
         assigned = str(lic.get('assigned_email') or '').strip().lower()
         actor = actor_email.lower()
-        if assigned and assigned != actor:
-            return jsonify({
-                'error': (
-                    f'This key is reserved for {assigned}. '
-                    'Sign in with that account (Option A) or include that email.'
-                ),
-            }), 403
+        if assigned and not hmac.compare_digest(assigned.encode(), actor.encode()):
+            return _denied()
         result = activate_license_on_device(
             license_key,
             device_id,
@@ -1315,8 +1364,14 @@ def public_licenses_activate():
             actor_is_admin=False,
             product_id=product_id,
         )
+        login_limiter.clear_success(limit_path, limit_keys)
         return jsonify(result)
     except Exception as e:
+        status = getattr(e, 'status', 0) or 0
+        if isinstance(e, (LookupError, PermissionError)) or status == 404 or '@' in str(e):
+            return _denied()
+        if status and 400 <= status < 500:
+            login_limiter.record_failure(limit_path, limit_keys)
         return _cloud_exception(e)
 
 @web.route('/api/cloud/licenses/<license_id>/assign', methods=['POST'])

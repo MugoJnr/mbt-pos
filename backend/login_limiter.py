@@ -57,20 +57,20 @@ def _connect(path: str):
     return conn
 
 
-def _max_window() -> int:
-    return max(w for _, _, w in limits())
+def check(path: str, keys: dict[str, str], rules: list | None = None) -> tuple[bool, int]:
+    """Return (blocked, retry_after_seconds). Does not record anything.
 
-
-def check(path: str, keys: dict[str, str]) -> tuple[bool, int]:
-    """Return (blocked, retry_after_seconds). Does not record anything."""
+    rules defaults to the sign-in limits; other endpoints pass their own
+    (prefix, max failures, window seconds) list with matching keys.
+    """
     now = time.time()
-    rules = limits()
+    rules = rules or limits()
     with _lock:
         stamps: dict[str, list[float]] = {}
         try:
             conn = _connect(path)
             try:
-                conn.execute("DELETE FROM login_failures WHERE failed_at < ?", (now - _max_window(),))
+                conn.execute("DELETE FROM login_failures WHERE failed_at < ?", (now - 86400,))
                 for prefix, _max, window in rules:
                     rows = conn.execute(
                         "SELECT failed_at FROM login_failures WHERE bucket=? AND failed_at>=? ORDER BY failed_at",
@@ -114,13 +114,14 @@ def record_failure(path: str, keys: dict[str, str]) -> None:
 
 
 def clear_success(path: str, keys: dict[str, str]) -> None:
-    """A correct password clears that visitor's count for that account only."""
+    """Success clears the first bucket only (that visitor + that account)."""
     with _lock:
-        _memory.pop(keys['ipuser'], None)
+        first = next(iter(keys.values()))
+        _memory.pop(first, None)
         try:
             conn = _connect(path)
             try:
-                conn.execute("DELETE FROM login_failures WHERE bucket=?", (keys['ipuser'],))
+                conn.execute("DELETE FROM login_failures WHERE bucket=?", (first,))
                 conn.commit()
             finally:
                 conn.close()
