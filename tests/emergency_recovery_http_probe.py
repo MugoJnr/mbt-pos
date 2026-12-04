@@ -117,7 +117,7 @@ def main() -> int:
             r'[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){2}',
             token or '',
         ))
-        if (not format_ok) or ('MBT1.' in token) or any(ch in token for ch in '01ILO'):
+        if (not format_ok) or ('MBT1.' in token) or any(ch in token for ch in '01IO'):
             print('FORMAT')
             return 1
         first = client.post(

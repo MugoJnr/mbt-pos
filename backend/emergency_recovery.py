@@ -30,7 +30,9 @@ LOCK_KEY = 'emergency_recovery_locked_until'
 WRONG_LIMIT = 5
 WRONG_WINDOW_SECONDS = 15 * 60
 LOCKOUT_SECONDS = 15 * 60
-# No 0/O and no 1/I/L. 31 symbols, shown as three groups of four.
+# No 0/O and no 1/I. The letter L IS in the alphabet. Codes use the first 31
+# symbols (base 31), shown as three groups of four. Do not edit this string
+# without shipping the issuer and every shop together: it changes every code.
 ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 CODE_LENGTH = 12
 EXPLANATION = (

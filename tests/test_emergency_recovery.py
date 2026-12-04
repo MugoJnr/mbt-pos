@@ -144,7 +144,8 @@ class RecoveryCase(unittest.TestCase):
             issued['token'],
             r'^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){2}$',
         )
-        self.assertNotRegex(issued['token'], r'[01ILO]')
+        # L is a valid symbol (see ALPHABET); only 0/O/1/I are excluded.
+        self.assertNotRegex(issued['token'], r'[01IO]')
         self.assertEqual(len(issued['token_id']), 32)
         self.assertNotIn('-', issued['token_id'])
         claims = self._verify(issued['token'].lower().replace('-', ' '))
