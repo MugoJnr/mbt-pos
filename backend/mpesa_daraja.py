@@ -6,8 +6,23 @@ Fixtures built from that documentation are not captured live responses.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from typing import Any
+
+
+def mock_allowed() -> bool:
+    """Simulated ('mock') payment results count only in a source-tree run.
+
+    A frozen (installed) build or MBT_ENV=production never accepts them,
+    whatever the payment service says (MBT-019).
+    """
+    if getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("MBT_ENV", "").strip().lower() in {"prod", "production"}:
+        return False
+    return True
 
 
 def _items(metadata: Any) -> list[dict]:
@@ -116,6 +131,12 @@ def normalise_stk_query(body: dict, *, intended_shillings: int, checkout_id: str
         evidence["callback_amount"] = amount
         evidence["callback_receipt"] = receipt
     elif provider == "mock":
+        if not mock_allowed():
+            return _decision(
+                "rejected", "unverified", "",
+                "Simulated payment results are not accepted on this till. This is not payment.",
+                evidence,
+            )
         amount = _whole(body.get("Amount", body.get("amount")))
         receipt = _receipt(body.get("MpesaReceiptNumber") or body.get("mpesa_receipt_number"))
         evidence["callback_amount"] = amount

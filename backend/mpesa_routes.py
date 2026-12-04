@@ -22,6 +22,8 @@ from backend.mpesa_service import (
     diagnostics,
     list_incoming,
     list_payments,
+    list_unreconciled_manual,
+    reconcile_manual,
     list_profiles,
     match_incoming,
     poll_payment,
@@ -217,6 +219,23 @@ def register(app, token_required):
             return jsonify({"error": "A manager must release an unknown payment."}), 403
         reason = str((request.json or {}).get("reason") or "")
         return _run(lambda db, actor: release_unknown(db, actor, payment_id, reason))
+
+    @app.route("/api/mpesa/manual/unreconciled", methods=["GET"])
+    @token_required
+    def mpesa_manual_unreconciled():
+        if not can_override(_actor()):
+            return jsonify({"error": "A manager reviews typed-in M-Pesa codes."}), 403
+        return _run(lambda db, actor: {"payments": list_unreconciled_manual(db, actor)})
+
+    @app.route("/api/mpesa/payments/<payment_id>/reconcile", methods=["POST"])
+    @token_required
+    def mpesa_manual_reconcile(payment_id):
+        if not can_override(_actor()):
+            return jsonify({"error": "A manager reviews typed-in M-Pesa codes."}), 403
+        body = request.json or {}
+        return _run(lambda db, actor: reconcile_manual(
+            db, actor, payment_id, bool(body.get("found_on_statement")),
+            str(body.get("note") or "")), commit=True)
 
     @app.route("/api/mpesa/payments", methods=["GET"])
     @token_required

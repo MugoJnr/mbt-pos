@@ -48,6 +48,9 @@ _LEGACY_PAYMENT_COLUMNS = (
     ("result_detail", "TEXT"),
     ("released", "INTEGER NOT NULL DEFAULT 0"),
     ("evidence_json", "TEXT"),
+    ("reconciled_at", "TEXT"),
+    ("reconciled_by", "TEXT"),
+    ("reconcile_note", "TEXT"),
 )
 
 
@@ -786,6 +789,10 @@ def start_stk(db, actor, *, phone: str, amount, profile_id: str, sale_reference:
         return _public_payment(_payment(db, payment_id))
     checkout = str(body.get("checkout_request_id") or "")
     provider = "mock" if body.get("provider") == "mock" else "daraja"
+    from backend.mpesa_daraja import mock_allowed
+    if provider == "mock" and not mock_allowed():
+        # A simulated gateway on a real till: never let it look like a prompt.
+        checkout = ""
     if not checkout or str(body.get("response_code") or "") not in {"0", "00"}:
         db.execute(
             """UPDATE mpesa_payments
@@ -829,6 +836,7 @@ def poll_payment(db, actor, payment_id: str) -> dict:
             db.commit()
         return _public_payment(_payment(db, payment_id))
     try:
+        direct_decision = None
         if gateway_config(db)["url"]:
             _status, body = _lab(db, "POST", "/api/v1/transactions/stk-query", {
                 "checkout_request_id": row["checkout_request_id"],
@@ -863,8 +871,8 @@ def poll_payment(db, actor, payment_id: str) -> dict:
                 "ResultDesc": decision.get("detail") or "",
                 "CheckoutRequestID": row["checkout_request_id"],
                 "callback_payload": stored.get("callback"),
-                "_direct_decision": decision,
             }
+            direct_decision = decision
     except MpesaSaleError as exc:
         db.execute(
             """UPDATE mpesa_payments
@@ -875,8 +883,10 @@ def poll_payment(db, actor, payment_id: str) -> dict:
         db.commit()
         return _public_payment(_payment(db, payment_id))
     from backend.mpesa_daraja import normalise_stk_query
-    if isinstance(body, dict) and body.get("_direct_decision"):
-        decision = body["_direct_decision"]
+    # A decision made here from the direct Daraja query. A "_direct_decision"
+    # key inside a payment-service response is ignored (MBT-019).
+    if direct_decision is not None:
+        decision = direct_decision
     else:
         decision = normalise_stk_query(
             body if isinstance(body, dict) else {},
@@ -975,6 +985,12 @@ def prepare_sale_mpesa(db, data: dict, method: str, electronic_paid: float) -> d
         row = _payment(db, payment_id)
         if not row or row["state"] != "verified":
             raise MpesaSaleError("This M-Pesa payment is not verified. The sale was not completed.")
+        from backend.mpesa_daraja import mock_allowed
+        if (row["verification"] or "") != "verified_daraja" and not (
+            row["verification"] == "verified_mock" and mock_allowed()
+        ):
+            raise MpesaSaleError(
+                "This M-Pesa payment was not verified by Safaricom. The sale was not completed.")
         if row["sale_id"]:
             raise MpesaSaleError("This M-Pesa payment is already attached to a sale.")
         if abs(float(row["amount_shillings"]) - component) > 0.001:
@@ -1197,11 +1213,70 @@ def summary(db, actor) -> dict:
         "verified_daraja": _sum("verification='verified_daraja'"),
         "simulated": _sum("verification='verified_mock'"),
         "manual": _sum("verification='manual'"),
+        "manual_unreconciled": _manual_unreconciled_totals(db),
         "pending": _sum("state IN ('prompt_sent','waiting','sending','preparing')"),
         "unknown": _sum("state='unknown' AND released=0"),
         "failed": _sum("state IN ('failed','timeout','cancelled','rejected')"),
         "incoming": {row[0]: int(row[1]) for row in incoming},
     }
+
+
+def _manual_unreconciled_totals(db) -> dict:
+    row = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CAST(amount_text AS REAL)),0) FROM mpesa_payments "
+        "WHERE verification='manual' AND kind='manual' AND reconciled_at IS NULL"
+    ).fetchone()
+    return {"count": int(row[0]), "amount": round(float(row[1] or 0), 2)}
+
+
+def list_unreconciled_manual(db, actor) -> list:
+    """Typed-in M-Pesa codes nobody has checked against the statement yet.
+
+    A typed code is never verified: a cashier could keep the cash and type
+    any code. These rows stay on this list until a manager has checked each
+    one against the M-Pesa statement (MBT-019).
+    """
+    if not can_override(actor):
+        raise MpesaSaleError("A manager reviews typed-in M-Pesa codes.")
+    ensure_tables(db)
+    rows = db.execute(
+        """SELECT p.*, s.receipt_number AS sale_receipt, s.cashier_name AS sale_cashier
+           FROM mpesa_payments p LEFT JOIN sales s ON s.id = p.sale_id
+           WHERE p.verification='manual' AND p.kind='manual' AND p.reconciled_at IS NULL
+           ORDER BY p.created_at DESC LIMIT 500"""
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = _public_payment(row)
+        item["sale_receipt"] = row["sale_receipt"]
+        item["sale_cashier"] = row["sale_cashier"]
+        out.append(item)
+    return out
+
+
+def reconcile_manual(db, actor, payment_id: str, found_on_statement: bool, note: str) -> dict:
+    """Manager marks a typed code as found (or not found) on the statement."""
+    if not can_override(actor):
+        raise MpesaSaleError("A manager reviews typed-in M-Pesa codes.")
+    if len((note or "").strip()) < 3:
+        raise MpesaSaleError("Enter a note.")
+    ensure_tables(db)
+    row = _payment(db, payment_id)
+    if not row or row["kind"] != "manual":
+        raise MpesaSaleError("Typed-in payment not found.")
+    if row["reconciled_at"]:
+        raise MpesaSaleError("This code was already reviewed.")
+    result = "found on statement" if found_on_statement else "NOT on statement"
+    who = str((actor or {}).get("username") or "")
+    db.execute(
+        "UPDATE mpesa_payments SET reconciled_at=?, reconciled_by=?, reconcile_note=?, "
+        "updated_at=? WHERE id=?",
+        (_now(), who, f"{result}: {note.strip()}"[:500], _now(), payment_id),
+    )
+    _audit(db, payment_id, actor,
+           "manual_reconciled" if found_on_statement else "manual_not_on_statement",
+           note.strip())
+    return _public_payment(_payment(db, payment_id))
 
 
 def record_incoming(db, actor, fields: dict) -> dict:
