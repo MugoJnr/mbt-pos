@@ -1964,7 +1964,8 @@ class LicenseEngine:
             'source':          lic.get('source') or ('mbt_cloud' if lic.get('license_key') else 'license_engine'),
             # MBT-008: never hand out the full key (it used to reset admin
             # passwords and is still the activation credential).
-            'license_key':     lic.get('license_key') or self.store.get('cloud_license_key') or '',
+            'license_key':     mask_license_key(
+                lic.get('license_key') or self.store.get('cloud_license_key') or ''),
             'revoked':         bool(self.store.get('revoked')),
             'tampered':        bool(self.store.get('tampered')),
             'requires_online': bool(self.store.get('requires_online') or self.store.get('offline_lock')

@@ -41,9 +41,12 @@ class Mbt024LicenceResetQuery(unittest.TestCase):
             self.assertEqual(query.count("&"), 1, query)  # only the fixed &is_active=eq.true
             self.assertNotIn("neq.none", query)
 
-    def test_well_formed_key_still_queries_the_cloud(self):
-        _result, calls = self._run("MBT-MON-AAAA-BBBB-CCCC")
-        self.assertIn(("licenses", "license_key=eq.MBT-MON-AAAA-BBBB-CCCC&is_active=eq.true"), calls)
+    def test_well_formed_key_no_longer_queries_the_cloud(self):
+        # MBT-008 removed the licence-key reset path, so no PostgREST filter is
+        # built from the key at all (strictly narrower than the MBT-024 fix).
+        result, calls = self._run("MBT-MON-AAAA-BBBB-CCCC")
+        self.assertIn("error", result)
+        self.assertEqual(calls, [])
 
 
 class Mbt024Helpers(unittest.TestCase):

@@ -469,7 +469,8 @@ class LoginDialog(QDialog):
         layout.addWidget(title)
 
         desc = QLabel(
-            "Reset an administrator or staff password using your Super-Admin PIN or your device's Activation License Key."
+            "Reset an administrator password using your Super-Admin PIN. "
+            "Lost the PIN? Use Developer Emergency Recovery (a one-time code from MugoByte support)."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet(f"color:{C['text2']}; font-size:12px;")
@@ -494,6 +495,9 @@ class LoginDialog(QDialog):
         btn_key_mode.setStyleSheet(mode_ss)
         mode_box.addWidget(btn_pin_mode)
         mode_box.addWidget(btn_key_mode)
+        # MBT-008: the licence key no longer resets passwords; keep the PIN path only.
+        btn_pin_mode.hide()
+        btn_key_mode.hide()
         layout.addLayout(mode_box)
 
         field_ss = (

@@ -1753,115 +1753,29 @@ class APIClient:
             db.close()
 
     def reset_admin_via_license_key(self, license_key: str, target_username: str, new_password: str, new_pin: str = '') -> dict:
-        """Emergency Tier-2 reset using the device's activation key (offline & online compatible)."""
-        clean_key = (license_key or '').strip().upper()
-        if not clean_key:
-            return {'error': 'Activation License Key is required.'}
-        if not target_username or not target_username.strip():
-            return {'error': 'Target username is required.'}
-        if not new_password or len(new_password) < 6:
-            return {'error': 'New password must be at least 6 characters.'}
+        """Removed (MBT-008). The licence key is not a recovery credential.
 
-        recovery_key = f"license:{target_username.strip().lower()}"
-        gate_db = _db()
+        It is printed on invoices, shown in the Portal and shared with support,
+        so it must never reset a password or the Super-Admin PIN. Recovery
+        paths that remain: the Super-Admin PIN (reset_forgotten_admin_password)
+        and the developer-issued, device-bound emergency recovery code
+        (backend/emergency_recovery.py). The attempt is audited and nothing
+        is changed.
+        """
+        target = (target_username or '').strip()[:64]
         try:
-            locked = _recovery_lockout_status(gate_db, recovery_key)
-            if locked:
-                return locked
-        finally:
-            gate_db.close()
-
-        # Check local cryptographic license store binding
-        from licensing.license_engine import LicenseEngine
-        try:
-            engine = LicenseEngine()
-            engine_status = engine.get_status_dict()
-            active_key = (engine_status.get('license_key') or '').strip().upper()
-            
-            # If engine doesn't have key directly in status, check store directly
-            if not active_key:
-                active_key = (engine.store.get('cloud_license_key') or '').strip().upper()
-
-            # Compare provided key with the device's authenticated license key
-            key_matched = False
-            if active_key and clean_key == active_key:
-                key_matched = True
-            elif active_key and clean_key.replace('-', '') == active_key.replace('-', ''):
-                key_matched = True
-
-            # If local key didn't match directly, try cloud query only if local key is not present
-            # Only well-formed keys reach the cloud query (MBT-024).
-            key_well_formed = bool(re.fullmatch(r'[A-Z0-9-]{4,64}', clean_key or ''))
-            if not key_matched and not active_key and key_well_formed:
-                try:
-                    from backend.cloud.platform_service import service_select
-                    rows = service_select('licenses', f"license_key=eq.{_pg_eq(clean_key)}&is_active=eq.true")
-                    if rows and len(rows) > 0:
-                        # Ensure this device is in license_activations for this key
-                        did = engine.device_id
-                        acts = service_select('license_activations', f"license_id=eq.{_pg_eq(rows[0]['id'])}&is_active=eq.true")
-                        for a in acts:
-                            if a.get('device_id') == did or a.get('device_alias') == did:
-                                key_matched = True
-                                break
-                except Exception:
-                    pass
-
-            if not key_matched:
-                gate_db = _db()
-                try:
-                    _record_recovery_attempt(gate_db, recovery_key, False)
-                finally:
-                    gate_db.close()
-                _audit(None, 'SYSTEM', 'LICENSE_KEY_RESET_FAIL', 'security', f"target={target_username} key_mismatch")
-                return {'error': 'License key does not match the activation key for this PC.'}
-
-            db = _db()
-            try:
-                user = _row(db.execute(
-                    "SELECT id, username, role FROM users WHERE LOWER(username)=LOWER(?) AND is_active=1",
-                    (target_username.strip(),)
-                ))
-                if not user:
-                    return {'error': f"User '{target_username}' not found."}
-                from roles import is_shop_admin_role
-                if not is_shop_admin_role(user.get('role')):
-                    _audit(
-                        user['id'], user['username'], 'LICENSE_KEY_RESET_FAIL',
-                        'security', f"role={user['role']} target_not_admin")
-                    return {'error': 'Emergency recovery is limited to admin accounts.'}
-
-                pw_hash = _hash_pw(new_password)
-                db.execute("UPDATE users SET password_hash=? WHERE id=?", (pw_hash, user['id']))
-
-                # If a new PIN was provided, update the Super-Admin PIN as well
-                if (
-                    new_pin and len(new_pin.strip()) >= 4
-                    and (user.get('role') or '').strip().lower() == 'superadmin'
-                ):
-                    from desktop.utils.security import _pin_hash
-                    p_hash = _pin_hash(new_pin.strip())
-                    db.execute(
-                        "INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
-                        ('superadmin_pin_hash', p_hash, datetime.now().isoformat())
-                    )
-
-                db.commit()
-
-                # Clear lockout
-                key = target_username.strip().lower()
-                if key in _LOGIN_ATTEMPTS:
-                    _LOGIN_ATTEMPTS.pop(key, None)
-                _record_recovery_attempt(db, recovery_key, True)
-
-                _audit(user['id'], user['username'], 'LICENSE_KEY_RESET_SUCCESS', 'security', f"role={user['role']} key_authorized")
-                return {'success': True, 'username': user['username']}
-            finally:
-                db.close()
-
-        except Exception as e:
-            logger.error(f"reset_admin_via_license_key: {e}")
-            return {'error': f"Verification error: {e}"}
+            _audit(None, 'SYSTEM', 'LICENSE_KEY_RESET_REFUSED', 'security',
+                   f"target={target} path_removed")
+        except Exception:
+            logger.debug('licence-key reset audit failed', exc_info=True)
+        return {
+            'error': (
+                'Password reset with a licence key is no longer available. '
+                'Use the Super-Admin PIN, or Developer Emergency Recovery '
+                '(a one-time code from MugoByte support for this PC).'
+            ),
+            'status': 410,
+        }
 
     def developer_recovery_context(self) -> dict:
         """Shop and device shown on the login screen. No secrets and no network."""
