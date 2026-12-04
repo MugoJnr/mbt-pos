@@ -2140,6 +2140,41 @@ EXPIRED_SHOP_WRITE_MESSAGE = (
 _LIVE_PROGRAMDATA = os.path.normcase(r"C:\ProgramData")
 
 
+def status_needs_online(status: dict | None) -> bool:
+    """True when an expired-looking state only means "connect to revalidate".
+
+    With signed leases the lease decision is authoritative; otherwise the
+    legacy offline lock / requires_online flags are used.
+    """
+    status = status or {}
+    lease = status.get('lease') or {}
+    if lease.get('required'):
+        return bool(lease.get('needs_online'))
+    return bool(status.get('offline_lock') or status.get('requires_online'))
+
+
+def expired_state_text(status: dict | None) -> dict:
+    """User-facing text for STATE_EXPIRED: licence over vs. needs internet."""
+    if status_needs_online(status):
+        return {
+            'kind': 'needs_online',
+            'title': 'Connect to the internet',
+            'body': ('This computer must check its licence online. New sales and other '
+                     'shop changes are blocked until it reconnects. Your shop data is '
+                     'still on this computer.'),
+            'short': 'Offline too long \u2014 connect to the internet',
+            'tab': 'Licence needs an online check. Connect to the internet to continue.',
+        }
+    return {
+        'kind': 'expired',
+        'title': 'License expired',
+        'body': ('New sales and other shop changes are blocked. Your existing shop data '
+                 'is still on this computer.\nUse the license screen to renew or activate.'),
+        'short': 'License expired \u2014 renew to continue',
+        'tab': 'Your subscription has expired. Renew to continue.',
+    }
+
+
 def _test_harness_bypass_active() -> bool:
     """True only inside a source-tree test run that opted in explicitly.
 

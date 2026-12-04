@@ -1386,15 +1386,13 @@ class MainWindow(QMainWindow):
 
             # 2. Lock the app if revoked / tampered / expired
             if state in (STATE_TAMPERED, STATE_INACTIVE, STATE_EXPIRED):
+                # Expired vs. "needs internet to revalidate" (signed lease).
+                from licensing.license_engine import expired_state_text
+                _exp = expired_state_text(data if isinstance(data, dict) else {})
                 reason = {
                     STATE_TAMPERED:  "WARNING: License Tampered\n\nThis license has been flagged. The application will now close.",
                     STATE_INACTIVE:  "License Revoked\n\nYour license has been revoked by MugoByte Technologies.\nPlease contact support to renew.",
-                    STATE_EXPIRED: (
-                        "License expired\n\n"
-                        "New sales and other shop changes are blocked. "
-                        "Your existing shop data is still on this computer.\n"
-                        "Use the license screen to renew or activate."
-                    ),
+                    STATE_EXPIRED: f"{_exp['title']}\n\n{_exp['body']}",
                 }.get(state, "License invalid.")
 
                 # Avoid stealing focus mid-sale: status + license tab first;
@@ -1413,7 +1411,7 @@ class MainWindow(QMainWindow):
                 short = {
                     STATE_TAMPERED: 'License tampered Ã¢â‚¬â€ contact support',
                     STATE_INACTIVE: 'License revoked Ã¢â‚¬â€ contact support',
-                    STATE_EXPIRED: 'License expired — renew to continue',
+                    STATE_EXPIRED: _exp['short'],
                 }.get(state, 'License invalid')
                 try:
                     self._set_status(short)

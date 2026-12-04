@@ -226,8 +226,14 @@ class ActivationDialog(QDialog):
 
         sub_text = "Activate this computer to use MBT POS."
         try:
-            from licensing.license_engine import STATE_EXPIRED
-            if getattr(license_engine, 'state', '') == STATE_EXPIRED:
+            from licensing.license_engine import STATE_EXPIRED, expired_state_text
+            if getattr(license_engine, 'state', '') == STATE_EXPIRED and \
+                    expired_state_text(license_engine.get_status_dict())['kind'] == 'needs_online':
+                sub_text = (
+                    "This computer must check its licence online. Connect to the internet; "
+                    "your shop data is still on this computer."
+                )
+            elif getattr(license_engine, 'state', '') == STATE_EXPIRED:
                 sub_text = (
                     "This licence has expired. New sales and other shop changes stay blocked. "
                     "Your shop data is still on this computer. Renew or activate below."
