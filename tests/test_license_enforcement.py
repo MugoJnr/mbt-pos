@@ -340,10 +340,11 @@ class DeviceAndBackupTests(_DisposableLicence):
             'backend.cloud.license_server.generate_activation_token',
             return_value='disposable-token',
         ):
-            ok, message = server.transfer_device(
+            ok, message, revoke = server.transfer_device(
                 'lic-disposable', 'device-old', 'device-new', actor='unit-test',
             )
         self.assertTrue(ok)
+        self.assertTrue(revoke)
         self.assertIn('transferred', message.lower())
         self.assertEqual(calls['update'][0][0], 'license_activations')
         self.assertIn('device-old', calls['update'][0][1])

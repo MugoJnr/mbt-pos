@@ -121,16 +121,27 @@ class Mbt001OrgOwnerCannotSelfIssue(AuthzBase):
 class Mbt001TransferCannotMintSeats(unittest.TestCase):
     def test_transfer_from_a_device_without_a_seat_is_refused(self):
         fake = FakeLicenceServer(seat=False)
-        ok, msg = fake.srv.transfer_device('lic-1', 'MBT-PC-NOPE', 'MBT-PC-NEW1')
+        ok, msg, revoke = fake.srv.transfer_device('lic-1', 'MBT-PC-NOPE', 'MBT-PC-NEW1')
         self.assertFalse(ok)
+        self.assertFalse(revoke)
         self.assertEqual(fake.inserts, [])
 
     def test_transfer_of_a_real_seat_still_works(self):
         fake = FakeLicenceServer()
         fake.srv._sync_activated_devices = lambda _lid: 1
-        ok, msg = fake.srv.transfer_device('lic-1', SEAT, 'MBT-PC-NEW1')
+        ok, msg, revoke = fake.srv.transfer_device('lic-1', SEAT, 'MBT-PC-NEW1')
         self.assertTrue(ok, msg)
+        self.assertTrue(revoke)
         self.assertEqual(fake.inserts[0][1]['device_id'], 'MBT-PC-NEW1')
+
+    def test_repeat_move_does_not_mint_a_seat_or_ask_for_another_revoke(self):
+        fake = FakeLicenceServer()
+        fake.acts = [{'id': 'act-1', 'license_id': 'lic-1', 'org_id': ORG,
+                      'device_id': 'MBT-PC-NEW1', 'is_active': True}]
+        ok, msg, revoke = fake.srv.transfer_device('lic-1', SEAT, 'MBT-PC-NEW1')
+        self.assertTrue(ok, msg)
+        self.assertFalse(revoke)
+        self.assertEqual(fake.inserts, [])
 
 
 class LeaseEndpointTests(LeaseKeyMixin, AuthzBase):

@@ -58,6 +58,15 @@ class AuthzBase(unittest.TestCase):
             clear_membership_cache()
         except Exception:
             pass
+        # A patched SupabaseClient can stay bound on platform_service after the
+        # patch ends (the module imported it while the patch was active). That
+        # makes has_service_role() look true and the entitlement gate 503.
+        import backend.cloud.platform_service as ps
+        from backend.cloud_backup.supabase_client import SupabaseClient
+        if ps.SupabaseClient is not SupabaseClient:
+            ps.SupabaseClient = SupabaseClient
+        ps._SVC_CLIENT = None
+        ps._SVC_CONFIG_KEY = ()
 
     def tearDown(self):
         for p in reversed(self._patches):

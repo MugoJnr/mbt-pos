@@ -311,7 +311,19 @@ class LeaseFunctionalTests(IsolatedEngineBase):
 
 
 class NoKeyPinnedKeepsOldBehaviour(IsolatedEngineBase):
+    """The production build pins mbt-lease-1. This case clears that pin so the
+    legacy activation path is still covered."""
+
     lease_mode = False
+
+    def setUp(self):
+        import licensing.lease as L
+        pin = patch.object(L, 'PINNED_LEASE_PUBLIC_KEYS', {})
+        pin.start()
+        self.addCleanup(pin.stop)
+        L._VERIFY_CACHE.clear()
+        self.addCleanup(L._VERIFY_CACHE.clear)
+        super().setUp()
 
     def test_without_a_pinned_key_activation_works_as_before(self):
         eng = self.engine()

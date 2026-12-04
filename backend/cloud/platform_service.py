@@ -59,7 +59,13 @@ def _svc() -> SupabaseClient:
         str(cfg.get('service_key') or ''),
         str(cfg.get('bucket') or ''),
     )
-    if _SVC_CLIENT is not None and _SVC_CONFIG_KEY == key:
+    # A test double patched in as SupabaseClient must not stay cached after the
+    # patch ends: has_service_role() would then see a truthy mock service key.
+    if (
+        _SVC_CLIENT is not None
+        and _SVC_CONFIG_KEY == key
+        and isinstance(_SVC_CLIENT, SupabaseClient)
+    ):
         return _SVC_CLIENT
     _SVC_CONFIG_KEY = key
     _SVC_CLIENT = SupabaseClient(config=cfg)
@@ -1457,12 +1463,15 @@ def admin_force_validate(license_id: str, actor: str | None = None) -> dict:
 
 def admin_transfer_license(license_id: str, old_device_id: str, new_device_id: str,
                            actor: str | None = None) -> dict:
-    ok, msg = get_license_server().transfer_device(license_id, old_device_id, new_device_id, actor)
+    ok, msg, issue_revoke = get_license_server().transfer_device(
+        license_id, old_device_id, new_device_id, actor)
     if not ok:
         raise SupabaseError(msg, 400)
-    # Revoke on old device; force validate / activate on new when it comes online
     rows = service_select('licenses', f'id=eq.{quote(license_id, safe="")}&select=*')
     lic = rows[0] if rows else {}
+    if not issue_revoke:
+        return {'ok': True, 'message': msg, 'license': lic, 'already': True}
+    # One revoke for the computer that lost the seat. A repeat move must not queue another.
     org_id = lic.get('org_id') or ''
     from backend.cloud.command_center import get_command_center
     center = get_command_center()
