@@ -9,6 +9,7 @@ Adds to the existing Flask backend:
   - Adds /api/products/<id>/adjust route
   - All routes use the same token_required from backend/app.py
 """
+import logging
 import os
 import json
 import re
@@ -1064,6 +1065,43 @@ _LICENCE_ISSUER_DENIED = (
 )
 
 
+# Remote commands that only reduce access or read state; an organisation
+# whose licence has lapsed can still send these to its own tills.
+_COMMANDS_ALLOWED_WITHOUT_ENTITLEMENT = frozenset({
+    'revoke_license', 'suspend_license', 'refresh_license', 'force_validate',
+    'disable_user', 'run_backup', 'collect_logs', 'verify_database',
+})
+
+
+def _cloud_entitlement_denied(org_id: str, device_id: str = ''):
+    """MBT-001: shared server-side entitlement gate for paid cloud writes.
+
+    Decided on the Portal host (service role) from the Portal's own licence
+    rows via org_has_entitlement, never from anything the client sends.
+    Platform admins (vendor support) pass. A shop host has no service role
+    and cannot read other licence rows, so the gate is skipped there and the
+    database (RLS) decides. If the check itself fails, the write is refused.
+    """
+    try:
+        from backend.cloud.platform_service import has_service_role
+        if not has_service_role():
+            return None
+    except Exception:
+        return None
+    if _is_platform_admin():
+        return None
+    try:
+        from backend.cloud.license_server import get_license_server
+        entitled, why = get_license_server().org_has_entitlement(org_id, device_id)
+    except Exception:
+        logging.getLogger('web').warning('entitlement check failed; refusing the write', exc_info=True)
+        return jsonify({'error': 'Could not confirm the licence for this organisation. Try again.',
+                        'code': 'entitlement_unavailable'}), 503
+    if not entitled:
+        return jsonify({'error': why, 'code': 'not_entitled'}), 403
+    return None
+
+
 def _licence_issuer_denied():
     """MBT-001: creating, renewing, unsuspending licences is vendor-only.
 
@@ -1623,6 +1661,10 @@ def cloud_device_approve(device_id):
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
+            # Approving a till adds a working seat: needs a live licence.
+            _denied = _cloud_entitlement_denied(org_id)
+            if _denied:
+                return _denied
             from backend.cloud.platform_service import set_device_approval
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
             row = set_device_approval(
@@ -1762,11 +1804,9 @@ def cloud_sync_batch():
             from backend.cloud.platform_service import ingest_sync_batch, has_service_role
             # Server-side entitlement (MBT-033/MBT-001): decided from the
             # Portal's own licence rows, never from a plan sent by the client.
-            if has_service_role() and not _is_platform_admin():
-                from backend.cloud.license_server import get_license_server
-                entitled, why = get_license_server().org_has_entitlement(org_id, device_id)
-                if not entitled:
-                    return jsonify({'error': why, 'code': 'not_entitled'}), 403
+            _denied = _cloud_entitlement_denied(org_id, device_id)
+            if _denied:
+                return _denied
             return jsonify(ingest_sync_batch(
                 org_id,
                 device_id,
@@ -1933,7 +1973,10 @@ def cloud_license_transfer(license_id):
             return jsonify({'error': 'old_device_id and new_device_id required'}), 400
         try:
             from backend.cloud.platform_service import admin_transfer_license
-            _authorize_license(license_id, admin=True)
+            org_id = _authorize_license(license_id, admin=True)
+            _denied = _cloud_entitlement_denied(org_id)
+            if _denied:
+                return _denied
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
             return jsonify(admin_transfer_license(license_id, old_id, new_id, actor))
         except Exception as e:
@@ -1974,6 +2017,11 @@ def cloud_issue_command():
                 return jsonify({'error': 'org_id, device_id, command required'}), 400
             if command not in COMMANDS:
                 return jsonify({'error': f'Unknown command', 'allowed': list(COMMANDS.keys())}), 400
+            if command not in _COMMANDS_ALLOWED_WITHOUT_ENTITLEMENT:
+                # Org-level only: a lapsed seat must still be lockable.
+                _denied = _cloud_entitlement_denied(org_id)
+                if _denied:
+                    return _denied
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
             row = get_command_center().issue_command(org_id, device_id, command, params, actor)
             return jsonify({'ok': True, 'command': row}), 201
@@ -2125,6 +2173,9 @@ def cloud_reports_upload():
             return _cloud_exception(e, 403)
         if not org_id:
             return jsonify({'error': 'No organization is linked to this account'}), 400
+        _denied = _cloud_entitlement_denied(org_id)
+        if _denied:
+            return _denied
 
         report = data.get('report') or {}
         if not isinstance(report, dict):
