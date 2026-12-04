@@ -1,7 +1,14 @@
 """HTTP routes for the shop M-Pesa ledger. The browser never receives secrets."""
 from __future__ import annotations
 
+import json
+import os
+import threading
+import time
+
 from flask import g, jsonify, request
+
+from backend.request_ip import client_ip
 
 from backend.mpesa_service import (
     MpesaSaleError,
@@ -27,6 +34,35 @@ from backend.mpesa_service import (
 )
 
 
+CALLBACK_MAX_BYTES = 16 * 1024  # a real STK callback is about 1-2 KB
+_callback_hits: dict[str, list[float]] = {}
+_callback_lock = threading.Lock()
+
+
+def _callback_allowed_ips() -> set[str]:
+    raw = os.environ.get("MBT_DARAJA_CALLBACK_ALLOWED_IPS", "")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _callback_rate_limited(ip: str) -> bool:
+    try:
+        limit = max(1, int(os.environ.get("MBT_DARAJA_CALLBACKS_PER_MINUTE", "120")))
+    except ValueError:
+        limit = 120
+    now = time.time()
+    with _callback_lock:
+        hits = [t for t in _callback_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= limit:
+            _callback_hits[ip] = hits
+            return True
+        hits.append(now)
+        _callback_hits[ip] = hits
+        if len(_callback_hits) > 5000:  # keep memory bounded under a spray
+            for key in list(_callback_hits)[:2500]:
+                _callback_hits.pop(key, None)
+        return False
+
+
 def register(app, token_required):
     def _db():
         return connect()
@@ -49,9 +85,27 @@ def register(app, token_required):
 
     @app.route("/api/daraja/stk/callback", methods=["POST"])
     def daraja_stk_callback():
-        payload = request.get_json(silent=True)
+        # MBT-022: public endpoint. Cap the body, throttle per visitor IP and
+        # honour an optional Safaricom IP allow-list. A callback never
+        # settles a sale, so these limits only protect storage and logs.
+        rejected = jsonify({"ResultCode": 1, "ResultDesc": "Rejected"})
+        ip = client_ip(request)
+        allowed = _callback_allowed_ips()
+        if allowed and ip not in allowed:
+            return rejected, 403
+        if _callback_rate_limited(ip):
+            return jsonify({"ResultCode": 1, "ResultDesc": "Too many requests"}), 429
+        if (request.content_length or 0) > CALLBACK_MAX_BYTES:
+            return rejected, 413
+        raw = request.stream.read(CALLBACK_MAX_BYTES + 1)
+        if len(raw) > CALLBACK_MAX_BYTES:
+            return rejected, 413
+        try:
+            payload = json.loads(raw.decode("utf-8") or "null")
+        except (UnicodeDecodeError, ValueError):
+            payload = None
         if not isinstance(payload, dict):
-            return jsonify({"ResultCode": 1, "ResultDesc": "Rejected"}), 400
+            return rejected, 400
         db = _db()
         try:
             from backend.mpesa_service import apply_stk_callback

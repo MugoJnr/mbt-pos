@@ -1073,6 +1073,24 @@ def _mask_callback(payload: dict) -> dict:
     return walked if isinstance(walked, dict) else {}
 
 
+def _unmatched_callback_cap() -> int:
+    import os
+    try:
+        return max(1, int(os.environ.get("MBT_DARAJA_UNMATCHED_PER_HOUR", "30")))
+    except ValueError:
+        return 30
+
+
+def _unmatched_callbacks_last_hour(db) -> int:
+    from datetime import timedelta
+    since = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0).isoformat()
+    row = db.execute(
+        "SELECT COUNT(*) FROM mpesa_callbacks WHERE matched=0 AND created_at>=?",
+        (since,),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
 def apply_stk_callback(db, payload: dict) -> dict:
     """Store Safaricom's callback. Do not settle the sale from the callback alone."""
     ensure_tables(db)
@@ -1097,6 +1115,10 @@ def apply_stk_callback(db, payload: dict) -> dict:
     ).fetchone()
     if prior:
         return {"accepted": True, "duplicate": True, "matched": bool(row), "settled": False}
+    if not row and _unmatched_callbacks_last_hour(db) >= _unmatched_callback_cap():
+        # Flood guard (MBT-022): a callback for no known prompt is never a
+        # payment, so past the hourly cap it is acknowledged but not stored.
+        return {"accepted": True, "duplicate": False, "matched": False, "settled": False, "stored": False}
     db.execute(
         """INSERT INTO mpesa_callbacks
            (checkout_request_id, payload_hash, matched, detail, created_at)
