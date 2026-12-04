@@ -1,13 +1,13 @@
 """HTTP routes for the shop M-Pesa ledger. The browser never receives secrets."""
 from __future__ import annotations
 
-import json
 import os
 import threading
 import time
 
 from flask import g, jsonify, request
 
+from backend.num_input import strict_json_loads
 from backend.request_ip import client_ip
 
 from backend.mpesa_service import (
@@ -101,7 +101,7 @@ def register(app, token_required):
         if len(raw) > CALLBACK_MAX_BYTES:
             return rejected, 413
         try:
-            payload = json.loads(raw.decode("utf-8") or "null")
+            payload = strict_json_loads(raw.decode("utf-8") or "null")
         except (UnicodeDecodeError, ValueError):
             payload = None
         if not isinstance(payload, dict):

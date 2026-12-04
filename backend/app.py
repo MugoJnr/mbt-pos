@@ -36,9 +36,22 @@ def check_pw(pw, h):
     return _check_pw(pw.decode() if isinstance(pw, bytes) else pw, h)
 
 app = Flask(__name__)
+
+
+class _StrictJSONProvider(app.json_provider_class):
+    """Request bodies with NaN/Infinity are refused with 400 (MBT-028)."""
+
+    def loads(self, s, **kwargs):
+        from backend.num_input import strict_json_loads
+        return strict_json_loads(s, **kwargs)
+
+
+app.json_provider_class = _StrictJSONProvider
+app.json = _StrictJSONProvider(app)
 # MBT-013: failed sign-ins are counted per real visitor IP (CF-Connecting-IP
 # behind the tunnel), per account and per IP, and persist across restarts.
 from backend import login_limiter as _login_limiter
+from backend.num_input import finite_float
 from backend.request_ip import client_ip as _request_client_ip
 
 _login_attempts = _login_limiter._memory  # in-memory fallback; tests may clear it
@@ -1744,6 +1757,19 @@ def create_sale():
     items = data.get('items') or []
     if not items:
         return jsonify({'error': 'Cart is empty — add at least one product before charging.'}), 400
+    from backend.num_input import non_finite_field
+    _money_keys = ('total', 'subtotal', 'discount', 'tax', 'amount_paid', 'change_amount',
+                   'cash_paid', 'electronic_paid', 'credit_amount')
+    _line_keys = ('quantity', 'qty', 'unit_price', 'price', 'discount', 'total', 'cost_price')
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        return jsonify({'error': 'The cart is not valid. The sale was not recorded.'}), 400
+    bad = non_finite_field(data, _money_keys) or next(
+        (non_finite_field(i, _line_keys) for i in items if non_finite_field(i, _line_keys)), '')
+    if not bad and isinstance(data.get('payment_tenders'), list):
+        bad = next((non_finite_field(t, ('amount',)) for t in data['payment_tenders']
+                    if non_finite_field(t, ('amount',))), '')
+    if bad:
+        return jsonify({'error': f'{bad} must be a number. The sale was not recorded.'}), 400
     from desktop.utils.security import has_permission
     if any(item.get('layer_id') or item.get('fifo_override') for item in items):
         if not has_permission(g.current_user, 'inventory.sales.override_fifo'):
@@ -2382,14 +2408,14 @@ def update_settings():
             continue
         if str(key) == 'wheel_scroll_interval':
             try:
-                interval = int(float(value))
+                interval = int(finite_float(value))
             except (TypeError, ValueError):
                 return jsonify({'error': 'Mouse Wheel Scroll Interval must be a whole number from 1 to 10.'}), 400
             if float(value) != interval or interval < 1 or interval > 10:
                 return jsonify({'error': 'Mouse Wheel Scroll Interval must be a whole number from 1 to 10.'}), 400
             continue
         try:
-            step = float(value)
+            step = finite_float(value)
         except (TypeError, ValueError):
             return jsonify({'error': f'{key} must be a number greater than zero.'}), 400
         if step <= 0 or step > 1000:

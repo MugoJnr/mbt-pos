@@ -8340,6 +8340,9 @@ class APIClient:
         denied = self._customer_write_denied(data, creating=True)
         if denied:
             return denied
+        from backend.num_input import non_finite_field
+        if non_finite_field(data, ('credit_limit',)):
+            return {'error': 'Credit limit must be a number.'}  # MBT-028: no NaN/Infinity
         db = _db()
         try:
             name = (data.get('name') or '').strip()
@@ -8400,6 +8403,9 @@ class APIClient:
         denied = self._customer_write_denied(data, creating=False)
         if denied:
             return denied
+        from backend.num_input import non_finite_field
+        if non_finite_field(data, ('credit_limit',)):
+            return {'error': 'Credit limit must be a number.'}  # MBT-028: no NaN/Infinity
         db = _db()
         try:
             fields, values = [], []

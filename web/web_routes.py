@@ -19,6 +19,7 @@ from datetime import datetime, date, timedelta
 import backend.cloud_authz as _cloud_authz
 from flask import Blueprint, send_from_directory, jsonify, request, g, current_app, abort, redirect
 from backend.cloud.pgrest import eq_value as _pg_eq
+from backend.num_input import finite_float
 
 web = Blueprint('web', __name__)
 
@@ -3019,13 +3020,17 @@ def create_customer():
             return denied
         if not data.get('name', '').strip():
             return jsonify({'error': 'Name is required'}), 400
+        try:
+            credit_limit = finite_float(data.get('credit_limit', 0) or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Credit limit must be a number.'}), 400
         db = _get_db()
         try:
             db.execute(
                 "INSERT INTO customers (name,phone,email,address,credit_limit,notes) "
                 "VALUES (?,?,?,?,?,?)",
                 (data['name'].strip(), data.get('phone',''), data.get('email',''),
-                 data.get('address',''), float(data.get('credit_limit',0) or 0),
+                 data.get('address',''), credit_limit,
                  data.get('notes',''))
             )
             db.commit()
@@ -3552,7 +3557,7 @@ def product_cost_quote(product_id):
         if not _sees_cost():
             return jsonify({'error': 'Forbidden'}), 403
         try:
-            qty = float(request.args.get('qty') or 0)
+            qty = finite_float(request.args.get('qty') or 0)
         except (TypeError, ValueError):
             return jsonify({'error': 'Quantity must be a number.'}), 400
         from desktop.utils.stock_layers import quote_available_cost
@@ -3786,7 +3791,7 @@ def product_sell_quote_http(pid):
         if 'sales' not in _user_tabs() and 'inventory' not in _user_tabs():
             return jsonify({'error': 'Sales access required'}), 403
         try:
-            qty = float(request.args.get('qty') or 0)
+            qty = finite_float(request.args.get('qty') or 0)
         except (TypeError, ValueError):
             return jsonify({'error': 'Enter a valid quantity.'}), 400
         result = _inventory_api().quote_product_sale(pid, qty)
@@ -4036,7 +4041,10 @@ def receive_stock_http(pid):
         if not has_permission(user, 'inventory.receive'):
             return jsonify({'error': 'You cannot receive supplier stock.'}), 403
         try:
-            qty = float(data.get('quantity') if data.get('quantity') is not None else data.get('qty'))
+            raw_qty = data.get('quantity') if data.get('quantity') is not None else data.get('qty')
+            if raw_qty in (None, ''):
+                raise ValueError('quantity required')
+            qty = finite_float(raw_qty)
         except (TypeError, ValueError):
             return jsonify({'error': 'Enter the quantity received'}), 400
         supplier_id = data.get('supplier_id')
@@ -4046,7 +4054,7 @@ def receive_stock_http(pid):
             return jsonify({'error': 'Select a supplier'}), 400
         unit_raw = data.get('unit_cost', data.get('cost_price'))
         try:
-            unit_cost = None if unit_raw in (None, '') else float(unit_raw)
+            unit_cost = None if unit_raw in (None, '') else finite_float(unit_raw)
         except (TypeError, ValueError):
             return jsonify({'error': 'Enter a valid unit cost'}), 400
         from desktop.utils.api_client import APIClient
@@ -5754,9 +5762,9 @@ def create_approval():
         title = (data.get('title') or atype.replace('_', ' ').title()).strip()
         details = (data.get('details') or '').strip()
         try:
-            amount = float(data.get('amount') or 0)
+            amount = finite_float(data.get('amount') or 0)
         except (TypeError, ValueError):
-            amount = 0.0
+            return jsonify({'error': 'Amount must be a number.'}), 400
         user = g.current_user
         if (user.get('role') or '').lower() == 'superadmin':
             from desktop.utils.api_client import APIClient
