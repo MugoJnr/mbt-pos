@@ -47,7 +47,7 @@ MAX_LEASE_TOKEN_LEN = 8192
 # key with ``scripts/license_signing_key.py keygen`` and pastes the printed
 # line here. While this is empty the till keeps the old (local) licence
 # behaviour, because without a pinned key nothing could ever verify.
-PINNED_LEASE_PUBLIC_KEYS: dict[str, str] = {}
+PINNED_LEASE_PUBLIC_KEYS: dict[str, str] = {'mbt-lease-1': 'M33LcxmKRRJ06yHWEg9H7UA29hLhUSms60uqdjRWYqg='}
 
 # Legacy local tokens (the pre-lease lc.db format) keep working on a till that
 # has a pinned key but has not yet received a lease, up to this date (UTC).

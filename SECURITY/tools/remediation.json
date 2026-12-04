@@ -1,0 +1,73 @@
+{
+ "MBT-007": {
+  "status": "Fixed (code, regression test added)",
+  "commits": [
+   "ad338c5",
+   "88c2115"
+  ],
+  "tests": [
+   "src/mbt-pos/tests/test_authz_hardening_mbt007_write_gate.py (10 tests)"
+  ],
+  "note": "protected_write_block_reason fails closed; test variables ignored in frozen/production builds."
+ },
+ "MBT-002": {
+  "status": "Partially fixed (stop-gap; code, regression test added)",
+  "commits": [
+   "9aa2608"
+  ],
+  "tests": [
+   "src/mbt-pos/tests/test_authz_hardening_mbt002_cloud_identity.py (9 tests)"
+  ],
+  "note": "Local sessions no longer borrow the stored owner identity unless they hold settings.view; org-admin ops need license.manage/settings.edit; sync batch cloud-session only; fleet update publish platform_admin only. TODO: remove stored-owner delegation entirely (per-request cloud identity)."
+ },
+ "MBT-003": {
+  "status": "Fixed (code, regression test added)",
+  "commits": [
+   "17f8606"
+  ],
+  "tests": [
+   "src/mbt-pos/tests/test_authz_hardening_mbt003_shop_binding_and_roles.py (10 tests)"
+  ],
+  "note": "token_required binds Supabase logins to this shop; customers/debt-payments role checks in routes and APIClient."
+ },
+ "MBT-004": {
+  "status": "Fixed (code, regression test added)",
+  "commits": [
+   "901094e"
+  ],
+  "tests": [
+   "src/mbt-pos/tests/test_authz_hardening_mbt004_org_filter.py (5 tests)"
+  ],
+  "note": "No organisation => no rows for audit logs, reports and notifications; only a platform_admin may query without an org."
+ },
+ "MBT-014": {
+  "status": "Partially fixed (XSS fixed, regression test added; JWT still in localStorage)",
+  "commits": [
+   "c57dcec"
+  ],
+  "tests": [
+   "src/mbt-pos/tests/test_authz_hardening_mbt014_report_xss.py (3 tests)"
+  ],
+  "note": "Both report generators escape every value, validate the date, use nonce CSP; Chart.js has SRI; API responses get default-src 'none'. Residual: token in localStorage; SPA CSP still allows unsafe-inline."
+ },
+ "MBT-012": {
+  "status": "Fixed (code, regression test added)",
+  "commits": [
+   "fa2355a"
+  ],
+  "tests": [
+   "src/mbt-pos/tests/test_authz_hardening_mbt012_hashing.py (12 tests)"
+  ],
+  "note": "bcrypt for passwords, per-record-salted PBKDF2-600k for the shop PIN, constant-time compares, verify-and-upgrade of legacy hashes."
+ },
+ "MBT-021": {
+  "status": "Partially fixed (dependency bumps verified by npm audit/build; no regression test applicable)",
+  "commits": [
+   "e431186"
+  ],
+  "tests": [
+   "npm audit = 0 vulnerabilities and `npm run build` passes in web/dashboard-ui and web/mugobyte-platform; full pytest suite run on werkzeug 3.1.9 / cryptography 50.0.2"
+  ],
+  "note": "Python deps are floored not hash-locked; Dockerfile non-root user and CI audit gate not done."
+ }
+}
