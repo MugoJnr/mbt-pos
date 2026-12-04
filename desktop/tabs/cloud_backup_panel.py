@@ -307,6 +307,9 @@ class CloudBackupPanel(QWidget):
             self._fill_history(payload.get('rows') or [])
             return
         self._set_busy(False)
+        if op == 'restore' and payload.get('confirm_reason'):
+            if self._confirm_restore(payload):
+                return
         if payload.get('ok'):
             self._msg.setText(payload.get('message') or 'Done')
             if op == 'restore':
@@ -412,16 +415,7 @@ class CloudBackupPanel(QWidget):
         if reply != QMessageBox.Yes:
             return
 
-        def fn():
-            from backend.cloud_backup.restore_manager import RestoreManager
-            rm = RestoreManager()
-            rm.set_progress_callback(
-                lambda m, p: self._bridge.progress.emit(m, p))
-            r = rm.restore_latest(password=self.password.text())
-            r['message'] = 'Restore complete'
-            return r
-
-        self._run('restore', fn)
+        self._start_restore(None, {})
 
     def _restore_selected(self):
         row = self.table.currentRow()
@@ -437,16 +431,49 @@ class CloudBackupPanel(QWidget):
         if reply != QMessageBox.Yes:
             return
 
+        self._start_restore(bak, {})
+
+    # Restore checks that need the owner to say yes (MBT-010 / MBT-027).
+    _CONFIRM_FLAGS = {
+        'legacy_format': 'allow_legacy',
+    }
+
+    def _start_restore(self, bak, flags: dict):
+        password = self.password.text()
+
         def fn():
-            from backend.cloud_backup.restore_manager import RestoreManager
+            from backend.cloud_backup.restore_manager import (
+                RestoreConfirmationRequired, RestoreManager)
             rm = RestoreManager()
             rm.set_progress_callback(
                 lambda m, p: self._bridge.progress.emit(m, p))
-            r = rm.restore_from_meta(bak, password=self.password.text())
+            try:
+                if bak is None:
+                    r = rm.restore_latest(password=password, **flags)
+                else:
+                    r = rm.restore_from_meta(bak, password=password, **flags)
+            except RestoreConfirmationRequired as e:
+                return {'ok': False, 'error': str(e), 'confirm_reason': e.reason,
+                        'restore_target': bak, 'restore_flags': dict(flags)}
             r['message'] = 'Restore complete'
             return r
 
         self._run('restore', fn)
+
+    def _confirm_restore(self, payload) -> bool:
+        flag = self._CONFIRM_FLAGS.get(payload.get('confirm_reason') or '')
+        if not flag:
+            return False
+        reply = QMessageBox.question(
+            self, 'Confirm restore',
+            (payload.get('error') or '') + '\n\nRestore anyway?',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return True
+        flags = dict(payload.get('restore_flags') or {})
+        flags[flag] = True
+        self._start_restore(payload.get('restore_target'), flags)
+        return True
 
     def _manage_devices(self):
         def fn():

@@ -21,10 +21,13 @@ from mbt_paths import get_db_path
 from backend.cloud_backup import SCHEMA_VERSION
 from backend.cloud_backup.device_manager import get_or_create_device_id
 from backend.cloud_backup.encryption import (
+    MAGIC2,
     EncryptionError,
-    decrypt_file,
-    derive_candidate_keys,
+    decrypt_bytes,
+    decrypt_bytes_v2,
+    derive_candidate_key_groups,
     ensure_identity_key_material,
+    read_v2_header,
 )
 from backend.cloud_backup.paths import load_identity, save_identity
 from backend.cloud_backup.supabase_client import SupabaseClient, SupabaseError
@@ -34,6 +37,76 @@ logger = logging.getLogger('cloud_backup.restore')
 
 class RestoreError(Exception):
     pass
+
+
+class RestoreConfirmationRequired(RestoreError):
+    """The restore is allowed only after the owner confirms it.
+
+    reason is one of: legacy_format, rollback, foreign_shop.
+    """
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def decrypt_backup_blob(blob: bytes, ident: dict, password: str = '',
+                        client=None, allow_legacy: bool = False) -> bytes:
+    """Decrypt a downloaded backup. Raises RestoreError.
+
+    v2 (random business key): the authenticated header must name this
+    business. Old format: a backup that opens only with the id-derived key
+    needs allow_legacy once this business has a random key, because such a
+    backup can be made by anyone who knows the business and user ids.
+    """
+    if blob.startswith(MAGIC2):
+        from backend.cloud_backup.backup_keys import key_for_restore
+        try:
+            hdr = read_v2_header(blob)
+        except EncryptionError as exc:
+            raise RestoreError('This backup file is damaged. Nothing was changed.') from exc
+        biz = str(ident.get('business_id') or '')
+        if biz and str(hdr.get('business_id') or '') != biz:
+            raise RestoreError(
+                'This backup belongs to a different business. Nothing was changed.')
+        key = key_for_restore(ident, client, str(hdr.get('key_id') or ''))
+        if not key:
+            raise RestoreError(
+                'The backup key for this business is not on this PC. Sign in '
+                'to MugoByte Platform as the shop owner and try again.')
+        try:
+            return decrypt_bytes_v2(blob, key)
+        except EncryptionError as exc:
+            raise RestoreError(
+                'This backup failed its security check (tampered or wrong key). '
+                'Nothing was changed.') from exc
+
+    pw_keys, acct_keys = derive_candidate_key_groups(ident, password=password)
+    last_err: Optional[Exception] = None
+    for cand in pw_keys:
+        try:
+            return decrypt_bytes(blob, cand)
+        except EncryptionError as e:
+            last_err = e
+    for cand in acct_keys:
+        try:
+            plain = decrypt_bytes(blob, cand)
+        except EncryptionError as e:
+            last_err = e
+            continue
+        if not allow_legacy:
+            from backend.cloud_backup.backup_keys import business_has_key
+            if business_has_key(ident, client):
+                raise RestoreConfirmationRequired(
+                    'This backup uses the old key format, which anyone who knows '
+                    'your business id could have made. Restore it only if you are '
+                    'sure it is your own backup.', 'legacy_format')
+        return plain
+    if not pw_keys and not acct_keys:
+        raise RestoreError('No decryption key material available for this account')
+    raise RestoreError(
+        'Decryption failed — wrong key/password for this account '
+        f'({last_err})') from last_err
 
 
 def sqlite_snapshot_ok(path: str) -> bool:
@@ -212,6 +285,7 @@ class RestoreManager:
         backup_row: dict,
         password: str = '',
         replace: bool = True,
+        allow_legacy: bool = False,
     ) -> dict:
         """
         Download → decrypt → unzip → replace live DB (with .pre_restore backup).
@@ -237,24 +311,12 @@ class RestoreManager:
 
             zip_path = os.path.join(tmp, 'backup.zip')
             self._emit('Decrypting…', 40)
-            candidates = derive_candidate_keys(ident, password=password)
-            if not candidates:
-                raise RestoreError('No decryption key material available for this account')
-            last_err: Optional[Exception] = None
-            decrypted = False
-            for cand in candidates:
-                try:
-                    decrypt_file(enc_path, zip_path, cand)
-                    decrypted = True
-                    break
-                except EncryptionError as e:
-                    last_err = e
-                    continue
-            if not decrypted:
-                raise RestoreError(
-                    'Decryption failed — wrong key/password for this account '
-                    f'({last_err})'
-                ) from last_err
+            with open(enc_path, 'rb') as f:
+                blob = f.read()
+            plain = decrypt_backup_blob(blob, ident, password=password,
+                                        client=client, allow_legacy=allow_legacy)
+            with open(zip_path, 'wb') as f:
+                f.write(plain)
 
             self._emit('Extracting database…', 60)
             extract_dir = os.path.join(tmp, 'out')
@@ -318,8 +380,9 @@ class RestoreManager:
             except Exception:
                 pass
 
-    def restore_latest(self, password: str = '') -> dict:
+    def restore_latest(self, password: str = '', allow_legacy: bool = False) -> dict:
         latest = self.latest_backup()
         if not latest:
             raise RestoreError('No cloud backups found for this business')
-        return self.restore_from_meta(latest, password=password)
+        return self.restore_from_meta(latest, password=password,
+                                      allow_legacy=allow_legacy)

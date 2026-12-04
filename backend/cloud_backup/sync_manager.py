@@ -30,6 +30,7 @@ from backend.cloud_backup.encryption import (
     EncryptionError,
     encrypt_file,
     ensure_identity_key_material,
+    encrypt_bytes_v2,
     sha256_file,
 )
 from backend.cloud_backup.paths import (
@@ -1054,6 +1055,33 @@ class _DoNotUse:
         save_json(offline_queue_path(), {'items': remaining})
         return done
 
+    def _encrypt_backup(self, zip_path: str, enc_path: str, legacy_key: bytes,
+                        ident: dict, password: str = '') -> int:
+        """Random business key (v2) when it is safely escrowed, else legacy."""
+        if not password:
+            try:
+                from backend.cloud_backup.backup_keys import key_for_backup
+                key_v2, ident2 = key_for_backup(ident, SupabaseClient())
+                ident.update(ident2)
+                save_identity(ident)
+            except Exception as e:
+                logger.warning('backup key unavailable, legacy format kept: %s', e)
+                key_v2 = None
+            if key_v2:
+                from backend.cloud_backup.backup_keys import key_id_for
+                with open(zip_path, 'rb') as f:
+                    data = f.read()
+                blob = encrypt_bytes_v2(data, key_v2, {
+                    'v': 2,
+                    'business_id': str(ident.get('business_id') or ''),
+                    'key_id': key_id_for(key_v2),
+                    'created_at': _utc_now(),
+                })
+                with open(enc_path, 'wb') as f:
+                    f.write(blob)
+                return len(blob)
+        return encrypt_file(zip_path, enc_path, legacy_key)
+
     def run_backup(self, reason: str = 'manual', password: str = '') -> dict:
         """
         Create encrypted snapshot, upload to Supabase Storage, insert metadata.
@@ -1108,7 +1136,7 @@ class _DoNotUse:
 
             enc_path = zip_path + '.mbtenc'
             self._emit('Encrypting backup…', 35)
-            enc_size = encrypt_file(zip_path, enc_path, key)
+            enc_size = self._encrypt_backup(zip_path, enc_path, key, ident, password)
             content_hash = sha256_file(enc_path)
 
             device = get_device_info()
