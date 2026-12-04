@@ -881,7 +881,7 @@ def token_required(f):
                 if not sid:
                     return jsonify({'error': 'This sign-in has ended. Sign in again.'}), 401
                 from desktop.utils.account_sessions import web_session_active
-                if not web_session_active(db, sid):
+                if not web_session_active(db, sid, user['id']):
                     return jsonify({'error': 'This sign-in has ended. Sign in again.'}), 401
                 claimed = str(data.get('shop') or '')
                 current_shop = shop_instance_id(db)

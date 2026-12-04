@@ -139,16 +139,25 @@ def revoke_web_session(conn, sid: str) -> None:
     )
 
 
-def web_session_active(conn, sid: str) -> bool:
+def web_session_active(conn, sid: str, user_id=None) -> bool:
+    """True when the session exists, is not revoked and (when given) belongs to user_id.
+
+    The user_id check stops a token that names one account but carries
+    another account's live session id (MBT-011).
+    """
     if not sid:
         return True
     ensure(conn)
     row = conn.execute(
-        "SELECT revoked_at FROM web_sessions WHERE id=?", (sid,)
+        "SELECT revoked_at, user_id FROM web_sessions WHERE id=?", (sid,)
     ).fetchone()
     if not row:
         return False
-    return not row['revoked_at']
+    if row['revoked_at']:
+        return False
+    if user_id is not None and str(row['user_id']) != str(user_id):
+        return False
+    return True
 
 
 def list_web_sessions(conn) -> list[dict]:
