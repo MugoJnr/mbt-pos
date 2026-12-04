@@ -528,7 +528,7 @@ def cloud_auth_login():
         _login_blocked, _login_failed, _login_keys, _login_succeeded, _too_many_logins,
     )
     login_keys = _login_keys(email, scope='cloud')
-    limited, retry_after = _login_blocked(login_keys)
+    limited, retry_after = _login_blocked(login_keys, email, scope='cloud')
     if limited:
         return _too_many_logins(retry_after)
     try:
@@ -549,7 +549,7 @@ def cloud_auth_login():
                 max_age=60 * 60 * 24 * 30,
                 path='/api/cloud/auth',
             )
-        _login_succeeded(login_keys)
+        _login_succeeded(login_keys, email, scope='cloud')
         return response
     except Exception as e:
         from backend.cloud_backup.supabase_client import SupabaseError

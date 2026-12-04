@@ -127,6 +127,22 @@ SECRET_KEY = get_jwt_secret()
 # Failed-login lockout (memory cache + system_settings persistence).
 LOGIN_MAX_FAILED_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 60
+# MBT-032: progressive backoff at the till. The first lock is short; each
+# lock in a row doubles it, up to the cap. A quiet hour or a good sign-in
+# resets the ladder. Wrong AND right passwords are refused while locked so
+# guessing at the till stays bounded.
+LOGIN_LOCKOUT_FIRST_SECONDS = 30
+LOGIN_LOCKOUT_MAX_SECONDS = 15 * 60
+LOGIN_LOCKOUT_RESET_SECONDS = 60 * 60
+# After this many locks in a row the response sets challenge_recommended so a
+# CAPTCHA or manager-PIN step can be added in the login UI later.
+LOGIN_CHALLENGE_AFTER_LOCKS = 2
+
+
+def login_lockout_seconds(lock_count: int) -> int:
+    """Lock length for the n-th lock in a row (1-based), MBT-032."""
+    n = max(1, int(lock_count or 1))
+    return int(min(LOGIN_LOCKOUT_MAX_SECONDS, LOGIN_LOCKOUT_FIRST_SECONDS * (2 ** (n - 1))))
 RECOVERY_LOCKOUT_SECONDS = 15 * 60
 LOGIN_LOCKOUT_SETTING_KEY = 'login_lockout_state'
 _LOGIN_ATTEMPTS: dict[str, dict] = {}
@@ -151,8 +167,13 @@ def _lockout_load_from_db(db) -> dict[str, dict]:
                 continue
             fails = int(v.get('fails') or 0)
             until = float(v.get('locked_until') or 0)
-            if until > now or fails > 0:
-                cleaned[str(k).lower()] = {'fails': fails, 'locked_until': until}
+            locks = int(v.get('locks') or 0)
+            recent_lock = locks > 0 and now - until < LOGIN_LOCKOUT_RESET_SECONDS
+            if until > now or fails > 0 or recent_lock:
+                entry = {'fails': fails, 'locked_until': until}
+                if locks:
+                    entry['locks'] = locks
+                cleaned[str(k).lower()] = entry
         return cleaned
     except Exception:
         return {}
@@ -1536,6 +1557,8 @@ class APIClient:
                     'error': f'Too many failed attempts. Try again in {retry_after}s.',
                     'locked': True,
                     'retry_after': retry_after,
+                    'challenge_recommended': (
+                        int(state.get('locks') or 0) >= LOGIN_CHALLENGE_AFTER_LOCKS),
                 }
 
             user = _row(db.execute(
@@ -1544,25 +1567,34 @@ class APIClient:
             ))
             if not user or not _check_pw(password, user['password_hash']):
                 fails = int(state.get('fails') or 0) + 1
+                locks = int(state.get('locks') or 0)
+                if locks and now - locked_until >= LOGIN_LOCKOUT_RESET_SECONDS:
+                    locks = 0
                 if fails >= LOGIN_MAX_FAILED_ATTEMPTS:
+                    locks += 1
+                    lock_seconds = login_lockout_seconds(locks)
                     _LOGIN_ATTEMPTS[key] = {
                         'fails': 0,
-                        'locked_until': now + LOGIN_LOCKOUT_SECONDS,
+                        'locked_until': now + lock_seconds,
+                        'locks': locks,
                     }
                 else:
                     _LOGIN_ATTEMPTS[key] = {
                         'fails': fails,
-                        'locked_until': 0.0,
+                        'locked_until': locked_until if locks else 0.0,
                     }
+                    if locks:
+                        _LOGIN_ATTEMPTS[key]['locks'] = locks
                 _lockout_save_to_db(db, dict(_LOGIN_ATTEMPTS))
                 if fails >= LOGIN_MAX_FAILED_ATTEMPTS:
                     return {
                         'error': (
                             f'Too many failed attempts. '
-                            f'Locked for {LOGIN_LOCKOUT_SECONDS}s.'
+                            f'Locked for {lock_seconds}s.'
                         ),
                         'locked': True,
-                        'retry_after': LOGIN_LOCKOUT_SECONDS,
+                        'retry_after': lock_seconds,
+                        'challenge_recommended': locks >= LOGIN_CHALLENGE_AFTER_LOCKS,
                     }
                 remaining = LOGIN_MAX_FAILED_ATTEMPTS - fails
                 return {

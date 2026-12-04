@@ -65,16 +65,23 @@ def _login_keys(account: str, scope: str = 'local') -> dict:
     return _login_limiter.bucket_keys(_request_client_ip(request), account, scope)
 
 
-def _login_blocked(keys: dict) -> tuple[bool, int]:
-    return _login_limiter.check(_login_failures_path(), keys)
+def _login_blocked(keys: dict, account: str | None = None, scope: str = 'local') -> tuple[bool, int]:
+    if account is None:
+        return _login_limiter.check(_login_failures_path(), keys)
+    # MBT-032: a known address is not locked out by other people's failures.
+    return _login_limiter.check_login(
+        _login_failures_path(), keys, _request_client_ip(request), account, scope)
 
 
 def _login_failed(keys: dict) -> None:
     _login_limiter.record_failure(_login_failures_path(), keys)
 
 
-def _login_succeeded(keys: dict) -> None:
+def _login_succeeded(keys: dict, account: str | None = None, scope: str = 'local') -> None:
     _login_limiter.clear_success(_login_failures_path(), keys)
+    if account:
+        _login_limiter.remember_source(
+            _login_failures_path(), _request_client_ip(request), account, scope)
 
 
 def _too_many_logins(retry_after: int):
@@ -1070,7 +1077,7 @@ def login():
     username = (data.get('username') or '').strip()
     password = data.get('password', '').encode()
     login_keys = _login_keys(username)
-    limited, retry_after = _login_blocked(login_keys)
+    limited, retry_after = _login_blocked(login_keys, username)
     if limited:
         return _too_many_logins(retry_after)
 
@@ -1095,7 +1102,7 @@ def login():
         _login_failed(login_keys)
         return jsonify({'error': 'Invalid credentials'}), 401
 
-    _login_succeeded(login_keys)
+    _login_succeeded(login_keys, username)
     password_text = password.decode() if isinstance(password, bytes) else str(password)
     if not str(user['password_hash']).startswith(('$2b$', '$2a$', '$2y$')):
         db.execute(
