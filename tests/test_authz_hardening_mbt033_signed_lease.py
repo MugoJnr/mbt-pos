@@ -311,25 +311,63 @@ class LeaseFunctionalTests(IsolatedEngineBase):
 
 
 class NoKeyPinnedKeepsOldBehaviour(IsolatedEngineBase):
-    """The production build pins mbt-lease-1. This case clears that pin so the
-    legacy activation path is still covered."""
+    """(a) With no lease key pinned, activation works the old way.
 
+    Production builds now pin kid mbt-lease-1 in licensing/lease.py, so this
+    case clears the pin for the duration of the test to keep proving the
+    pre-lease path (the rollout fallback) still works.
+    """
     lease_mode = False
 
     def setUp(self):
         import licensing.lease as L
-        pin = patch.object(L, 'PINNED_LEASE_PUBLIC_KEYS', {})
-        pin.start()
-        self.addCleanup(pin.stop)
+        p = patch.object(L, 'PINNED_LEASE_PUBLIC_KEYS', {})
+        p.start()
+        self.addCleanup(p.stop)
+        e = patch.dict(os.environ, {'MBT_TEST_LEASE_PUBKEYS': ''})
+        e.start()
+        self.addCleanup(e.stop)
         L._VERIFY_CACHE.clear()
         self.addCleanup(L._VERIFY_CACHE.clear)
         super().setUp()
 
     def test_without_a_pinned_key_activation_works_as_before(self):
+        import licensing.lease as L
+        self.assertFalse(L.lease_enforcement_active())
         eng = self.engine()
         ok, msg = eng.activate_from_cloud(plan='pro', duration_days=365, license_key='MBT-PRO-OLD-PATH')
         self.assertTrue(ok, msg)
         self.assertTrue(self.engine().is_valid)
+
+
+class ProductionPinEnforcesLeases(IsolatedEngineBase):
+    """(b) With the real production pin (no test key), lease enforcement is on."""
+    lease_mode = False
+
+    def setUp(self):
+        e = patch.dict(os.environ, {'MBT_TEST_LEASE_PUBKEYS': ''})
+        e.start()
+        self.addCleanup(e.stop)
+        super().setUp()
+
+    def test_production_key_is_pinned_and_enforcement_active(self):
+        import licensing.lease as L
+        self.assertIn('mbt-lease-1', L.PINNED_LEASE_PUBLIC_KEYS)
+        self.assertIn('mbt-lease-1', L.lease_public_keys())
+        self.assertTrue(L.lease_enforcement_active())
+
+    def test_old_path_activation_without_a_lease_does_not_grant_use(self):
+        eng = self.engine()
+        eng.activate_from_cloud(plan='pro', duration_days=365, license_key='MBT-PRO-OLD-PATH')
+        fresh = self.engine()
+        self.assertFalse(fresh.is_valid, 'a legacy token must not grant use once a key is pinned')
+        self.assertTrue(self.le.protected_write_block_reason(fresh))
+
+    def test_forged_legacy_store_does_not_grant_use_under_the_real_pin(self):
+        self.forge_legacy_store(plan='lifetime')
+        eng = self.engine()
+        self.assertFalse(eng.is_valid)
+        self.assertTrue(self.le.protected_write_block_reason(eng))
 
 
 class LeaseVerifierUnitTests(unittest.TestCase):

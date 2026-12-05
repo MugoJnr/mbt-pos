@@ -33,6 +33,27 @@ def _plant(le, device: str, **overrides) -> None:
     store.set('revoked', False)
 
 
+def _licence_block_messages(le) -> tuple:
+    """Messages the shared helper may give for a planted legacy token that has run out.
+
+    With the production lease public key pinned (licensing/lease.py) a legacy
+    token never grants use, so an out-of-date till is told to reconnect
+    (LEASE_NEEDS_ONLINE_MESSAGE). Without a pinned key it is told the licence
+    expired (EXPIRED_SHOP_WRITE_MESSAGE). Both block writes.
+    """
+    return (le.EXPIRED_SHOP_WRITE_MESSAGE, le.LEASE_NEEDS_ONLINE_MESSAGE)
+
+
+def _assert_licence_block_text(test, le, text) -> None:
+    low = str(text or '').lower()
+    test.assertIn(low, [m.lower() for m in _licence_block_messages(le)],
+                  f'unexpected licence block message: {text!r}')
+    test.assertTrue('expired' in low or 'internet' in low, text)
+    if __import__('licensing.lease', fromlist=['x']).lease_enforcement_active():
+        # Pinned key: the reason must be the reconnect message, not "expired".
+        test.assertIn('internet', low)
+
+
 class _DisposableLicence(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -89,12 +110,12 @@ class ExpiryAndStartupTests(_DisposableLicence):
         self.assertEqual(engine.state, self.le.STATE_EXPIRED)
         self.assertFalse(launcher._shop_already_ready(engine))
         reason = self.le.protected_write_block_reason(engine)
-        self.assertIn('expired', reason.lower())
+        _assert_licence_block_text(self, self.le, reason)
         self.assertIn('unchanged', reason.lower())
 
         sale = APIClient().create_sale({'items': [{'product_id': 1, 'qty': 1}]})
         self.assertTrue(sale.get('license_block'))
-        self.assertIn('expired', sale.get('error', '').lower())
+        _assert_licence_block_text(self, self.le, sale.get('error', ''))
         stock = APIClient().adjust_stock(1, 5, reason='count')
         self.assertTrue(stock.get('license_block'))
         returned = APIClient().return_sale(1, [{'sale_item_id': 1, 'quantity': 1}], 'expired')
@@ -366,12 +387,39 @@ class ShopApiWriteGateTests(_DisposableLicence):
         self.assertEqual(sale.status_code, 403)
         body = sale.get_json() or {}
         self.assertTrue(body.get('license_block'))
-        self.assertIn('expired', str(body.get('error') or '').lower())
+        _assert_licence_block_text(self, self.le, body.get('error'))
 
         login = client.post('/api/auth/login', json={'username': 'nobody', 'password': 'x'})
         self.assertNotEqual(login.status_code, 403)
         listing = client.get('/api/products')
         self.assertNotEqual(listing.status_code, 403)
+
+
+
+class NoPinnedKeyExpiredMessageTests(_DisposableLicence):
+    """With no lease key pinned (monkeypatched empty) the old wording still applies."""
+
+    def setUp(self):
+        import licensing.lease as L
+        p = patch.object(L, 'PINNED_LEASE_PUBLIC_KEYS', {})
+        p.start()
+        self.addCleanup(p.stop)
+        e = patch.dict(os.environ, {'MBT_TEST_LEASE_PUBKEYS': ''})
+        e.start()
+        self.addCleanup(e.stop)
+        super().setUp()
+
+    def test_expired_legacy_token_says_expired_without_a_pinned_key(self):
+        import licensing.lease as L
+        self.assertFalse(L.lease_enforcement_active())
+        now = int(time.time())
+        _plant(self.le, self._device, expires_at=now - 86400,
+               issued_at=now - 40 * 86400, activated_at=now - 40 * 86400)
+        engine = self.le.LicenseEngine()
+        self.assertFalse(engine.is_valid)
+        self.assertEqual(engine.state, self.le.STATE_EXPIRED)
+        reason = self.le.protected_write_block_reason(engine)
+        self.assertEqual(reason, self.le.EXPIRED_SHOP_WRITE_MESSAGE)
 
 
 if __name__ == '__main__':

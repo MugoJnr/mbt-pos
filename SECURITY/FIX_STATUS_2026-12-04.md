@@ -2,8 +2,9 @@
 
 - Repo: `/workspace/mbt-pos-audit/src/mbt-pos`
 - Branch: `security/authz-hardening` (local only, not pushed, no PR)
-- HEAD: `3c5e599` (MBT-030), on top of `fc85bac`
-- Full suite at HEAD: 1211 passed, 73 failed, 3 errors, 6 skipped. 0 new failures against `fc85bac`. The 73 + 3 already failed before this work started (Windows-only paths, PyQt widgets, old assertions). Log: `SECURITY/raw/fix5/final5_full.txt`.
+- HEAD: see `git log -1` on the branch; latest is the commit `test: align licence enforcement tests with pinned lease public key`, on top of `e81c453` (section-23 final report) and `5b9d449` (production lease public key pinned, kid `mbt-lease-1`; update pubkey shipped in `deploy/update_pubkey.pem`). The key stays pinned. The three tests that assumed no pinned key were updated: the no-key case now clears the pin inside the test, a new class proves the real pin turns lease enforcement on, and the expiry tests accept the reconnect message the shared helper gives when a key is pinned.
+- Full suite at that HEAD: 1212 passed, 73 failed, 3 errors, 9 skipped (no `MBT_TEST_PG_BIN`, hence 3 extra skips). 0 new failures against `3c5e599`/`fc85bac`; the 73 + 3 are the same pre-existing ones. Log: `SECURITY/raw/fix6/full_after_pin_tests.txt`.
+- Full suite at `3c5e599`: 1211 passed, 73 failed, 3 errors, 6 skipped. 0 new failures against `fc85bac`. The 73 + 3 already failed before this work started (Windows-only paths, PyQt widgets, old assertions). Log: `SECURITY/raw/fix5/final5_full.txt`.
 - Scope: static review plus local dynamic tests on a QA copy and the shipped v3.1.94 on the QA box. No live shop, licence, Supabase/Portal or customer data was changed. The cloud criticals (MBT-001/002) were never exercised against a real Portal.
 
 ## Findings
