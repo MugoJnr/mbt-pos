@@ -298,6 +298,19 @@ def _audit_requests_come_from_the_web():
         logger.debug('audit source', exc_info=True)
 
 
+@app.errorhandler(500)
+def _api_server_error(error):
+    """Uncaught route errors on /api answer in JSON with a request id (never 401)."""
+    if (request.path or '').startswith('/api/'):
+        original = getattr(error, 'original_exception', None) or error
+        logger.error('Unhandled error on %s %s: %r', request.method, request.path, original)
+        return jsonify({
+            'error': 'Server error. Nothing was changed by this request.',
+            'request_id': getattr(g, 'request_id', ''),
+        }), 500
+    return error
+
+
 @app.teardown_appcontext
 def close_db(e=None):
     db = g.pop('db', None)
@@ -912,6 +925,7 @@ def token_required(f):
         if getattr(g, 'current_user', None) and getattr(g, 'auth_provider', '') == 'local':
             return f(*args, **kwargs)
         # 2) Supabase JWT (MugoByte Platform cloud auth)
+        supabase_ok = False
         try:
             from backend.cloud_backup.paths import is_cloud_configured, load_cloud_config
             if is_cloud_configured():
@@ -958,9 +972,18 @@ def token_required(f):
                         g.current_user = None
                         g.auth_provider = ''
                         return jsonify({'error': 'This account does not belong to this shop.'}), 403
-                    return f(*args, **kwargs)
+                    supabase_ok = True
         except Exception as e:
             logger.debug('Supabase token check: %s', e)
+            supabase_ok = False
+            g.current_user = None
+            g.auth_provider = ''
+        if supabase_ok:
+            # Run the route OUTSIDE the token check. A crash in the route
+            # (missing module on the cloud image, missing table, bug) must be
+            # a 500 the operator can see, never a fake 401 "Invalid token"
+            # that makes the Portal throw a valid admin back to the login page.
+            return f(*args, **kwargs)
         return jsonify({'error': 'Invalid token'}), 401
     return decorated
 

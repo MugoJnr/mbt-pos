@@ -1244,6 +1244,31 @@ def _can_view_license_details() -> bool:
     return False
 
 
+@web.route('/api/cloud/admin/users', methods=['GET'])
+def cloud_admin_users_list():
+    """Portal admin console: every Portal account and its platform role.
+
+    The old admin page called the shop-local /api/users, which lists one
+    shop's till accounts and does not exist on the cloud Portal image.
+    """
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _is_platform_admin():
+            return jsonify({'error': 'Platform admin only'}), 403
+        try:
+            from backend.cloud.platform_service import list_platform_users
+            users = list_platform_users()
+            return jsonify({
+                'users': users,
+                'platform_admin_count': sum(1 for u in users if u.get('platform_role') == 'platform_admin'),
+            })
+        except Exception as e:
+            return _cloud_exception(e, 502)
+    return _inner()
+
+
 @web.route('/api/cloud/licenses', methods=['GET'])
 def cloud_licenses_list():
     from backend.app import token_required

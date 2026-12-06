@@ -758,6 +758,55 @@ def cloud_update_password(access_token: str, new_password: str) -> bool:
     return True
 
 
+def list_platform_users(max_users: int = 1000) -> list[dict]:
+    """Portal accounts (Supabase Auth) with their server-controlled platform role.
+
+    Platform admin is app_metadata.platform_role == 'platform_admin'. It can
+    only be set with the service role; a shop POS 'admin' is a different thing.
+    Returns only display fields, never tokens or identities.
+    """
+    client = _svc()
+    if not has_service_role():
+        raise SupabaseError('MugoByte Cloud admin access is not configured on this server', 503)
+    cap = max(1, min(int(max_users or 1000), 5000))
+    per_page = 200
+    out: list[dict] = []
+    page = 1
+    while len(out) < cap:
+        r = client._session.get(
+            client._url('/auth/v1/admin/users'),
+            headers=_service_headers(client),
+            params={'page': page, 'per_page': per_page},
+            timeout=30,
+        )
+        if r.status_code >= 400:
+            raise SupabaseError(f'Listing Portal users failed ({r.status_code})', r.status_code)
+        payload = r.json() if r.content else {}
+        users = payload.get('users') if isinstance(payload, dict) else payload
+        if not isinstance(users, list) or not users:
+            break
+        for u in users:
+            app_meta = u.get('app_metadata') or {}
+            meta = u.get('user_metadata') or {}
+            email = (u.get('email') or '').strip().lower()
+            out.append({
+                'id': u.get('id') or '',
+                'email': email,
+                'full_name': meta.get('full_name') or meta.get('name') or '',
+                'platform_role': str(app_meta.get('platform_role') or 'member'),
+                'email_confirmed': bool(u.get('email_confirmed_at') or u.get('confirmed_at')),
+                'banned': bool(u.get('banned_until')),
+                'created_at': u.get('created_at') or '',
+                'last_sign_in_at': u.get('last_sign_in_at') or '',
+            })
+        if len(users) < per_page:
+            break
+        page += 1
+    out = out[:cap]
+    out.sort(key=lambda x: (x['platform_role'] != 'platform_admin', x['email']))
+    return out
+
+
 def list_licenses_for_org(org_id: str) -> list[dict]:
     return service_select('licenses', f'org_id=eq.{quote(org_id, safe="")}&select=*&order=created_at.desc') or []
 
