@@ -88,6 +88,32 @@ def fmt_stock_short(n) -> str:
     return f'{f:g}'
 
 
+_MEASURED_UNITS = {
+    'kg', 'kgs', 'g', 'gram', 'grams', 'l', 'lt', 'ltr', 'litre', 'liter', 'ml', 'm',
+}
+
+
+def qty_step_for_unit(unit, fallback=None, decimal_qty=None) -> float:
+    """Piece goods move one at a time. Weight and volume use the shop wheel step.
+
+    A blank unit has not been classified, so the cart keeps the decimals the cashier typed.
+    A product that allows decimal quantities uses the wheel step even when its unit is pieces.
+    """
+    from desktop.utils.quantities import (
+        MEASURED_UNITS, allows_fraction, decimal_choice, qty_step, unit_key,
+    )
+    if not allows_fraction(unit, decimal_qty):
+        return 1.0
+    name = unit_key(unit)
+    if name in MEASURED_UNITS or decimal_choice(decimal_qty) is True:
+        try:
+            step = float(_POS_QTY_STEP if fallback is None else fallback)
+        except (TypeError, ValueError):
+            step = 0.25
+        return qty_step(unit, step if step > 0 else 0.25, decimal_qty)
+    return qty_step(unit, decimal_qty=decimal_qty)
+
+
 def round_qty(v, step=0.25, minimum=None) -> float:
     try:
         q = float(v)
@@ -237,6 +263,18 @@ class StockBadge(QLabel):
         fm = self.fontMetrics()
         text = fm.elidedText(text, Qt.ElideRight, 78)
         self.setText(text)
+        # The painted text and the name automation reads must change together.
+        # setText alone can leave the old quantity ("16 left") visible to readers.
+        try:
+            self.setAccessibleName(text)
+        except Exception:
+            pass
+        try:
+            from PyQt5.QtGui import QAccessible, QAccessibleEvent
+            QAccessible.updateAccessibility(
+                QAccessibleEvent(self, QAccessible.NameChanged))
+        except Exception:
+            pass
         self.setProperty('mbtBadgeTone', 'err' if n <= 0 else ('warn' if n < 10 else 'muted'))
         self.setToolTip(
             'Out of stock' if n <= 0 else f'{n:g} {unit_s} in stock')
@@ -289,11 +327,11 @@ class ProductCard(QFrame):
             name = normalize_product_name(raw_name)
             cat, _cat_tip = display_category(
                 self._product.get('category') or '', raw_name)
-            if cat == 'Uncategorized':
-                cat = 'General'
+            if not cat:
+                cat = 'Uncategorised'
         except Exception:
             name = (self._product.get('name') or '').strip()
-            cat = self._product.get('category') or 'General'
+            cat = (self._product.get('category') or '').strip() or 'Uncategorised'
         sku = (self._product.get('sku') or '').strip()
         price = self._product.get('price', 0)
         stock = self._product.get('stock', 0) or 0
@@ -321,7 +359,21 @@ class ProductCard(QFrame):
         top.setSpacing(8 if self._compact else 10)
         icon_sz = 28 if self._compact else 44
         self._icon_sz = icon_sz
-        self._icon = CategoryIcon(cat, size=icon_sz, category_meta=self._category_meta)
+        photo_meta = dict(self._category_meta or {})
+        try:
+            from desktop.utils.product_photo import resolve_product_image
+            photo = resolve_product_image(
+                self._product.get('image_path') or '', prefer_thumb=True)
+        except Exception:
+            photo = ''
+        if photo:
+            photo_meta = {
+                'name': name,
+                'visual_type': 'image',
+                'image_path': photo,
+                'accent_color': photo_meta.get('accent_color') or '#d4a017',
+            }
+        self._icon = CategoryIcon(cat, size=icon_sz, category_meta=photo_meta)
         top.addWidget(self._icon, 0, Qt.AlignTop)
 
         tcol = QVBoxLayout()
@@ -518,6 +570,24 @@ class ProductCard(QFrame):
     def product(self) -> dict:
         return self._product
 
+    def update_stock(self, stock, unit=None):
+        """Refresh the visible quantity without rebuilding the card."""
+        try:
+            stock_n = float(stock)
+        except (TypeError, ValueError):
+            stock_n = 0.0
+        self._product['stock'] = stock_n
+        if unit:
+            self._product['unit'] = unit
+        self._oos = stock_n <= 0
+        badge = getattr(self, '_badge', None)
+        if badge is not None:
+            badge.refresh_from(stock_n, unit or self._product.get('unit') or 'pcs')
+        try:
+            self.refresh_theme()
+        except Exception:
+            pass
+
     def set_card_active(self, active: bool):
         self._active = bool(active)
         self.setCursor(Qt.PointingHandCursor if self._active else Qt.ArrowCursor)
@@ -595,6 +665,54 @@ class ProductCard(QFrame):
         self._badge.refresh_from(self._product.get('stock', 0) or 0,
                                  self._product.get('unit', 'pcs') or 'pcs')
 
+    def apply_listing(self, product: dict):
+        """Update price and stock on a card that is already on screen.
+
+        The grid keeps the same tiles when the product list has not changed.
+        A sale still has to change the stock badge.
+        """
+        self._product = product or {}
+        stock = self._product.get('stock', 0) or 0
+        try:
+            stock_n = float(stock)
+        except (TypeError, ValueError):
+            stock_n = 0.0
+        price = self._product.get('price', 0)
+        try:
+            price_n = float(price)
+        except (TypeError, ValueError):
+            price_n = 0.0
+        self._oos = stock_n <= 0
+        self._unpriced = price_n <= 0.009
+        unit = self._product.get('unit') or 'pcs'
+        if self._unpriced:
+            self._price_text = '—'
+            self._price.setText('—')
+            self._price.setToolTip('No sell price set')
+        else:
+            self._price_text = f'{self._currency} {safe_price(price_n)}'
+            self._price.setText(self._price_text)
+            self._price.setToolTip(self._price_text)
+        name = self._display_name or (self._product.get('name') or '')
+        self.setToolTip(f'{name}\nStock: {stock_n:g} {unit}')
+        self.set_card_active(not self._oos)
+        self.refresh_theme()
+
+
+_POS_QTY_STEP = 0.25
+
+
+def set_pos_qty_step(value) -> float:
+    """Shop setting for the POS quantity wheel and plus/minus buttons."""
+    global _POS_QTY_STEP
+    try:
+        step = round(float(value), 3)
+    except (TypeError, ValueError):
+        return _POS_QTY_STEP
+    if 0 < step <= 1000:
+        _POS_QTY_STEP = step
+    return _POS_QTY_STEP
+
 
 # ── QuantityControl ───────────────────────────────────────────────────────────
 
@@ -666,6 +784,7 @@ class QuantityControl(QWidget):
             le.setAlignment(Qt.AlignCenter)
             le.setFrame(False)
 
+        self._last_good = float(self._spin.value())
         self._spin.valueChanged.connect(self._on_spin)
         self._minus.clicked.connect(lambda: self._bump(-self._step))
         self._plus.clicked.connect(lambda: self._bump(self._step))
@@ -674,9 +793,28 @@ class QuantityControl(QWidget):
         lay.addWidget(self._plus)
         self.refresh_theme()
 
+    def _on_step(self, number: float) -> bool:
+        from decimal import Decimal, InvalidOperation
+        try:
+            step = Decimal(str(self._step))
+            value = Decimal(str(number))
+        except (InvalidOperation, ValueError):
+            return False
+        if step <= 0:
+            return True
+        units = value / step
+        return units == units.to_integral_value()
+
     def _coerce(self, v) -> float:
+        try:
+            number = float(v)
+        except (TypeError, ValueError):
+            return self._minimum
+        number = max(self._minimum, min(self._maximum, number))
+        if self._snap and not self._on_step(number):
+            return float(getattr(self, "_last_good", self._minimum))
         if self._snap:
-            return round_qty(v, self._step, minimum=self._minimum)
+            return round(number, 4)
         try:
             return max(self._minimum, min(self._maximum, round(float(v), 2)))
         except (TypeError, ValueError):
@@ -695,7 +833,16 @@ class QuantityControl(QWidget):
         self.valueChanged.emit(self.value())
 
     def _on_spin(self, v):
+        if self._snap and not self._on_step(float(v)):
+            self._spin.blockSignals(True)
+            self._spin.setValue(float(getattr(self, "_last_good", self._minimum)))
+            self._spin.blockSignals(False)
+            self.setToolTip("This product is sold in whole units.")
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Quantity", "This product is sold in whole units.")
+            return
         q = self._coerce(v)
+        self._last_good = q
         if abs(q - float(v)) > 1e-9:
             self._spin.blockSignals(True)
             self._spin.setValue(q)
@@ -898,6 +1045,7 @@ class CartLineRow(QFrame):
     priceChanged = pyqtSignal(float)
     removeClicked = pyqtSignal()
     rowClicked = pyqtSignal()
+    chooseBatch = pyqtSignal()
 
     def __init__(self, item: dict, currency='KES', parent=None, *,
                  density='table', index=1):
@@ -909,6 +1057,8 @@ class CartLineRow(QFrame):
         self._density = 'table'
         self._index = int(index)
         self.setObjectName('posCartLine')
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._batch_menu)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
         self._build_table()
@@ -966,9 +1116,15 @@ class CartLineRow(QFrame):
         self._save_lbl = QLabel('')
         self._save_lbl.hide()
 
+        qty_step = qty_step_for_unit(
+            self._item.get('unit'), decimal_qty=self._item.get('allow_decimal_qty'))
         self._qty = QuantityControl(
             value=float(self._item.get('quantity') or 1),
-            step=0.25, minimum=0.25, width=CART_COL_QTY_W, touch=False, height=CART_CTRL_H)
+            step=qty_step,
+            minimum=1 if qty_step >= 1 else 0.01,
+            snap=qty_step >= 1,
+            decimals=0 if qty_step >= 1 else 4,
+            width=CART_COL_QTY_W, touch=False, height=CART_CTRL_H)
         self._qty.valueChanged.connect(self.qtyChanged.emit)
         root.addWidget(self._qty, 0)
 
@@ -1281,6 +1437,13 @@ class CartLineRow(QFrame):
             self._thumb.refresh_theme()
 
 
+    def _batch_menu(self, pos):
+        menu = QMenu(self)
+        action = menu.addAction('Sell a chosen batch')
+        if menu.exec_(self.mapToGlobal(pos)) == action:
+            self.chooseBatch.emit()
+
+
 class CartList(QWidget):
     """Scrollable stack of CartLineRow — card or compact table density."""
     qtyChanged = pyqtSignal(int, float)
@@ -1288,6 +1451,7 @@ class CartList(QWidget):
     priceChanged = pyqtSignal(int, float)
     removeClicked = pyqtSignal(int)
     selectionChanged = pyqtSignal(int)
+    chooseBatchClicked = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1569,6 +1733,7 @@ class CartList(QWidget):
             row.priceChanged.connect(lambda v, idx=i: self.priceChanged.emit(idx, v))
             row.removeClicked.connect(lambda idx=i: self.removeClicked.emit(idx))
             row.rowClicked.connect(lambda idx=i: self.select_index(idx, focus_qty=False))
+            row.chooseBatch.connect(lambda idx=i: self.chooseBatchClicked.emit(idx))
             self._lay.insertWidget(stretch_idx + i, row)
             try:
                 from PyQt5.QtCore import Qt as _Qt
@@ -1749,9 +1914,8 @@ class PaymentSegment(QWidget):
             b = PaymentButton(key, pretty, enabled=enabled, secondary=not enabled)
             if key == 'Mixed':
                 b.setToolTip(
-                    'Split Pay — two tenders on one sale (cash + M-Pesa/card/bank). '
-                    'With Paid now, tenders must cover the total. '
-                    'With Part pay, leftover becomes customer debt.')
+                    'Split the sale across any payment methods. '
+                    'Add a line for each payment. Cash is not required.')
             if enabled:
                 b.clicked.connect(lambda _=False, k=key: self.select(k, emit=True))
             lay.addWidget(b, i // 3, i % 3)
@@ -1809,11 +1973,20 @@ class PaymentSegment(QWidget):
             if hasattr(lay, 'setVerticalSpacing'):
                 lay.setVerticalSpacing(gap)
 
-    def set_row_layout(self, row: bool = True):
-        """Checkout Pro: five equal tiles in one horizontal row (or 3×2 grid when narrow)."""
+    def _tile_text_width(self) -> int:
+        widest = 48
+        for b in self._btns.values():
+            widest = max(widest, int(b.sizeHint().width() or 0), int(b.fontMetrics().horizontalAdvance(b.text() or '') + 16))
+        return widest
+
+    def set_columns(self, cols: int) -> None:
+        """Lay the tender tiles out in ``cols`` columns so the row can wrap."""
+        cols = max(1, min(len(self._btns) or 1, int(cols)))
+        if getattr(self, '_col_count', None) == cols and self.layout() is not None:
+            return
+        self._col_count = cols
         old = self.layout()
-        keys = list(self._btns.keys())
-        widgets = [self._btns[k] for k in keys]
+        widgets = [self._btns[k] for k in self._btns.keys()]
         if old is not None:
             while old.count():
                 old.takeAt(0)
@@ -1823,24 +1996,71 @@ class PaymentSegment(QWidget):
             sink.hide()
             sink.setLayout(old)
             sink.deleteLater()
-        if row:
+        # Ignored lets the parent assign the rail width; the column count keeps
+        # each label fully inside its cell instead of drawing past the pane.
+        gap = 6 if cols >= 5 else 5
+        if cols >= len(widgets):
             lay = QHBoxLayout(self)
             lay.setContentsMargins(0, 0, 0, 0)
-            lay.setSpacing(6)
+            lay.setSpacing(gap)
             for b in widgets:
-                b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
                 b.setMinimumWidth(0)
                 lay.addWidget(b, 1)
         else:
             lay = QGridLayout(self)
             lay.setContentsMargins(0, 0, 0, 0)
-            lay.setHorizontalSpacing(5)
-            lay.setVerticalSpacing(5)
+            lay.setHorizontalSpacing(gap)
+            lay.setVerticalSpacing(gap)
             for i, b in enumerate(widgets):
-                b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
                 b.setMinimumWidth(0)
-                lay.addWidget(b, i // 3, i % 3)
+                lay.addWidget(b, i // cols, i % cols)
+            for c in range(cols):
+                lay.setColumnStretch(c, 1)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.refresh_theme()
+
+    def columns_for_width(self, width: int) -> int:
+        """How many tender tiles fit on one row without clipping a label."""
+        width = int(width or 0)
+        n = len(self._btns) or 1
+        if width <= 0:
+            return n
+        tile = self._tile_text_width()
+        gap = 6
+        cols = n
+        while cols > 1 and (cols * tile + (cols - 1) * gap) > width:
+            cols -= 1
+        return cols
+
+    def fit_width(self, width: int) -> None:
+        if getattr(self, '_fitting', False):
+            return
+        self._fitting = True
+        try:
+            self.set_columns(self.columns_for_width(width))
+        finally:
+            self._fitting = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_width(event.size().width())
+
+    def set_row_layout(self, row: bool = True):
+        """Checkout Pro: five equal tiles in one horizontal row (or 3×2 grid when narrow)."""
+        self.set_columns(len(self._btns) if row else 3)
+
+    def minimumSizeHint(self):
+        # Floor is one tile, not the sum, so a narrow rail can wrap instead of clip.
+        tile = self._tile_text_width()
+        h = 36
+        for b in self._btns.values():
+            h = max(h, int(b.sizeHint().height() or 36))
+        cols = max(1, int(getattr(self, '_col_count', 1) or 1))
+        rows = max(1, (len(self._btns) + cols - 1) // cols)
+        return QSize(tile, h * rows + 6 * (rows - 1))
 
 
 # ── SummaryCard ───────────────────────────────────────────────────────────────
@@ -2161,9 +2381,168 @@ class CustomerCard(QFrame):
         self._btn.clicked.connect(self._open_picker)
         lay.addWidget(self._btn)
 
+        self._new_section = QFrame()
+        self._new_section.setObjectName('posNewCustomerSection')
+        self._new_section.setAttribute(Qt.WA_StyledBackground, True)
+        section = QVBoxLayout(self._new_section)
+        section.setContentsMargins(10, 8, 10, 8)
+        section.setSpacing(6)
+        title = QLabel('New customer')
+        title.setObjectName('posNewCustomerTitle')
+        section.addWidget(title)
+        hint = QLabel('This credit stays on their account. Name is required. Phone is optional.')
+        hint.setWordWrap(True)
+        hint.setObjectName('posNewCustomerHint')
+        section.addWidget(hint)
+        self._new_name = QLineEdit()
+        self._new_name.setPlaceholderText('Customer name')
+        self._new_name.setMinimumHeight(36)
+        self._new_phone = QLineEdit()
+        self._new_phone.setPlaceholderText('Phone (optional)')
+        self._new_phone.setMinimumHeight(36)
+        section.addWidget(self._new_name)
+        section.addWidget(self._new_phone)
+        self._new_save = PrimaryBtn('Save and use this customer', 36)
+        self._new_save.clicked.connect(self.save_new_customer)
+        section.addWidget(self._new_save)
+        self._new_section.hide()
+        lay.addWidget(self._new_section)
+
         self._pro_row = None
         self._new_btn_slot = None
         self.refresh_theme()
+
+    def show_new_customer_section(self, show: bool):
+        """Credit and part-payment sales get a place to add the customer."""
+        self._new_section.setVisible(bool(show))
+
+    def has_typed_new_customer(self) -> bool:
+        return bool(self._new_name.text().strip())
+
+    def save_new_customer(self):
+        """Create the typed customer and select them for this sale. Returns the id."""
+        name = self._new_name.text().strip()
+        phone = self._new_phone.text().strip()
+        if not name:
+            from desktop.utils.quiet_ui import soft_warn
+            soft_warn(self, 'Enter the customer name. Phone can be left blank.')
+            return None
+        api = self._api
+        if api is None:
+            window = self.window()
+            api = getattr(window, 'api', None)
+        if api is None:
+            from desktop.utils.quiet_ui import soft_warn
+            soft_warn(self, 'Cannot add a customer yet.')
+            return None
+        try:
+            result = api.create_customer({'name': name, 'phone': phone}) or {}
+        except Exception as exc:
+            from desktop.utils.quiet_ui import soft_warn
+            soft_warn(self, str(exc))
+            return None
+        if not result.get('success') or not result.get('customer_id'):
+            from desktop.utils.quiet_ui import soft_warn
+            soft_warn(self, result.get('error') or 'Could not save the customer.')
+            return None
+        cid = int(result['customer_id'])
+        try:
+            customers = api.get_customers() or []
+            self.set_customers_cache(customers)
+            self.selector.load_customers(customers)
+            self.selector.select_customer(cid)
+            cust = next((row for row in customers if int(row.get('id') or 0) == cid), None)
+            self.set_customer(cust, walk_in=False)
+            self.selector.currentIndexChanged.emit(self.selector.currentIndex())
+        except Exception:
+            pass
+        self._new_name.clear()
+        self._new_phone.clear()
+        return cid
+
+    @staticmethod
+    def _label_width(btn) -> int:
+        if btn is None:
+            return 0
+        text = btn.text() or ''
+        # Cap the floor so a styled font cannot force the rail wider than one tile.
+        return min(200, int(btn.fontMetrics().horizontalAdvance(text) + 28))
+
+    def _pro_pair_need(self) -> int:
+        btn = self._new_btn_slot
+        chip = self._label_width(self._btn)
+        if btn is None or not btn.isVisible():
+            return chip
+        return chip + self._label_width(btn) + 8
+
+    def _rebuild_pro_row(self, stacked: bool) -> None:
+        row = self._pro_row
+        if row is None:
+            return
+        old = row.layout()
+        if old is not None:
+            while old.count():
+                old.takeAt(0)
+            sink = QWidget()
+            sink.hide()
+            sink.setAttribute(Qt.WA_DontShowOnScreen, True)
+            sink.setLayout(old)
+            sink.deleteLater()
+        btn = self._new_btn_slot
+        if stacked:
+            lay = QVBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(4)
+            lay.addWidget(self._btn)
+            if btn is not None:
+                lay.addWidget(btn)
+        else:
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(8)
+            lay.addWidget(self._btn, 1)
+            if btn is not None:
+                lay.addWidget(btn, 0)
+        # Ignored chip: the row's floor is not "chip + button", so a narrow rail
+        # can wrap instead of keeping a 280px minimum that clips New Customer.
+        self._btn.setMinimumWidth(0)
+        self._btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        if btn is not None:
+            if stacked:
+                btn.setMinimumWidth(0)
+                btn.setMaximumWidth(16777215)
+                btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            else:
+                btn.setMaximumWidth(16777215)
+                btn.setMinimumWidth(max(72, self._label_width(btn)))
+                btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._pro_stacked = stacked
+
+    def fit_width(self, width: int) -> None:
+        """Keep Walk-in and New Customer inside the rail. Wrap when one row clips."""
+        if self._pro_row is None or getattr(self, '_fitting', False):
+            return
+        width = int(width or 0)
+        if width <= 0:
+            return
+        stacked = width < self._pro_pair_need()
+        if stacked == bool(getattr(self, '_pro_stacked', False)) and self._pro_row.layout() is not None:
+            return
+        self._fitting = True
+        try:
+            self._rebuild_pro_row(stacked)
+        finally:
+            self._fitting = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_width(event.size().width())
+
+    def minimumSizeHint(self):
+        # Font width, not the stretched sizeHint, so the rail can wrap this card.
+        btn_w = self._label_width(self._new_btn_slot)
+        chip_w = self._label_width(self._btn)
+        return QSize(max(96, chip_w, btn_w), 36)
 
     def set_pro_row(self, enabled: bool = True, new_btn=None):
         """Checkout Pro: Walk-in chip + New Customer on one compact row."""
@@ -2174,27 +2553,24 @@ class CustomerCard(QFrame):
             if self._pro_row is None:
                 row = QWidget()
                 row.setObjectName('posCustProRow')
-                rl = QHBoxLayout(row)
-                rl.setContentsMargins(0, 0, 0, 0)
-                rl.setSpacing(8)
-                # Move chip into row
+                row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                 lay.removeWidget(self._btn)
-                rl.addWidget(self._btn, 1)
-                if new_btn is not None:
-                    rl.addWidget(new_btn, 0)
-                    new_btn.show()
-                    self._new_btn_slot = new_btn
                 lay.addWidget(row)
                 self._pro_row = row
+                self._pro_stacked = False
+                if new_btn is not None:
+                    new_btn.show()
+                    self._new_btn_slot = new_btn
+                self._rebuild_pro_row(False)
             else:
                 self._pro_row.show()
                 if new_btn is not None:
-                    if new_btn.parent() is not self._pro_row:
-                        self._pro_row.layout().addWidget(new_btn)
                     new_btn.show()
                     self._new_btn_slot = new_btn
+                self._rebuild_pro_row(bool(getattr(self, '_pro_stacked', False)))
             self._btn.setMinimumHeight(32)
             self._btn.setMaximumHeight(36)
+            self.fit_width(self.width())
         else:
             if self._pro_row is not None:
                 rl = self._pro_row.layout()
@@ -2408,6 +2784,12 @@ class CustomerCard(QFrame):
         bg = qss_alpha(C['gold'], 0.12) if not walk_in else C['card2']
         self.setStyleSheet(
             f"QFrame#posCustomerCard{{background:transparent;border:none;}}"
+            f"QFrame#posNewCustomerSection{{background:{C['card2']};"
+            f"border:1px solid {C['gold']};border-radius:10px;}}"
+            f"QLabel#posNewCustomerTitle{{color:{C['gold']};font-size:12px;"
+            f"font-weight:800;background:transparent;}}"
+            f"QLabel#posNewCustomerHint{{color:{C['text2']};font-size:11px;"
+            f"background:transparent;}}"
             f"QPushButton#posCustChip{{background:{bg};color:{C['text']};"
             f"border:1.5px solid {border};border-radius:{RADIUS['md']}px;"
             f"font-size:13px;font-weight:800;text-align:left;padding:0 14px;"
@@ -2439,6 +2821,7 @@ class CustomerSelector(QComboBox):
         if le:
             le.setPlaceholderText('Search customer…')
             le.textEdited.connect(self._filter)
+            le.installEventFilter(self)
             # Leading search + trailing chevron (QSS often hides native arrow)
             self._search_act = QAction('>', self)
             self._search_act.setToolTip('Type to search customers')
@@ -2447,6 +2830,7 @@ class CustomerSelector(QComboBox):
             self._drop_act.setToolTip('Browse customers')
             self._drop_act.triggered.connect(self.showPopup)
             le.addAction(self._drop_act, QLineEdit.TrailingPosition)
+        self._suppress_browse_until = 0
         self.refresh_theme()
 
     def load_customers(self, customers: list):
@@ -2464,6 +2848,8 @@ class CustomerSelector(QComboBox):
 
     def _rebuild(self, keep=None, query=''):
         q = (query or '').strip().lower()
+        editor = self.lineEdit()
+        typed = editor.text() if editor is not None else ''
         self.blockSignals(True)
         self.clear()
         # Always keep Walk-in at top
@@ -2479,10 +2865,19 @@ class CustomerSelector(QComboBox):
             self.addItem('No matches', None)
         if keep is not None:
             idx = self.findData(keep)
-            self.setCurrentIndex(idx if idx >= 0 else 0)
+            if idx >= 0:
+                self.setCurrentIndex(idx)
+            elif not q:
+                self.setCurrentIndex(0)
+            else:
+                self.setCurrentIndex(-1)
         elif not q:
             self.setCurrentIndex(0)
         self.blockSignals(False)
+        if q and editor is not None:
+            editor.blockSignals(True)
+            editor.setText(typed if typed else query)
+            editor.blockSignals(False)
         # Only auto-open dropdown while the cashier is typing in this field
         le = self.lineEdit()
         if (q and matched > 1 and not self.view().isVisible()
@@ -2567,7 +2962,39 @@ class CustomerSelector(QComboBox):
                 return
         super().mousePressEvent(event)
 
+    def eventFilter(self, obj, event):
+        from PyQt5.QtCore import QEvent
+        if (obj is self.lineEdit() and event.type() == QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton):
+            panel = getattr(self, '_mbt_row_popup', None)
+            open_now = False
+            try:
+                open_now = panel is not None and panel.isVisible()
+            except RuntimeError:
+                open_now = False
+            if open_now:
+                self.hidePopup()
+                return True
+            from PyQt5.QtCore import QTimer
+            QTimer.singleShot(0, self._browse_from_click)
+        return super().eventFilter(obj, event)
+
+    def _browse_from_click(self):
+        from PyQt5.QtCore import QDateTime
+        if QDateTime.currentMSecsSinceEpoch() < getattr(self, '_suppress_browse_until', 0):
+            return
+        editor = self.lineEdit()
+        if editor is None or not editor.hasFocus() or not self.isVisible():
+            return
+        self.showPopup()
+
+    def hidePopup(self):
+        from PyQt5.QtCore import QDateTime
+        self._suppress_browse_until = QDateTime.currentMSecsSinceEpoch() + 200
+        super().hidePopup()
+
     def showPopup(self):
+        self._expand_chosen_row()
         self.refresh_theme()
         super().showPopup()
         try:
@@ -2581,6 +3008,22 @@ class CustomerSelector(QComboBox):
                     max_items=12))
         except Exception:
             pass
+
+    def _expand_chosen_row(self):
+        from desktop.utils.select_controls import search_click_lists_everything
+        editor = self.lineEdit()
+        typed = editor.text() if editor is not None else ''
+        labels = [label for label, _cid in self._all]
+        if not search_click_lists_everything(typed, labels):
+            return
+        shown = [self.itemText(i) for i in range(self.count())]
+        if shown == labels:
+            return
+        self._rebuild(keep=self.currentData(), query='')
+        if editor is not None and typed and editor.text() != typed:
+            editor.blockSignals(True)
+            editor.setText(typed)
+            editor.blockSignals(False)
 
     def refresh_theme(self):
         bg = C['card']
@@ -2724,8 +3167,12 @@ class ProductGrid(QWidget):
         self._grid = QGridLayout(self._host)
         self._grid.setSpacing(GAP)
         # Symmetric side pad so right-column cards never clip against the rail
-        self._grid.setContentsMargins(PADDING - 2, PADDING - 4, PADDING - 2, PADDING - 4)
-        self._grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self._grid.setContentsMargins(PADDING - 2, 6, PADDING - 2, PADDING - 4)
+        # AlignTop (not AlignLeft) lets an Expanding card fill its cell. AlignLeft
+        # pinned every tile to 240px and left a gutter in a one-column catalog.
+        self._grid.setAlignment(Qt.AlignTop)
+        self._host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         # Hint above grid by default; Checkout Pro moves it below via set_pro_density
         outer.addWidget(self._hint)
         outer.addWidget(self._host, 1)
@@ -2741,15 +3188,17 @@ class ProductGrid(QWidget):
     def set_pro_density(self, enabled: bool = True):
         """Checkout Pro: compact cards, tighter gaps, pagination hint under grid."""
         self._pro_density = bool(enabled)
-        gap = 14 if self._pro_density else max(GAP, 12)
-        pad = 10 if self._pro_density else max(PADDING - 4, 10)
+        gap = 8 if self._pro_density else max(GAP, 12)
+        pad = 8 if self._pro_density else max(PADDING - 4, 10)
         self._grid.setSpacing(gap)
-        self._grid.setContentsMargins(pad, pad, pad, pad)
-        # AlignLeft pins the grid to its sizeHint, so Pro's Expanding cards could
-        # never take the width they were unlocked for. Let the grid fill instead.
+        if self._pro_density:
+            self._grid.setContentsMargins(pad, 2, pad, pad)
+        else:
+            self._grid.setContentsMargins(pad, pad, pad, pad)
+        # AlignLeft pins the grid to its sizeHint, so Expanding cards never take
+        # the width unlock_width asked for. Fill the cell in every layout.
         try:
-            self._grid.setAlignment(
-                Qt.AlignTop if self._pro_density else (Qt.AlignTop | Qt.AlignLeft))
+            self._grid.setAlignment(Qt.AlignTop)
         except Exception:
             pass
         # Prevent rows from stealing vertical space from each other
@@ -2769,6 +3218,19 @@ class ProductGrid(QWidget):
 
     def set_categories_map(self, mapping: dict):
         self._categories_by_name = mapping or {}
+
+    def apply_stock(self, stocks: dict):
+        """Update visible cards for products whose quantity changed."""
+        if not stocks:
+            return
+        for index in range(self._grid.count()):
+            widget = self._grid.itemAt(index).widget()
+            if widget is None or not hasattr(widget, 'update_stock'):
+                continue
+            product = widget.product() if hasattr(widget, 'product') else {}
+            pid = product.get('id')
+            if pid in stocks:
+                widget.update_stock(stocks[pid], product.get('unit'))
 
     def clear(self):
         # Cancel in-flight chunked populate
@@ -2832,7 +3294,17 @@ class ProductGrid(QWidget):
             and self._grid.count() > 0
         ):
             self._products = visible
-            return
+            # Match by product id. A grid spacer or a different item order
+            # must not leave the previous quantity on a card.
+            by_id = {}
+            for card in self.findChildren(ProductCard):
+                pid = (getattr(card, '_product', None) or {}).get('id')
+                if pid is not None:
+                    by_id[pid] = card
+            if all(pid in by_id for pid in new_ids):
+                for product in visible:
+                    by_id[product.get('id')].apply_listing(product)
+                return
         self.clear()
         self._last_populate_cols = cols
         self._products = visible
@@ -2858,10 +3330,10 @@ class ProductGrid(QWidget):
             # Taller cards so names wrap instead of "DAP Fertili…"
             card_size = (248, 178) if self._is_light else (240, 174)
         cols = max(1, int(columns))
-        if self._pro_density and cols == 1:
+        if cols == 1:
             # One full-width card per row reads as a product list row; keeping
             # the tile height would leave a wide band of empty card.
-            card_size = (card_size[0], 104)
+            card_size = (card_size[0], 104 if self._pro_density else 132)
         cmap = self._categories_by_name or {}
         # Clear stretch left by a wider column count, or a single column would
         # still be laid out inside its old half/third of the row.
@@ -2890,22 +3362,24 @@ class ProductGrid(QWidget):
     def _add_product_cards(self, batch, cols, card_size, cmap, start: int = 0):
         for i, p in enumerate(batch):
             idx = start + i
-            cat = p.get('category') or 'General'
+            cat = (p.get('category') or '').strip()
             meta = cmap.get(cat) or cmap.get(str(cat).lower()) or {}
             card = ProductCard(
                 p, currency=self._currency, card_size=card_size,
                 category_meta=meta, compact=self._pro_density)
             card.clicked.connect(self.productClicked.emit)
             self._grid.addWidget(card, idx // cols, idx % cols)
-            if self._pro_density:
-                try:
-                    card.unlock_width(int(card_size[0] * 0.85))
-                except Exception:
-                    pass
-                try:
-                    self._grid.setRowMinimumHeight(idx // cols, int(card_size[1]) + 4)
-                except Exception:
-                    pass
+            # One column stretches to the catalog (list row). Two or more fill
+            # their cells, with a floor so a card is not a sliver.
+            try:
+                floor = 0 if cols == 1 else int(card_size[0] * 0.85)
+                card.unlock_width(floor)
+            except Exception:
+                pass
+            try:
+                self._grid.setRowMinimumHeight(idx // cols, int(card_size[1]) + 4)
+            except Exception:
+                pass
 
     def _populate_next_chunk(self, token: int):
         if token != int(getattr(self, '_populate_token', 0) or 0):

@@ -241,6 +241,7 @@ def _mirror_claimed_license(engine, claimed: dict) -> dict:
             expires_at=lic.get('expires_at') or activation.get('expires_at'),
             license_key=key,
             source='mbt_cloud',
+            lease=str(claimed.get('lease') or ''),
         )
         if ok:
             engine._wire_cloud_backup_after_activation(claimed)

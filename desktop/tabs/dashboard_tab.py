@@ -17,12 +17,13 @@ from desktop.utils.widgets import (PrimaryBtn, SecondaryBtn, make_table,
 from desktop.utils.charts import (
     GoldLineChart, PaymentBars, ChartCard, ChartDetailsDialog,
 )
-from desktop.utils.security import can_void_sales, prompt_void_sale
+from desktop.utils.security import can_void_sales, can_request_void, prompt_void_sale
 from desktop.utils.ui_polish import (
     AnimatedKPI, EmptyState, FloatingActionButton, ToastNotification,
     apply_card_shadow, time_greeting,
 )
 from desktop.utils.select_controls import DatePresetSelect
+from desktop.utils.lifecycle import defer, is_alive
 from desktop.utils.option_lists import date_range_for_preset
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,16 @@ class _KPI(AnimatedKPI):
     def apply_mode(self, is_light):
         self._is_light = is_light
         self.refresh_theme()
+
+    def refresh_theme(self):
+        super().refresh_theme()
+        self._val.setStyleSheet(
+            f"color:{self._accent or C['gold']}; font-size:18px; font-weight:800; "
+            f"background:transparent; border:none;"
+        )
+        self._sub.setStyleSheet(
+            f"color:{C['text2']}; font-size:11px; background:transparent; border:none;"
+        )
 
 
 # ---
@@ -245,6 +256,12 @@ class DashboardTab(QWidget):
         self._sticky_lay = QVBoxLayout(self._sticky)
         self._sticky_lay.setContentsMargins(20, 14, 20, 8)
         self._sticky_lay.setSpacing(10)
+        self._pending_banner = QLabel('')
+        self._pending_banner.setWordWrap(True)
+        self._pending_banner.setCursor(Qt.PointingHandCursor)
+        self._pending_banner.mousePressEvent = self._open_pending_requests
+        self._pending_banner.hide()
+        self._sticky_lay.addWidget(self._pending_banner)
         outer.addWidget(self._sticky)
 
         self._page_scroll = QScrollArea()
@@ -302,11 +319,21 @@ class DashboardTab(QWidget):
         right_row = QHBoxLayout(); right_row.setSpacing(10)
 
         self._theme_btn = None
-        self._period = DatePresetSelect(include_last_month=True)
-        self._period.setMinimumWidth(150)
-        self._period.setFixedHeight(38)
-        self._period.presetChanged.connect(self._on_period)
-        right_row.addWidget(self._period)
+        from desktop.utils.security import dashboard_locked_to_today
+        if dashboard_locked_to_today(self.user):
+            self._period = None
+            self._period_key = 'today'
+            day_btn = QPushButton('Choose a day')
+            day_btn.setMinimumHeight(38)
+            day_btn.setCursor(Qt.PointingHandCursor)
+            day_btn.clicked.connect(self._cashier_pick_day)
+            right_row.addWidget(day_btn)
+        else:
+            self._period = DatePresetSelect(include_last_month=True)
+            self._period.setMinimumWidth(150)
+            self._period.setFixedHeight(38)
+            self._period.presetChanged.connect(self._on_period)
+            right_row.addWidget(self._period)
 
         ns_btn = QPushButton('+  New Sale')
         ns_btn.setObjectName('primaryBtn')
@@ -316,7 +343,9 @@ class DashboardTab(QWidget):
         self._ns_btn = ns_btn
         self._style_new_sale_btn()
         ns_btn.clicked.connect(lambda: self.navigate.emit('sales'))
-        right_row.addWidget(ns_btn)
+        from desktop.utils.security import has_permission
+        if has_permission(self.user, 'sales.create'):
+            right_row.addWidget(ns_btn)
 
         hdr.addLayout(right_row)
         self._sticky_lay.addLayout(hdr)
@@ -333,10 +362,12 @@ class DashboardTab(QWidget):
             kr1.addWidget(k)
         self._k_sales.set_actionable(True, 'Open Point of Sale', "Today's Sales")
         self._k_sales.clicked.connect(lambda: self.navigate.emit('sales'))
-        self._k_rev.set_actionable(True, 'Open sales reports', "Today's Revenue")
-        self._k_rev.clicked.connect(lambda: self.navigate.emit('reports'))
-        self._k_avg.set_actionable(True, 'Open sales reports', 'Average Transaction')
-        self._k_avg.clicked.connect(lambda: self.navigate.emit('reports'))
+        from desktop.utils.security import dashboard_locked_to_today as _rev_locked
+        if not _rev_locked(self.user):
+            self._k_rev.set_actionable(True, 'Open sales reports', "Today's Revenue")
+            self._k_rev.clicked.connect(lambda: self.navigate.emit('reports'))
+            self._k_avg.set_actionable(True, 'Open sales reports', 'Average Transaction')
+            self._k_avg.clicked.connect(lambda: self.navigate.emit('reports'))
         self._k_low.set_actionable(True, 'Open Inventory low-stock items', 'Low Stock')
         self._k_low.clicked.connect(lambda: self.navigate.emit('inventory'))
         self._sticky_lay.addLayout(kr1)
@@ -408,14 +439,16 @@ class DashboardTab(QWidget):
         # -- CHARTS ROW (above Quick Actions so By Payment stays in fold) ---
         charts = QHBoxLayout(); charts.setSpacing(14)
         self._trend_chart = GoldLineChart(height=132)
+        from desktop.utils.security import dashboard_locked_to_today as _locked_today
+        _chart_span = 'Today' if _locked_today(self.user) else 'Last 7 Days'
         self._trend_card = ChartCard(
-            'Sales | Last 7 Days', self._trend_chart, expandable=True)
+            f'Sales | {_chart_span}', self._trend_chart, expandable=True)
         self._trend_card.activated.connect(
             lambda: self._open_chart_detail('trend'))
         apply_card_shadow(self._trend_card)
         self._pay_chart = PaymentBars()
         self._pay_card = ChartCard(
-            'By Payment | 7 Days', self._pay_chart, expandable=True)
+            f'By Payment | {_chart_span}', self._pay_chart, expandable=True)
         self._pay_card.activated.connect(
             lambda: self._open_chart_detail('payment'))
         apply_card_shadow(self._pay_card)
@@ -437,8 +470,14 @@ class DashboardTab(QWidget):
             ('sales',     'New Sale',  'gold', 'sales'),
             ('inventory', 'Inventory', 'ok',   'inventory'),
             ('debt',      'Debt',      'info', 'debt'),
-            ('reports',   'Reports',   'warn', 'reports'),
         ]
+        from desktop.utils.security import dashboard_locked_to_today as _qa_locked, has_permission as _qa_can
+        from roles import visible_tabs
+        shown = set(visible_tabs((self.user or {}).get('role'), (self.user or {}).get('tab_permissions')))
+        actions = [row for row in actions if row[3] in shown]
+        actions = [row for row in actions if row[3] != 'sales' or _qa_can(self.user, 'sales.create')]
+        if not _qa_locked(self.user):
+            actions.append(('reports', 'Reports', 'warn', 'reports'))
         self._qa_btns = []
         for icon, lbl, acc_key, tid in actions:
             acc = p[acc_key]
@@ -469,15 +508,15 @@ class DashboardTab(QWidget):
         sh.addWidget(self._sales_title)
         sh.addStretch()
 
-        if can_void_sales(self.user):
-            self._void_btn = QPushButton('Void Sale')
+        if can_request_void(self.user):
+            self._void_btn = QPushButton('Request Void')
             self._void_btn.setObjectName('mbtVoidSaleBtn')
             self._void_btn.setMinimumHeight(32)
             self._void_btn.setMinimumWidth(100)
             self._void_btn.setCursor(Qt.PointingHandCursor)
             self._void_btn.setToolTip(
                 'Select a sale below, or click to enter a receipt number.\n'
-                'Uses reason dropdown + Super-Admin PIN.')
+                'Sends a void request. The sale stays completed until it is approved.')
             self._void_btn.setStyleSheet(
                 f"QPushButton {{ background:{p['err_dim']}; color:{p['err']}; "
                 f"border:1px solid {qss_alpha(p['err'], 0.45)}; border-radius:7px; "
@@ -633,7 +672,7 @@ class DashboardTab(QWidget):
         open_ai.clicked.connect(self._open_floating_ai)
         ail.addWidget(open_ai)
         rcol.addWidget(self._ai_card)
-        QTimer.singleShot(600, lambda: self._load_ai_insights(force=False))
+        defer(self, 600, lambda: self._load_ai_insights(force=False))
 
         # -- Operational alerts (live data only — no placeholder checklists) ---
         self._tasks_card = _Card(self._is_light)
@@ -728,15 +767,16 @@ class DashboardTab(QWidget):
                 f"QPushButton:pressed {{ background:{qss_alpha(acc, 0.14)}; }}")
 
     def _install_fab(self):
-        self._fab = FloatingActionButton(
-            [
-                ('$', 'New Sale', lambda: self.navigate.emit('sales')),
-                ('#', 'New Product', lambda: self.navigate.emit('inventory')),
-                ('@', 'New Customer', lambda: self.navigate.emit('debt')),
-                ('%', 'Open Reports', lambda: self.navigate.emit('reports')),
-            ],
-            parent=self,
-        )
+        from desktop.utils.security import has_permission
+        items = []
+        if has_permission(self.user, 'sales.create'):
+            items.append(('$', 'New Sale', lambda: self.navigate.emit('sales')))
+        items.extend([
+            ('#', 'New Product', lambda: self.navigate.emit('inventory')),
+            ('@', 'New Customer', lambda: self.navigate.emit('debt')),
+            ('%', 'Open Reports', lambda: self.navigate.emit('reports')),
+        ])
+        self._fab = FloatingActionButton(items, parent=self)
         self._fab.raise_()
         self._position_fab()
 
@@ -905,7 +945,7 @@ class DashboardTab(QWidget):
             self._shop_lbl.setText(f'{shop} | {sub}')
         except Exception:
             pass
-        QTimer.singleShot(0, self._load)
+        defer(self, 0, self._load)
 
     def _open_consumption_report(self):
         """Dashboard KPI click -> Internal Consumption report."""
@@ -983,6 +1023,8 @@ class DashboardTab(QWidget):
 
     def _load_ai_insights(self, force: bool = False):
         """Load cached/local/AI dashboard insights into the insights card."""
+        if not is_alive(self) or not is_alive(getattr(self, '_ai_summary', None)):
+            return
         try:
             from desktop.utils.ai.insights import get_dashboard_insights
             data = get_dashboard_insights(self.api, self.user, force=force)
@@ -1016,18 +1058,100 @@ class DashboardTab(QWidget):
     def refresh(self):
         self._load()
 
-    def _on_period(self, key):
-        self._period_key = key or 'today'
+    def _ask_range(self, single: bool):
+        """Pick one day, or a start and end. Cancel leaves the previous range."""
+        from PyQt5.QtWidgets import QDialog, QDialogButtonBox, QLabel, QVBoxLayout
+        from desktop.tabs.consumption_tab import DateField
+        box = QDialog(self)
+        box.setWindowTitle('Choose a day' if single else 'Choose dates')
+        box.setModal(True)
+        lay = QVBoxLayout(box)
+        start_edit = DateField(parent=box)
+        lay.addWidget(QLabel('Day' if single else 'From'))
+        lay.addWidget(start_edit)
+        end_edit = None
+        if not single:
+            end_edit = DateField(parent=box)
+            lay.addWidget(QLabel('To'))
+            lay.addWidget(end_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(box.accept)
+        buttons.rejected.connect(box.reject)
+        lay.addWidget(buttons)
+        if box.exec_() != QDialog.Accepted:
+            return None
+        start = start_edit.date().toPyDate()
+        end = start if end_edit is None else end_edit.date().toPyDate()
+        if end < start:
+            start, end = end, start
+        return start, end
+
+    def _cashier_pick_day(self):
+        picked = self._ask_range(single=True)
+        if not picked:
+            return
+        self._custom_start = self._custom_end = picked[0]
+        self._period_key = 'day'
         self._load()
 
+    def _on_period(self, key):
+        from desktop.utils.security import dashboard_locked_to_today
+        if dashboard_locked_to_today(self.user):
+            self._period_key = 'today'
+            self._load()
+            return
+        key = key or 'today'
+        if key in ('day', 'custom'):
+            picked = self._ask_range(single=(key == 'day'))
+            if not picked:
+                prev = getattr(self, '_period_key', None) or 'today'
+                self._period.blockSignals(True)
+                self._period.set_value(prev)
+                self._period.blockSignals(False)
+                return
+            self._custom_start, self._custom_end = picked
+        self._period_key = key
+        self._load()
+
+    def _open_pending_requests(self, _event):
+        from desktop.tabs.requests_centre_dialog import RequestsCentreDialog
+        RequestsCentreDialog(self.api, self.user, self).exec_()
+        self._refresh_pending_banner()
+
+    def _refresh_pending_banner(self):
+        banner = getattr(self, '_pending_banner', None)
+        if banner is None:
+            return
+        try:
+            pending = int((self.api.pending_reviews() or {}).get('pending') or 0)
+        except Exception:
+            pending = 0
+        if pending <= 0:
+            banner.hide()
+            return
+        banner.setText(f'{pending} request{"s" if pending != 1 else ""} waiting. Open Request Centre.')
+        banner.show()
+
     def _load(self):
-        key = getattr(self, '_period_key', None) or (
-            self._period.current_key() if hasattr(self, '_period') else 'today')
-        if key == 'custom':
-            # Custom keeps last loaded range; default to today
-            start_d, end_d = date.today(), date.today()
+        self._refresh_pending_banner()
+        if not is_alive(self) or not is_alive(getattr(self, '_k_sales', None)):
+            return
+        from desktop.utils.security import dashboard_locked_to_today
+        from desktop.utils.shop_time import shop_today
+        if dashboard_locked_to_today(self.user):
+            if getattr(self, '_period_key', 'today') == 'day' and getattr(self, '_custom_start', None):
+                start_d = end_d = self._custom_start
+            else:
+                start_d = end_d = shop_today()
+            key = 'today' if start_d == end_d == shop_today() else 'day'
         else:
-            start_d, end_d = date_range_for_preset(key)
+            key = getattr(self, '_period_key', None) or (
+                self._period.current_key() if getattr(self, '_period', None) else 'today')
+            if key in ('day', 'custom'):
+                start_d = getattr(self, '_custom_start', None) or date.today()
+                end_d = getattr(self, '_custom_end', None) or start_d
+            else:
+                start_d, end_d = date_range_for_preset(key)
         start = start_d.isoformat()
         end = end_d.isoformat()
         try:
@@ -1037,6 +1161,23 @@ class DashboardTab(QWidget):
             today = str(date.today())
         p     = _palette(self._is_light)
         cur   = self._currency
+        span = start if start == end else f"{start} to {end}"
+        self._period_span = span
+        if getattr(self, '_pay_card', None):
+            self._pay_card.set_title(f"By Payment | {span}")
+        if getattr(self, '_top_title', None):
+            self._top_title.setText(f"Top Products | {span}")
+        if getattr(self, '_sales_empty', None):
+            from desktop.utils.security import has_permission
+            source = (self.user or {}).get('user') or self.user or {}
+            if has_permission(source, 'sales.view_all'):
+                self._sales_empty._title.setText(
+                    'No sales today' if start == end == today else f'No sales for {span}')
+                self._sales_empty._sub.setText('Start your first sale from Point of Sale')
+            else:
+                self._sales_empty._title.setText(f'No receipts of yours for {span}')
+                self._sales_empty._sub.setText(
+                    'This list is only your receipts. The shop total above counts every cashier.')
 
         # -- Sales KPIs ---
         today_tx = 0
@@ -1050,20 +1191,44 @@ class DashboardTab(QWidget):
                 today_rev = float(s.get('total_revenue', 0) or 0)
                 today_collected = float(
                     s.get('collected_revenue', s.get('collected_from_sales', 0)) or 0)
-                avg = float(s.get('avg_transaction', 0))
-                self._k_sales.set_value(str(today_tx))
-                # Primary revenue = total_revenue so Dashboard/Reports/Finance agree
-                self._k_rev.set_value(f"{cur} {today_rev:,.2f}")
-                self._k_rev.set_sub(f"Collected {cur} {today_collected:,.2f}")
-                self._k_avg.set_value(f"{cur} {avg:,.2f}")
-                period_lbl = self._period.current_label() if hasattr(self, '_period') else 'Period'
-                self._k_sales.set_sub(period_lbl or 'Transactions')
+                from desktop.utils.financials import management_view
+                source = (self.user or {}).get('user') or self.user or {}
+                if management_view(source.get('role') or ''):
+                    self._k_sales.set_label('Total sales')
+                    self._k_sales.set_value(f"{cur} {today_rev:,.2f}")
+                    self._k_sales.set_sub(f"Includes credit · {today_tx}")
+                    self._k_rev.set_label('Paid sales')
+                    self._k_rev.set_value(f"{cur} {float(s.get('paid_sales') or 0):,.2f}")
+                    self._k_rev.set_sub('Credit excluded')
+                    missing_lines = int(s.get('uncosted_lines') or 0)
+                    self._k_avg.set_label(
+                        'Verified gross profit' if missing_lines else 'Gross profit')
+                    self._k_avg.set_value(f"{cur} {float(s.get('gross_profit') or 0):,.2f}")
+                    self._k_avg.set_sub(
+                        s.get('profit_note') or 'Sales minus recorded cost')
+                    self._k_rev.show()
+                    self._k_avg.show()
+                else:
+                    self._k_sales.set_label('Shop sales')
+                    self._k_sales.set_value(f"{cur} {today_rev:,.2f}")
+                    self._k_sales.set_sub(
+                        f"Shop-wide · {today_tx} receipt"
+                        f"{'' if today_tx == 1 else 's'}. The list below is yours.")
+                    self._k_rev.hide()
+                    self._k_avg.hide()
+                if start_d == end_d:
+                    period_lbl = start_d.strftime('%d %b %Y')
+                else:
+                    period_lbl = f"{start_d.strftime('%d %b %Y')} – {end_d.strftime('%d %b %Y')}"
+                if hasattr(self, '_shop_lbl'):
+                    self._shop_lbl.setText(f"Showing {period_lbl}.")
                 cash_c = float(s.get('cash_sales_collected') or s.get('cash_received') or 0)
                 mpesa_c = float(s.get('mpesa_collected') or 0)
                 card_c = float(s.get('card_collected') or 0)
                 bank_c = float(s.get('bank_collected') or 0)
-                debt_c = float(s.get('debt_collected') or 0)
-                credit_out = float(s.get('credit_sales_outstanding') or 0)
+                other_c = float(s.get('other_collected') or 0)
+                debt_c = float(s.get('debt_repayments') or 0)
+                credit_out = float(s.get('new_credit') or 0)
                 if hasattr(self, '_k_credit_out'):
                     self._k_credit_out.set_value(f"{cur} {credit_out:,.2f}")
                     self._k_credit_out.set_sub('in revenue, not yet cash')
@@ -1073,23 +1238,52 @@ class DashboardTab(QWidget):
                         w = item.widget()
                         if w is not None:
                             w.deleteLater()
-                    chips = [
-                        ('Collected', today_collected, p.get('ok', C['ok'])),
-                        ('Cash', cash_c, p.get('ok', C['ok'])),
-                        ('Mobile Money', mpesa_c, p.get('info', C['info'])),
-                        ('Card', card_c, p.get('gold', C['gold'])),
-                        ('Bank', bank_c, p.get('text2', C['text2'])),
-                        ('Debt in', debt_c, p.get('ok', C['ok'])),
-                        ('Credit out', credit_out, p.get('warn', C['warn'])),
-                    ]
-                    for label, amt, tone in chips:
-                        chip = QLabel(f"{label}  {cur} {amt:,.0f}")
-                        chip.setStyleSheet(
-                            f"color:{tone}; font-size:11px; font-weight:700; "
-                            f"background:{qss_alpha(tone, 0.12)}; border:1px solid {qss_alpha(tone, 0.28)}; "
-                            f"border-radius:8px; padding:5px 10px;")
-                        self._rev_break_lay.addWidget(chip)
-                    self._rev_break_lay.addStretch(1)
+                    chips = []
+                    if management_view(source.get('role') or ''):
+                        chips.extend([
+                            ('Cost of goods', float(s.get('cogs') or 0), p.get('text2', C['text2'])),
+                            ('Sales missing a cost', float(s.get('uncosted_sales') or 0), p.get('warn', C['warn'])),
+                            ('Realized profit', float(s.get('realized_gross_profit') or 0), p.get('ok', C['ok'])),
+                            ('Unrealized profit', float(s.get('unrealized_gross_profit') or 0), p.get('warn', C['warn'])),
+                            ('New credit', credit_out, p.get('warn', C['warn'])),
+                            ('Collected', today_collected, p.get('ok', C['ok'])),
+                            ('Repayments', debt_c, p.get('info', C['info'])),
+                        ])
+                        if s.get('expenses') is not None:
+                            chips.append(('Expenses', float(s.get('expenses') or 0), p.get('text2', C['text2'])))
+                        if s.get('net_operating_result') is not None:
+                            chips.append(('Net result', float(s.get('net_operating_result') or 0), p.get('ok', C['ok'])))
+                        from desktop.utils.security import sees_product_cost
+                        if sees_product_cost(source):
+                            chips.append(('Inventory cost', float(s.get('inventory_cost_value') or 0), p.get('text2', C['text2'])))
+                    if hasattr(self, '_rev_break_host'):
+                        self._rev_break_host.setVisible(bool(chips))
+                    if not hasattr(self, '_rev_break_lay2'):
+                        host2 = QWidget()
+                        host2.setObjectName('dashRevBreak2')
+                        lay2 = QHBoxLayout(host2)
+                        lay2.setContentsMargins(4, 0, 4, 2)
+                        lay2.setSpacing(8)
+                        self._rev_break_host2 = host2
+                        self._rev_break_lay2 = lay2
+                        index = self._sticky_lay.indexOf(self._rev_break_host)
+                        self._sticky_lay.insertWidget(index + 1, host2)
+                    while self._rev_break_lay2.count():
+                        item = self._rev_break_lay2.takeAt(0)
+                        w = item.widget()
+                        if w is not None:
+                            w.deleteLater()
+                    self._rev_break_host2.setVisible(bool(chips))
+                    rows = (chips[:4], chips[4:])
+                    for lay, row in ((self._rev_break_lay, rows[0]), (self._rev_break_lay2, rows[1])):
+                        for label, amt, tone in row:
+                            chip = QLabel(f"{label}  {cur} {amt:,.0f}")
+                            chip.setStyleSheet(
+                                f"color:{tone}; font-size:11px; font-weight:700; "
+                                f"background:{qss_alpha(tone, 0.12)}; border:1px solid {qss_alpha(tone, 0.28)}; "
+                                f"border-radius:8px; padding:5px 10px;")
+                            lay.addWidget(chip)
+                        lay.addStretch(1)
                 elif hasattr(self, '_rev_break') and isinstance(self._rev_break, QLabel):
                     self._rev_break.setText(
                         f"Cash {cur} {cash_c:,.0f}  ·  Mobile Money {cur} {mpesa_c:,.0f}  ·  "
@@ -1117,28 +1311,42 @@ class DashboardTab(QWidget):
                 return ((cur_v - prev_v) / prev_v) * 100.0
 
             if key == 'today':
-                self._k_sales.set_trend(_pct(today_tx, y_tx))
-                self._k_rev.set_trend(_pct(today_rev, y_rev))
-                self._k_rev.set_sub(f"Collected {cur} {today_collected:,.2f} · vs yesterday")
-            else:
-                self._k_rev.set_sub(
-                    f"Collected {cur} {today_collected:,.2f} · "
-                    + (self._period.current_label() if hasattr(self, '_period') else 'period')
-                )
+                self._k_sales.set_trend(None)
+                self._k_rev.set_trend(None)
         except Exception as e:
             log.warning(f"Dashboard trends: {e}")
-        # -- Low stock ---
+        # -- Low stock, or outstanding debt for a manager ---
         try:
-            prods = self.api.get_products() or []
-            low   = sum(1 for p2 in prods if float(p2.get('stock', 0)) <= float(p2.get('min_stock', 5)))
-            self._k_low.set_value(str(low), p['warn'] if low > 0 else p['ok'])
-            self._k_low.set_sub('Items to restock' if low else 'All stocked')
+            from desktop.utils.financials import management_view
+            source = (self.user or {}).get('user') or self.user or {}
+            if management_view(source.get('role') or ''):
+                summary = (d.get('summary') or {}) if d else {}
+                owed = float(summary.get('outstanding_debt') or 0)
+                supplier_owed = float(summary.get('supplier_outstanding') or 0)
+                self._k_low.set_label('Customer outstanding')
+                self._k_low.set_value(f"{cur} {owed:,.2f}", p['warn'] if owed > 0 else p['ok'])
+                self._k_low.set_sub(f"Supplier outstanding {cur} {supplier_owed:,.2f}")
+            else:
+                prods = self.api.get_products() or []
+                low   = sum(1 for p2 in prods if float(p2.get('stock', 0)) <= float(p2.get('min_stock', 5)))
+                self._k_low.set_label('Low stock')
+                self._k_low.set_value(str(low), p['warn'] if low > 0 else p['ok'])
+                self._k_low.set_sub('Items to restock' if low else 'All stocked')
         except Exception as e:
             log.warning(f"Dashboard low stock: {e}")
 
         # -- Debt KPIs ---
         try:
-            ds = self.api.get_debt_summary()
+            from desktop.utils.financials import management_view
+            source = (self.user or {}).get('user') or self.user or {}
+            if not management_view(source.get('role') or ''):
+                if hasattr(self, '_debt_chip_host'):
+                    self._debt_chip_host.hide()
+                ds = None
+            else:
+                if hasattr(self, '_debt_chip_host'):
+                    self._debt_chip_host.show()
+                ds = self.api.get_debt_summary(start, end)
             if ds:
                 out  = ds.get('outstanding', {})
                 col  = ds.get('today_collected', {})
@@ -1171,7 +1379,7 @@ class DashboardTab(QWidget):
                          p['err'] if over_n > 0 else p['ok'], 'debt'),
                     ]
                     try:
-                        cs = self.api.get_consumption_today_summary() or {}
+                        cs = self.api.get_consumption_today_summary(start, end) or {}
                         lines = int(cs.get('line_count') or 0)
                         cost = float(cs.get('total_cost') or 0)
                         debt_chips.append(
@@ -1198,28 +1406,44 @@ class DashboardTab(QWidget):
 
         # -- Internal consumption today ---
         try:
-            cs = self.api.get_consumption_today_summary() or {}
+            cs = self.api.get_consumption_today_summary(start, end) or {}
             lines = int(cs.get('line_count') or 0)
             qty = float(cs.get('item_qty') or 0)
             cost = float(cs.get('total_cost') or 0)
             # Prefer item count (lines); show qty in sub when useful
-            self._k_cons.set_value(str(lines if lines else int(qty) if qty else 0))
-            self._k_cons.set_sub(f"{cur} {cost:,.0f} used today")
+            from desktop.utils.quantities import format_quantity
+            shown_qty = format_quantity(qty)
+            self._k_cons.set_value(str(lines if lines else shown_qty))
+            self._k_cons.set_sub(f"{cur} {cost:,.0f} used in range")
         except Exception as e:
             log.warning(f"Dashboard consumption KPI: {e}")
 
         # -- Recent sales table ---
         try:
-            sales = self.api.get_sales(today, today) or []
+            sales = self.api.get_sales(start, end) or []
+            from desktop.utils.security import has_permission
+            source = (self.user or {}).get('user') or self.user or {}
+            own_list = not has_permission(source, 'sales.view_all')
+            if own_list:
+                uid = int(source.get('id') or 0)
+                sales = [
+                    row for row in sales
+                    if int(row.get('cashier_id') or 0) == uid
+                ]
             self._tbl.setRowCount(0)
-            for i, s in enumerate(sales[:40]):
+            shown = sales[:500]
+            for i, s in enumerate(shown):
                 self._tbl.insertRow(i)
                 status = (s.get('status') or 'completed').lower()
                 voided = status == 'voided'
 
                 self._tbl.setItem(i, 0, tbl_item(s.get('receipt_number', '')))
                 t = (s.get('created_at', '') or '')
-                self._tbl.setItem(i, 1, tbl_item(t[11:16] if len(t) > 11 else t))
+                if start == end:
+                    when = t[11:16] if len(t) > 11 else t
+                else:
+                    when = (t[:16].replace('T', ' ') if len(t) >= 16 else t)
+                self._tbl.setItem(i, 1, tbl_item(when))
                 self._tbl.setItem(i, 2, tbl_item(s.get('cashier_name', '')))
                 total_col = p['muted'] if voided else p['ok']
                 self._tbl.setItem(i, 3, tbl_right(
@@ -1233,9 +1457,21 @@ class DashboardTab(QWidget):
             self._tbl.setVisible(has)
             if getattr(self, '_sales_empty', None):
                 self._sales_empty.setVisible(not has)
-            self._tbl_footer.setText(
-                f"  {n} transaction{'s' if n != 1 else ''} today" +
-                (f" | Total: {cur} {sum(float(s.get('total',0)) for s in sales if (s.get('status') or '').lower() != 'voided'):,.2f}" if n > 0 else ''))
+            span = start if start == end else f"{start} to {end}"
+            extra = ''
+            if n > len(shown):
+                extra = f" | showing {len(shown)} of {n}"
+            if getattr(self, '_sales_title', None):
+                self._sales_title.setText(
+                    f'Your receipts · {n}' if own_list else 'Recent Sales')
+            if own_list:
+                self._tbl_footer.setText(
+                    f"  {n} of your receipts · {span}. "
+                    f"The shop card counts every cashier.")
+            else:
+                self._tbl_footer.setText(
+                    f"  {n} transaction{'s' if n != 1 else ''} · {span}{extra}" +
+                    (f" | Total: {cur} {sum(float(s.get('total',0)) for s in sales if (s.get('status') or '').lower() != 'voided'):,.2f}" if n > 0 else ''))
             self._on_sale_selected()
 
             # Activity feed from recent sales
@@ -1245,7 +1481,7 @@ class DashboardTab(QWidget):
 
         # -- Top products ---
         try:
-            d = self.api.get_report_summary(today, today)
+            d = self.api.get_report_summary(start, end)
             top = (d.get('top_products') or [])[:5] if d else []
             self._top_data = top
             self._reload_top_products()
@@ -1254,42 +1490,34 @@ class DashboardTab(QWidget):
 
         # -- Charts (7-day trend + payment mix) ---
         try:
-            trend = self.api.get_sales_trend(7) or []
+            trend = self.api.get_sales_trend(start=start, end=end) or []
             self._trend_chart.set_data(
                 [t.get('revenue', 0) for t in trend],
                 [t.get('label', '') for t in trend],
             )
             total_7 = sum(float(t.get('revenue') or 0) for t in trend)
             self._trend_card.set_title(
-                f"Sales | Last 7 Days | {cur} {total_7:,.0f}")
+                f"Sales | {start} to {end} | {cur} {total_7:,.0f}")
         except Exception as e:
             log.warning(f"Dashboard sales trend: {e}")
 
         try:
-            start_7 = (date.today() - timedelta(days=6)).isoformat()
-            pay_data = self.api.get_report_summary(start_7, today) or {}
-            by_pay = pay_data.get('by_payment') or []
-            # Merge duplicate methods (cash/Cash/CASH → one Cash row)
-            merged: dict[str, float] = {}
-            labels: dict[str, str] = {}
-            order: list[str] = []
-            for r in by_pay:
-                raw = (r.get('payment_method') or 'Other').strip() or 'Other'
-                key = raw.lower().replace(' ', '')
-                if key in ('mpesa', 'm-pesa'):
-                    key = 'm-pesa'
-                    pretty = 'M-Pesa'
-                else:
-                    pretty = raw.title()
-                if key not in merged:
-                    merged[key] = 0.0
-                    labels[key] = pretty
-                    order.append(key)
-                merged[key] += float(r.get('total') or 0)
+            from desktop.utils.payment_tenders import collection_by_method
+            sales_for_pay = [
+                s for s in (self.api.get_sales(start, end) or [])
+                if (s.get('status') or 'completed') != 'voided'
+            ]
+            from desktop.utils.financials import management_view
+            pay_source = (self.user or {}).get('user') or self.user or {}
+            show_pay = management_view(pay_source.get('role') or '')
+            if hasattr(self, '_pay_card'):
+                self._pay_card.setVisible(show_pay)
             self._pay_chart.set_data([
-                {'label': labels[k], 'value': merged[k]}
-                for k in order
-            ])
+                {'label': row['method'], 'value': row['collected']}
+                for row in collection_by_method(sales_for_pay)
+                if float(row.get('collected') or 0) > 0.009
+            ] if show_pay else [])
+            self._pay_card.set_title(f"Money collected | {span}")
         except Exception as e:
             log.warning(f"Dashboard payment chart: {e}")
 
@@ -1379,7 +1607,8 @@ class DashboardTab(QWidget):
         cur = self._currency
 
         if not top:
-            empty = EmptyState('box', 'No sales today', 'Top products will appear after your first sale')
+            span = getattr(self, '_period_span', 'today')
+            empty = EmptyState('box', f'No sales for {span}', 'Top products appear after a completed sale')
             self._no_top = empty
             self._top_container.addWidget(empty)
             return
@@ -1416,7 +1645,7 @@ class DashboardTab(QWidget):
         """Void selected sale, or open blank receipt dialog if none selected."""
         receipt = self._selected_receipt()
         if prompt_void_sale(self.api, self, receipt_prefill=receipt):
-            ToastNotification.show_toast(self, 'Sale voided', tone='warn')
+            ToastNotification.show_toast(self, 'Void request sent', tone='warn')
             self._load()
 
     def _void_selected_sale(self):

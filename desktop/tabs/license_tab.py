@@ -383,6 +383,13 @@ class LicenseTab(QWidget):
     def _render_status(self, s: dict):
         state      = s.get('state', 'unactivated')
         color, label_txt, sub_txt = _state_style(state)
+        expired_text = None
+        if state == 'expired':
+            from licensing.license_engine import expired_state_text
+            expired_text = expired_state_text(s)
+            if expired_text['kind'] == 'needs_online':
+                label_txt = '!  NEEDS INTERNET'
+            sub_txt = expired_text['tab']
 
         # Banner
         self.state_icon.setText('OK' if state == 'active' else ('X' if state in ('expired','tampered') else '!'))
@@ -416,7 +423,8 @@ class LicenseTab(QWidget):
             self.warn_text.setText(urgency.get(state, ''))
             self.warn_bar.show()
         elif state == 'expired':
-            self.warn_text.setText("Your subscription has expired. Read-only mode active.")
+            self.warn_text.setText(expired_text['tab'] if expired_text else
+                                   "Your subscription has expired. Renew to continue.")
             self.warn_text.setStyleSheet(f"color:{C['err']}; font-size:12px; font-weight:600;")
             self.warn_bar.show()
         else:
@@ -513,10 +521,28 @@ class LicenseTab(QWidget):
             self._set_result("Device ID copied to clipboard.", error=False)
 
     def _force_sync(self):
-        if self.license_service:
-            self.license_service.force_sync()
+        if not self.license_service:
+            return
+        self._set_result("Checking license…", error=False)
+        svc = self.license_service
+
+        def work():
+            try:
+                svc.force_sync()
+            except Exception:
+                pass
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+            run_on_ui_thread(self._after_force_sync)
+
+        import threading
+        threading.Thread(target=work, name='LicenseProbe', daemon=True).start()
+
+    def _after_force_sync(self):
+        try:
             self.refresh()
-            self._set_result("Sync complete.", error=False)
+        except Exception:
+            pass
+        self._set_result("License check finished.", error=False)
 
     def _open_renewal(self):
         import webbrowser

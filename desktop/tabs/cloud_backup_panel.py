@@ -96,12 +96,13 @@ class CloudBackupPanel(QWidget):
 
         # Frequency
         freq = QHBoxLayout()
-        fl = QLabel('Backup every')
+        fl = QLabel('Auto-backup every')
         fl.setStyleSheet(f"color:{C['text']}; font-size:13px; background:transparent;")
         self.interval = QSpinBox()
-        self.interval.setRange(1, 1440)
-        self.interval.setValue(5)
-        self.interval.setSuffix(' min')
+        # Hours in UI; stored as minutes. Floor 1h — 5‑minute dumps filled cloud storage.
+        self.interval.setRange(1, 168)
+        self.interval.setValue(24)
+        self.interval.setSuffix(' hours')
         self.interval.setMinimumHeight(36)
         self.interval.setMinimumWidth(110)
         save_freq = SecondaryBtn('Save frequency', 36)
@@ -182,7 +183,8 @@ class CloudBackupPanel(QWidget):
 
         hint = QLabel(
             'Sign in with your <b>portal.mugobyte.com</b> email to enable encrypted backups. '
-            'Offline POS sales continue if cloud is skipped.')
+            'Cloud backups use a <b>rolling</b> style (overwrite latest + one file per day) '
+            'so storage stays small. Offline POS sales continue if cloud is skipped.')
         hint.setTextFormat(Qt.RichText)
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color:{C['muted']}; font-size:11px; background:transparent;")
@@ -201,7 +203,8 @@ class CloudBackupPanel(QWidget):
             st = SyncManager.instance().status()
             cfg = load_cloud_config()
             ident = load_identity()
-            self.interval.setValue(int(cfg.get('backup_interval_minutes') or 5))
+            mins = max(60, int(cfg.get('backup_interval_minutes') or 1440))
+            self.interval.setValue(max(1, min(168, int(round(mins / 60)))))
             if ident.get('email') and not self.email.text():
                 self.email.setText(ident.get('email') or '')
             if ident.get('business_name') and not self.biz_name.text():
@@ -209,10 +212,11 @@ class CloudBackupPanel(QWidget):
 
             if st.get('logged_in'):
                 title = f"Connected · {st.get('business_name') or 'Business'}"
+                hrs = max(1, int(round(int(st.get('interval_minutes') or 1440) / 60)))
                 sub = (
                     f"{st.get('email') or ''} · "
                     f"{'Auto-backup ON' if st.get('enabled') else 'Auto-backup OFF'} · "
-                    f"every {st.get('interval_minutes')} min"
+                    f"every {hrs}h · rolling (latest + {int(cfg.get('backup_keep_count') or 7)} daily)"
                 )
             elif not st.get('configured'):
                 title = 'Cloud unavailable'
@@ -303,6 +307,9 @@ class CloudBackupPanel(QWidget):
             self._fill_history(payload.get('rows') or [])
             return
         self._set_busy(False)
+        if op == 'restore' and payload.get('confirm_reason'):
+            if self._confirm_restore(payload):
+                return
         if payload.get('ok'):
             self._msg.setText(payload.get('message') or 'Done')
             if op == 'restore':
@@ -348,9 +355,13 @@ class CloudBackupPanel(QWidget):
     def _save_frequency(self):
         from backend.cloud_backup.paths import load_cloud_config, save_cloud_config
         cfg = load_cloud_config()
-        cfg['backup_interval_minutes'] = int(self.interval.value())
+        hours = max(1, min(168, int(self.interval.value())))
+        cfg['backup_interval_minutes'] = hours * 60
+        cfg['backup_keep_count'] = int(cfg.get('backup_keep_count') or 7)
         save_cloud_config(cfg)
-        self._msg.setText(f'Frequency saved: every {self.interval.value()} min')
+        self._msg.setText(
+            f'Frequency saved: every {hours}h · rolling backup (latest + daily slots)'
+        )
         self.refresh()
 
     def _create_business(self):
@@ -404,16 +415,7 @@ class CloudBackupPanel(QWidget):
         if reply != QMessageBox.Yes:
             return
 
-        def fn():
-            from backend.cloud_backup.restore_manager import RestoreManager
-            rm = RestoreManager()
-            rm.set_progress_callback(
-                lambda m, p: self._bridge.progress.emit(m, p))
-            r = rm.restore_latest(password=self.password.text())
-            r['message'] = 'Restore complete'
-            return r
-
-        self._run('restore', fn)
+        self._start_restore(None, {})
 
     def _restore_selected(self):
         row = self.table.currentRow()
@@ -429,16 +431,51 @@ class CloudBackupPanel(QWidget):
         if reply != QMessageBox.Yes:
             return
 
+        self._start_restore(bak, {})
+
+    # Restore checks that need the owner to say yes (MBT-010 / MBT-027).
+    _CONFIRM_FLAGS = {
+        'legacy_format': 'allow_legacy',
+        'rollback': 'allow_rollback',
+        'foreign_shop': 'allow_foreign_shop',
+    }
+
+    def _start_restore(self, bak, flags: dict):
+        password = self.password.text()
+
         def fn():
-            from backend.cloud_backup.restore_manager import RestoreManager
+            from backend.cloud_backup.restore_manager import (
+                RestoreConfirmationRequired, RestoreManager)
             rm = RestoreManager()
             rm.set_progress_callback(
                 lambda m, p: self._bridge.progress.emit(m, p))
-            r = rm.restore_from_meta(bak, password=self.password.text())
+            try:
+                if bak is None:
+                    r = rm.restore_latest(password=password, **flags)
+                else:
+                    r = rm.restore_from_meta(bak, password=password, **flags)
+            except RestoreConfirmationRequired as e:
+                return {'ok': False, 'error': str(e), 'confirm_reason': e.reason,
+                        'restore_target': bak, 'restore_flags': dict(flags)}
             r['message'] = 'Restore complete'
             return r
 
         self._run('restore', fn)
+
+    def _confirm_restore(self, payload) -> bool:
+        flag = self._CONFIRM_FLAGS.get(payload.get('confirm_reason') or '')
+        if not flag:
+            return False
+        reply = QMessageBox.question(
+            self, 'Confirm restore',
+            (payload.get('error') or '') + '\n\nRestore anyway?',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return True
+        flags = dict(payload.get('restore_flags') or {})
+        flags[flag] = True
+        self._start_restore(payload.get('restore_target'), flags)
+        return True
 
     def _manage_devices(self):
         def fn():

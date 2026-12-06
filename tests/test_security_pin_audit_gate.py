@@ -62,14 +62,16 @@ class SuperadminPinAndSaleEditAuditGate(unittest.TestCase):
         self.ac._SCHEMA_READY = False
 
     def test_s04_superadmin_pin_set_and_verify(self):
-        from desktop.utils.security import set_superadmin_pin, _pin_hash
+        from desktop.utils.security import set_superadmin_pin, _pin_hash, _pin_verify
 
         self.assertTrue(set_superadmin_pin('998877', self.api))
         cfg = self.api.get_settings() or {}
         stored = cfg.get('superadmin_pin_hash') or ''
         self.assertTrue(stored)
-        self.assertEqual(stored, _pin_hash('998877'))
-        self.assertNotEqual(stored, _pin_hash('000000'))
+        # MBT-012: hashes carry a per-record salt, so compare by verification, not equality.
+        self.assertTrue(_pin_verify('998877', stored))
+        self.assertFalse(_pin_verify('000000', stored))
+        self.assertNotEqual(stored, _pin_hash('998877'))
         self.assertNotEqual(stored, '998877')
 
         # UI callers: edit_sale dialog + security helpers wire ask_superadmin_pin

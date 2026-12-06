@@ -7,7 +7,7 @@ Central authority for:
   • Super-admin PIN verification
   • Action enforcement (cashier cannot touch stock, etc.)
 """
-import hashlib, os, json, logging
+import hashlib, hmac, os, sys, json, logging
 logger = logging.getLogger('security')
 
 # ── Roles ──────────────────────────────────────────────────────────────────────
@@ -21,12 +21,14 @@ from roles import (
 # What each role can do — granular action flags
 _PERMISSIONS = {
     ROLE_CASHIER: {
-        'sales.create', 'sales.view_own',
-        'inventory.view',
+        'sales.create', 'sales.view_own', 'sales.request_void', 'sales.request_backdate',
         'reports.view_basic',
         'notes.own',
         'debt.create', 'debt.collect', 'debt.view_own',
+        'consumption.create', 'consumption.request_void',
         'sales.variance_handle',
+        'accounting.create_expenses',
+        'supplier.pay', 'supplier.request',
     },
     ROLE_VIEWER: {
         'sales.view_all',
@@ -37,45 +39,67 @@ _PERMISSIONS = {
         'consumption.view_report',
         'reports.view_variance',
         'accounting.view', 'accounting.view_reports',
+        'supplier.view',
+        'restock.view',
     },
     ROLE_MANAGER: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.business_day',
-        'inventory.view', 'inventory.create', 'inventory.edit_info',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
+        'inventory.batch_price',
+        'categories.create',
         'reports.view_all', 'reports.export',
         'notes.own', 'notes.view_all',
         'users.view',
         'settings.view',
         'debt.view', 'debt.create', 'debt.collect', 'debt.customer_manage',
-        'consumption.create', 'consumption.view_report', 'consumption.export',
+        'consumption.create', 'consumption.request_void',
+        'consumption.view_report', 'consumption.export',
         'sales.variance_handle', 'reports.view_variance',
         'accounting.view', 'accounting.view_reports', 'accounting.create_journal',
-        'accounting.reverse_journal', 'accounting.approve_expenses',
+        'accounting.reverse_journal', 'accounting.create_expenses',
+        'accounting.approve_expenses',
         'accounting.export',
         'ai_ops.view', 'ai_ops.heal_safe', 'ai_ops.support',
+        'inventory.view_cost',
+        'supplier.view', 'supplier.pay', 'supplier.request',
+        'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
     ROLE_ADMIN: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.business_day',
-        'inventory.view', 'inventory.create', 'inventory.edit_info',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
+        'inventory.batch_price', 'inventory.direct_price',
+        'inventory.sales.override_fifo',
+        'inventory.delete',
+        'categories.create', 'categories.manage', 'categories.delete',
         'reports.view_all', 'reports.export',
         'notes.own', 'notes.view_all',
-        'users.view', 'users.create', 'users.edit',
+        'users.view', 'users.create', 'users.edit', 'users.delete',
         'settings.view', 'settings.edit',
         'audit.view',
         'debt.view', 'debt.create', 'debt.collect',
         'debt.customer_manage', 'debt.cancel',
-        'consumption.create', 'consumption.void',
+        'consumption.create', 'consumption.void', 'consumption.edit',
         'consumption.view_report', 'consumption.export',
         'sales.variance_handle', 'sales.variance_approve', 'reports.view_variance',
         'accounting.view', 'accounting.view_reports', 'accounting.create_journal',
-        'accounting.reverse_journal', 'accounting.approve_expenses',
+        'accounting.reverse_journal', 'accounting.create_expenses',
+        'accounting.approve_expenses',
         'accounting.close_period', 'accounting.edit_accounts', 'accounting.export',
+        'accounting.reconcile_cost',
         'ai_ops.view', 'ai_ops.heal_safe', 'ai_ops.support', 'ai_ops.analyze',
+        'inventory.view_cost',
+        'supplier.view', 'supplier.pay', 'supplier.request', 'supplier.manage',
+        'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
     ROLE_SUPERADMIN: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.edit',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.edit',
         'sales.business_day',
-        'inventory.view', 'inventory.create', 'inventory.edit_info',
-        'inventory.adjust_stock',          # ONLY superadmin can change stock
+        'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
+        'inventory.batch_price', 'inventory.direct_price',
+        'inventory.sales.override_fifo',
+        'inventory.delete',
+        'categories.create', 'categories.manage', 'categories.delete',
+        'inventory.adjust_stock',          # ONLY superadmin can change stock directly
         'reports.view_all', 'reports.export',
         'notes.own', 'notes.view_all',
         'users.view', 'users.create', 'users.edit', 'users.delete',
@@ -85,23 +109,339 @@ _PERMISSIONS = {
         'security.override',
         'debt.view', 'debt.create', 'debt.collect',
         'debt.customer_manage', 'debt.cancel', 'debt.delete',
-        'consumption.create', 'consumption.void',
+        'consumption.create', 'consumption.void', 'consumption.edit',
         'consumption.view_report', 'consumption.export',
         'sales.variance_handle', 'sales.variance_approve', 'reports.view_variance',
         'accounting.view', 'accounting.view_reports', 'accounting.create_journal',
-        'accounting.reverse_journal', 'accounting.approve_expenses',
+        'accounting.reverse_journal', 'accounting.create_expenses',
+        'accounting.approve_expenses',
         'accounting.close_period', 'accounting.edit_accounts', 'accounting.export',
+        'accounting.reconcile_cost',
         'ai_ops.view', 'ai_ops.heal_safe', 'ai_ops.support', 'ai_ops.analyze',
         'ai_ops.developer',
+        'inventory.view_cost',
+        'supplier.view', 'supplier.pay', 'supplier.request', 'supplier.manage',
+        'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
 }
 
+# These stay with the role. A checkbox cannot add them to a lower role.
+NOT_GRANTABLE = {
+    'categories.delete',
+    'inventory.adjust_stock', 'audit.clear', 'license.manage', 'security.override',
+    'debt.delete', 'ai_ops.developer', 'sales.edit',
+    'users.view', 'users.create', 'users.edit', 'users.delete',
+    'settings.edit', 'accounting.edit_accounts', 'accounting.close_period',
+    'accounting.reconcile_cost',
+    'consumption.void', 'consumption.edit',
+}
+
+_ACTION_LABELS = {
+    'sales.create': 'Make a sale',
+    'sales.view_own': 'View own sales',
+    'sales.view_all': 'View every sale',
+    'sales.void': 'Void a sale',
+    'sales.request_void': 'Request a sale void',
+    'sales.request_backdate': 'Request a backdated sale',
+    'sales.business_day': 'Choose a business day',
+    'sales.edit': 'Edit a posted sale',
+    'inventory.view': 'View inventory',
+    'inventory.view_cost': 'View product costs and valuation',
+    'inventory.create': 'Create products',
+    'inventory.edit_info': 'Edit product details',
+    'inventory.direct_price': 'Change a selling price without waiting for approval',
+    'inventory.receive': 'Receive supplier stock',
+    'inventory.batch_price': 'Set a selling price on one delivery batch',
+    'inventory.sales.override_fifo': 'Sell a chosen batch instead of the oldest stock',
+    'inventory.delete': 'Remove products',
+    'inventory.adjust_stock': 'Adjust stock directly',
+    'categories.create': 'Create shop categories',
+    'categories.manage': 'Rename shop categories',
+    'categories.delete': 'Delete shop categories',
+    'reports.view_basic': 'View the basic report',
+    'reports.view_all': 'View management reports and profit',
+    'reports.export': 'Export reports',
+    'debt.view': 'View customer debt',
+    'debt.view_own': 'View own customer debt',
+    'debt.collect': 'Collect customer payments',
+    'debt.create': 'Create customer debt',
+    'debt.customer_manage': 'Manage customers',
+    'debt.cancel': 'Resolve customer debt',
+    'supplier.view': 'View supplier balances',
+    'supplier.pay': 'Record supplier payments',
+    'supplier.request': 'Request a delivery void or backdate',
+    'supplier.manage': 'Edit, void, backdate, or return a delivery',
+    'restock.view': 'View restock lists',
+    'restock.create': 'Create and edit own restock drafts',
+    'restock.manage': 'Send, assign, and archive restock lists',
+    'restock.purchase': 'Record what a buyer purchased',
+    'consumption.create': 'Record internal consumption',
+    'consumption.edit': 'Correct internal consumption',
+    'consumption.void': 'Void internal consumption',
+    'consumption.request_void': 'Request a consumption void',
+    'consumption.view_report': 'View consumption reports',
+    'consumption.export': 'Export consumption',
+    'accounting.view': 'View finance',
+    'accounting.view_reports': 'View finance reports',
+    'accounting.create_expenses': 'Record expenses',
+    'accounting.approve_expenses': 'Approve expenses',
+    'accounting.export': 'Export finance',
+    'accounting.create_journal': 'Create a journal entry',
+    'accounting.reverse_journal': 'Reverse a journal entry',
+    'accounting.close_period': 'Close an accounting period',
+    'accounting.edit_accounts': 'Edit the chart of accounts',
+    'accounting.reconcile_cost': 'Record a missing sale cost',
+    'audit.view': 'View the audit log',
+    'audit.clear': 'Clear the audit log',
+    'settings.view': 'View settings',
+    'settings.edit': 'Change system settings',
+    'notes.own': 'Keep own notes',
+    'notes.view_all': 'View every note',
+    'reports.view_variance': 'View cash variance',
+    'sales.variance_handle': 'Handle a cash variance',
+    'sales.variance_approve': 'Approve a cash variance',
+    'debt.delete': 'Delete customer debt',
+    'license.manage': 'Manage the licence',
+    'security.override': 'Override security controls',
+    'users.view': 'View staff accounts',
+    'users.create': 'Create staff accounts',
+    'users.edit': 'Edit staff accounts',
+    'users.delete': 'Deactivate staff accounts',
+    'ai_ops.view': 'View shop assistant tools',
+    'ai_ops.heal_safe': 'Run safe shop repairs',
+    'ai_ops.support': 'Use shop assistant support',
+    'ai_ops.analyze': 'Analyse shop activity',
+    'ai_ops.developer': 'Use developer shop tools',
+}
+
+
+def dashboard_locked_to_today(user: dict) -> bool:
+    """Cashiers work the current shop day. They do not browse other dashboard periods."""
+    source = (user or {}).get('user') or user or {}
+    role = str(source.get('role') or '').strip().lower()
+    if source.get('id') and 'permission_grants' not in source and 'permission_denials' not in source:
+        loaded = load_user_auth(source.get('id'))
+        if loaded:
+            role = loaded['role']
+    if role != 'cashier':
+        return False
+    return 'sales.business_day' not in effective_actions(source)
+
+
+def _known_actions() -> set:
+    found = set()
+    for actions in _PERMISSIONS.values():
+        found |= set(actions)
+    return found
+
+
+def _parse_actions(value) -> set:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value or '[]')
+        except (TypeError, ValueError):
+            return set()
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    return {str(item).strip() for item in value if str(item).strip()}
+
+
+def role_actions(role: str) -> set:
+    return set(_PERMISSIONS.get((role or '').strip().lower()) or ())
+
+
+def load_user_auth(user_id):
+    """Fresh role and individual permissions. Inactive accounts are refused."""
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    try:
+        from desktop.utils.api_client import _db
+        db = _db()
+        try:
+            row = db.execute(
+                "SELECT role, is_active, permission_grants, permission_denials FROM users WHERE id=?",
+                (user_id,),
+            ).fetchone()
+        finally:
+            db.close()
+    except Exception:
+        logger.warning('permission load failed for user %s', user_id, exc_info=True)
+        return None
+    if not row or int(row['is_active'] or 0) != 1:
+        return None
+    return {
+        'role': (row['role'] or '').strip().lower(),
+        'permission_grants': _parse_actions(row['permission_grants']),
+        'permission_denials': _parse_actions(row['permission_denials']),
+    }
+
+
+def permission_overrides(user_id):
+    """Grants and denials for an active user. False when the account cannot sign in."""
+    if not user_id:
+        return None
+    loaded = load_user_auth(user_id)
+    if not loaded:
+        return False
+    return loaded['permission_grants'], loaded['permission_denials']
+
+
+def client_actor(api) -> dict:
+    """Role from the call, plus that account's grants and denials.
+
+    The role is not replaced from the database. Tests set a role that can
+    differ from the stored user, and a grant must not turn that role into
+    another one.
+    """
+    role = (getattr(api, '_role', '') or '').lower()
+    loaded = permission_overrides(getattr(api, '_user_id', None))
+    if loaded is False:
+        return {'role': ''}
+    user = {'role': role}
+    if isinstance(loaded, tuple):
+        user['permission_grants'] = sorted(loaded[0])
+        user['permission_denials'] = sorted(loaded[1])
+    return user
+
+
+_COST_FIELDS = (
+    'unit_cost', 'line_total', 'cost_price', 'cost', 'average_cost',
+    'gross_profit', 'profit', 'valuation', 'inventory_value',
+)
+
+
+def redact_cost_fields(payload):
+    """Remove stored cost and profit figures. Invoice totals stay."""
+    if isinstance(payload, list):
+        for item in payload:
+            redact_cost_fields(item)
+        return payload
+    if not isinstance(payload, dict):
+        return payload
+    for key in _COST_FIELDS:
+        payload.pop(key, None)
+    for key in ('lines', 'items', 'products', 'receipts'):
+        rows = payload.get(key)
+        if isinstance(rows, list):
+            for row in rows:
+                redact_cost_fields(row)
+    return payload
+
+
+def _resolved(user: dict):
+    source = (user or {}).get('user') or user or {}
+    role = str(source.get('role') or '').strip().lower()
+    if source.get('id') and 'permission_grants' not in source and 'permission_denials' not in source:
+        loaded = load_user_auth(source.get('id'))
+        if not loaded:
+            return '', set(), set()
+        return loaded['role'], loaded['permission_grants'], loaded['permission_denials']
+    return role, _parse_actions(source.get('permission_grants')), _parse_actions(source.get('permission_denials'))
+
+
+def effective_actions(user: dict) -> set:
+    """Role defaults, plus explicit grants, minus explicit denials.
+
+    A Super Admin keeps the full Super Admin set. A denial beats a grant.
+    An unknown action is never included.
+    """
+    role, grants, denials = _resolved(user)
+    known = _known_actions()
+    if role == ROLE_SUPERADMIN:
+        return set(_PERMISSIONS[ROLE_SUPERADMIN])
+    base = role_actions(role)
+    if not base and role not in _PERMISSIONS:
+        return set()
+    extra = {item for item in grants if item in known and item not in NOT_GRANTABLE}
+    removed = {item for item in denials if item in known}
+    return (base - removed) | (extra - removed)
+
 
 def has_permission(user: dict, action: str) -> bool:
-    """Check if a user dict (from login response) has a given permission."""
-    role = (user.get('user') or user).get('role', ROLE_CASHIER)
-    allowed = _PERMISSIONS.get(role, _PERMISSIONS[ROLE_CASHIER])
-    return action in allowed
+    """An unknown role, an unknown action, or a missing account is denied."""
+    action = str(action or '').strip()
+    if action not in _known_actions():
+        return False
+    return action in effective_actions(user)
+
+
+def customer_write_denial(user: dict, data: dict, *, creating: bool) -> str:
+    """Why this account may not write this customer, or '' when allowed (MBT-003).
+
+    Creating a customer (name/phone etc.) needs debt.create or
+    debt.customer_manage. Anything that changes the credit limit, the active
+    flag, or an existing customer needs debt.customer_manage.
+    """
+    data = data if isinstance(data, dict) else {}
+    manage = has_permission(user, 'debt.customer_manage')
+    if creating:
+        if not (manage or has_permission(user, 'debt.create')):
+            return 'Your account cannot add customers.'
+        limit = data.get('credit_limit')
+        try:
+            wants_limit = limit not in (None, '') and float(limit) != 0
+        except (TypeError, ValueError):
+            wants_limit = True
+        if wants_limit and not manage:
+            return 'Your account cannot set a customer credit limit.'
+        return ''
+    if not manage:
+        if 'credit_limit' in data:
+            return 'Your account cannot change a customer credit limit.'
+        return 'Your account cannot edit customers.'
+    return ''
+
+
+def sees_management_figures(user: dict) -> bool:
+    return has_permission(user, 'reports.view_all') or has_permission(user, 'accounting.view')
+
+
+def sees_product_cost(user: dict) -> bool:
+    return has_permission(user, 'inventory.view_cost')
+
+
+def permission_catalogue(role: str = '') -> list:
+    """Every real action, grouped for User Control."""
+    defaults = role_actions(role)
+    groups = {}
+    for action in sorted(_known_actions()):
+        group = action.split('.', 1)[0].replace('_', ' ').title()
+        groups.setdefault(group, []).append({
+            'key': action,
+            'label': _ACTION_LABELS.get(action, action.replace('.', ' · ').replace('_', ' ')),
+            'grantable': action not in NOT_GRANTABLE,
+            'inherited': action in defaults,
+        })
+    return [{'group': name, 'items': items} for name, items in groups.items()]
+
+
+def clean_permission_change(actor: dict, target_role: str, grants, denials) -> dict:
+    """Drop unknown, locked, and permissions the actor is not allowed to give."""
+    target_role = (target_role or '').strip().lower()
+    if target_role == ROLE_SUPERADMIN:
+        return {'error': 'Super Admin access follows that role. It is not a set of checkboxes.', 'status': 400}
+    if target_role not in _PERMISSIONS:
+        return {'error': 'That role is not recognised.', 'status': 400}
+    actor_set = effective_actions(actor)
+    actor_role = _resolved(actor)[0]
+    if actor_role not in (ROLE_ADMIN, ROLE_SUPERADMIN):
+        return {'error': 'Only an administrator can change individual permissions.', 'status': 403}
+    known = _known_actions()
+    role_set = role_actions(target_role)
+    clean_grants = []
+    for item in sorted(_parse_actions(grants)):
+        if item not in known or item in NOT_GRANTABLE or item in role_set:
+            continue
+        if actor_role != ROLE_SUPERADMIN and item not in actor_set:
+            continue
+        clean_grants.append(item)
+    clean_denials = []
+    for item in sorted(_parse_actions(denials)):
+        if item in role_set and item in known:
+            clean_denials.append(item)
+    return {'permission_grants': clean_grants, 'permission_denials': clean_denials}
 
 
 def require_permission(user: dict, action: str, parent_widget=None) -> bool:
@@ -130,11 +470,57 @@ def require_permission(user: dict, action: str, parent_widget=None) -> bool:
 # The PIN is hashed with PBKDF2 and stored in system_settings.
 # Default PIN is set during setup wizard. Never stored in plain text.
 
+_PIN_SCHEME = 'pbkdf2_sha256'
+_PIN_ITERATIONS = 600_000
+_LEGACY_PIN_SALT = b'MBT_POS_SUPERADMIN_SALT_2024'   # legacy only: verified, never written
+
+
+def _pin_iterations() -> int:
+    """600k in production; a source-tree test run may lower it (never a frozen build)."""
+    if (not getattr(sys, 'frozen', False)
+            and (os.environ.get('MBT_ENV') or '').strip().lower() not in ('prod', 'production')):
+        try:
+            override = int(os.environ.get('MBT_TEST_PIN_ITERATIONS') or 0)
+        except ValueError:
+            override = 0
+        if 1000 <= override < _PIN_ITERATIONS:
+            return override
+    return _PIN_ITERATIONS
+
+
 def _pin_hash(pin: str) -> str:
-    return hashlib.pbkdf2_hmac(
-        'sha256', pin.encode(),
-        b'MBT_POS_SUPERADMIN_SALT_2024', 200_000
-    ).hex()
+    """PBKDF2-SHA256 with a fresh random per-record salt (MBT-012).
+
+    Format: pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>. Two hashes of the
+    same PIN differ, so there is no global lookup table. Compare with
+    _pin_verify(), never with ==.
+    """
+    salt = os.urandom(16)
+    iterations = _pin_iterations()
+    digest = hashlib.pbkdf2_hmac('sha256', str(pin).encode(), salt, iterations)
+    return f'{_PIN_SCHEME}${iterations}${salt.hex()}${digest.hex()}'
+
+
+def _pin_is_legacy(stored: str) -> bool:
+    """True for the old static-salt 64-hex hash that should be re-hashed."""
+    return not str(stored or '').startswith(_PIN_SCHEME + '$')
+
+
+def _pin_verify(pin: str, stored: str) -> bool:
+    """Constant-time check of a PIN against a new-format or legacy stored hash."""
+    stored = str(stored or '').strip()
+    if not stored or not str(pin or ''):
+        return False
+    try:
+        if stored.startswith(_PIN_SCHEME + '$'):
+            _, iterations, salt_hex, digest_hex = stored.split('$')
+            candidate = hashlib.pbkdf2_hmac(
+                'sha256', str(pin).encode(), bytes.fromhex(salt_hex), int(iterations))
+            return hmac.compare_digest(candidate.hex(), digest_hex)
+        candidate = hashlib.pbkdf2_hmac('sha256', str(pin).encode(), _LEGACY_PIN_SALT, 200_000)
+        return hmac.compare_digest(candidate.hex(), stored)
+    except Exception:
+        return False
 
 
 def set_superadmin_pin(pin: str, api) -> bool:
@@ -149,57 +535,102 @@ def set_superadmin_pin(pin: str, api) -> bool:
 
 
 def verify_superadmin_pin(pin: str, api, parent_widget=None,
-                          log_attempt=True) -> bool:
+                          log_attempt=True, username: str = '') -> bool:
     """
     Verify the PIN. Returns True on success.
     Logs every attempt (success or fail) for audit trail.
     """
-    from PyQt5.QtWidgets import QMessageBox, QInputDialog, QLineEdit
+    from PyQt5.QtWidgets import QMessageBox
     try:
-        cfg = api.get_settings() or {}
-        stored_hash = cfg.get('superadmin_pin_hash', '')
-        if not stored_hash:
-            QMessageBox.warning(parent_widget, 'Not Set',
-                'Super-admin PIN has not been configured.\n'
-                'Go to Settings → Security to set it.')
-            return False
-        ok = (_pin_hash(pin) == stored_hash)
+        from desktop.utils.api_client import _audit, _db
+        from desktop.utils.superadmin_pin import verify_superadmin_user_pin
+        name = username or getattr(api, '_authoriser_username', '') or ''
+        db = _db()
+        try:
+            result = verify_superadmin_user_pin(db, name, pin)
+            db.commit()
+        finally:
+            db.close()
+        ok = bool(result.get('success'))
         if log_attempt:
-            from desktop.utils.api_client import _audit
-            result_str = 'ok' if ok else 'fail'
             _audit(None, 'SYSTEM',
                    'SUPERADMIN_PIN_SUCCESS' if ok else 'SUPERADMIN_PIN_FAIL',
                    'security',
-                   f'pin_attempt result={result_str}')
-        if not ok:
-            QMessageBox.critical(parent_widget, 'Wrong PIN',
-                'Incorrect Super-Admin PIN.')
+                   f"pin_attempt result={'ok' if ok else 'fail'} authoriser={name}")
+        if not ok and parent_widget is not None:
+            QMessageBox.critical(parent_widget, 'PIN', result.get('error') or 'That Super Admin PIN was not accepted.')
         return ok
     except Exception as e:
         logger.error(f"verify_superadmin_pin: {e}")
         return False
 
 
+def collect_superadmin_pin(api, parent_widget=None, reason='') -> str:
+    """Return a verified Super-Admin PIN, or an empty string if it was not accepted.
+
+    A signed-in Super Admin returns a session marker. The server still checks
+    the authenticated role and does not accept that marker from anyone else.
+    """
+    from PyQt5.QtWidgets import QInputDialog, QLineEdit
+    if (getattr(api, '_role', None) or '').lower() == 'superadmin':
+        from desktop.utils.api_client import _audit
+        _audit(getattr(api, '_user_id', None), getattr(api, '_username', None) or 'superadmin',
+               'SUPERADMIN_SESSION_AUTH', 'security', f'pin_skipped reason={reason or "action"}')
+        return 'session-authorized'
+    auto = (os.environ.get('MBT_AUTO_SUPERADMIN_PIN') or '').strip()
+    if auto:
+        return auto if verify_superadmin_pin(auto, api, parent_widget, log_attempt=True) else ''
+    prompt = 'Enter that Super Admin PIN'
+    if reason:
+        prompt += f'\n({reason})'
+    username, ok = QInputDialog.getText(
+        parent_widget, 'Super-Admin Authorization', 'Super Admin username',
+    )
+    if not ok or not str(username).strip():
+        return ''
+    pin, ok = QInputDialog.getText(
+        parent_widget, 'Super-Admin Authorization', prompt,
+        QLineEdit.Password)
+    if not ok or not pin:
+        return ''
+    setattr(api, '_authoriser_username', str(username).strip())
+    if not verify_superadmin_pin(pin, api, parent_widget, log_attempt=True, username=str(username).strip()):
+        return ''
+    return pin
+
+
 def ask_superadmin_pin(api, parent_widget=None, reason='') -> bool:
     """
     Show PIN entry dialog and verify.
-    Returns True if correct PIN entered.
-
-    Automation: set env MBT_AUTO_SUPERADMIN_PIN (e.g. 1110) to skip the dialog.
+    A signed-in Super Admin is already authorized and is not asked again.
     """
     from PyQt5.QtWidgets import QInputDialog, QLineEdit
+    if (getattr(api, '_role', None) or '').lower() == 'superadmin':
+        from desktop.utils.api_client import _audit
+        _audit(getattr(api, '_user_id', None), getattr(api, '_username', None) or 'superadmin',
+               'SUPERADMIN_SESSION_AUTH', 'security', f'pin_skipped reason={reason or "action"}')
+        return True
     auto = (os.environ.get('MBT_AUTO_SUPERADMIN_PIN') or '').strip()
+    auto_user = (os.environ.get('MBT_AUTO_SUPERADMIN_USER') or '').strip()
     if auto:
-        return verify_superadmin_pin(auto, api, parent_widget, log_attempt=True)
-    prompt = 'Enter Super-Admin PIN'
+        return verify_superadmin_pin(auto, api, parent_widget, log_attempt=True, username=auto_user)
+    prompt = 'Enter that Super Admin PIN'
     if reason:
         prompt += f'\n({reason})'
+    username, ok = QInputDialog.getText(
+        parent_widget, 'Super-Admin Authorization', 'Super Admin username',
+    )
+    if not ok or not str(username).strip():
+        return False
+    setattr(api, '_authoriser_username', str(username).strip())
     pin, ok = QInputDialog.getText(
         parent_widget, 'Super-Admin Authorization', prompt,
         QLineEdit.Password)
     if not ok or not pin:
         return False
-    return verify_superadmin_pin(pin, api, parent_widget, log_attempt=True)
+    return verify_superadmin_pin(
+        pin, api, parent_widget, log_attempt=True, username=str(username).strip(),
+    )
 
 
 def can_edit_sales(user: dict) -> bool:
@@ -208,8 +639,13 @@ def can_edit_sales(user: dict) -> bool:
 
 
 def can_void_sales(user: dict) -> bool:
-    """True if user may void completed sales (manager / admin / superadmin)."""
+    """True if user may approve a void (manager / admin / superadmin)."""
     return has_permission(user, 'sales.void')
+
+
+def can_request_void(user: dict) -> bool:
+    """True if user may ask for a void. The sale stays completed until approval."""
+    return has_permission(user, 'sales.request_void')
 
 
 def can_set_business_day(user: dict) -> bool:
@@ -382,7 +818,7 @@ class VoidSaleDialog:
     """Themed void dialog: receipt + ReasonSelect (Other → Please specify)."""
 
     @staticmethod
-    def ask(parent_widget=None, receipt_prefill: str = '') -> tuple:
+    def ask(parent_widget=None, receipt_prefill: str = '', *, direct: bool = False) -> tuple:
         """
         Returns (receipt, reason) or (None, None) if cancelled.
         Reason is the catalog label, or 'Other: <detail>' (+ optional notes).
@@ -396,21 +832,23 @@ class VoidSaleDialog:
         from desktop.utils.select_controls import ReasonSelect, CONTROL_HEIGHT
 
         dlg = QDialog(parent_widget)
-        dlg.setWindowTitle('Void Sale')
+        dlg.setWindowTitle('Void receipt' if direct else 'Request a void')
         dlg.setMinimumWidth(460)
         apply_themed_dialog(dlg)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(12)
 
-        title = QLabel('Void Sale')
+        title = QLabel('Void this receipt' if direct else 'Request a void')
         title.setStyleSheet(
             f"color:{C['text']};font-size:18px;font-weight:700;background:transparent;")
         lay.addWidget(title)
 
         hint = QLabel(
-            'Cancel a completed sale and restore stock. '
-            'Requires Super-Admin PIN after you confirm the reason.')
+            'This voids the receipt now. No approval request is created.'
+            if direct else
+            'This sends the sale to Approvals. The sale stays completed, '
+            'and stock stays as it is, until a manager approves it with the Super-Admin PIN.')
         hint.setWordWrap(True)
         hint.setStyleSheet(
             f"color:{C['text2']};font-size:13px;background:transparent;")
@@ -446,7 +884,7 @@ class VoidSaleDialog:
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         ok_btn = buttons.button(QDialogButtonBox.Ok)
         if ok_btn:
-            ok_btn.setText('Continue')
+            ok_btn.setText('Void receipt' if direct else 'Send request')
         buttons.rejected.connect(dlg.reject)
 
         def _accept():
@@ -474,18 +912,23 @@ class VoidSaleDialog:
 
 
 def prompt_void_sale(api, parent_widget=None, receipt_prefill: str = '') -> bool:
-    """
-    Prompt for receipt, standardized void reason, and super-admin PIN;
-    void the sale if confirmed. Returns True when a sale was voided successfully.
-    """
+    """Ask for a void. The sale stays completed until Approvals accepts it."""
     from PyQt5.QtWidgets import QMessageBox
     from desktop.utils.api_client import _db
 
-    receipt, reason = VoidSaleDialog.ask(parent_widget, receipt_prefill=receipt_prefill)
-    if not receipt or not reason:
+    user = getattr(parent_widget, 'user', None) or {}
+    if getattr(api, '_role', None):
+        user = {'role': api._role}
+    if not can_request_void(user):
+        QMessageBox.warning(
+            parent_widget, 'Not allowed',
+            'You cannot request a void.')
         return False
 
-    if not ask_superadmin_pin(api, parent_widget, reason=f'Void {receipt}'):
+    direct = (user.get('role') or '').lower() == 'superadmin'
+    receipt, reason = VoidSaleDialog.ask(
+        parent_widget, receipt_prefill=receipt_prefill, direct=direct)
+    if not receipt or not reason:
         return False
 
     db = _db()
@@ -502,30 +945,34 @@ def prompt_void_sale(api, parent_widget=None, receipt_prefill: str = '') -> bool
                             f'Sale {receipt} is already voided.')
         return False
 
-    res = api.void_sale(row['id'], reason.strip())
-    if res and res.get('error') == 'credit_payments_exist':
-        paid = float(res.get('debt_paid_total') or 0)
-        msg = res.get('message') or (
-            f'This credit sale has debt payments totaling {paid:,.2f} already collected.\n\n'
-            f'Voiding will cancel the remaining balance. Collected amounts must be '
-            f'refunded manually if applicable.\n\nProceed with void?')
-        confirm = QMessageBox.warning(
-            parent_widget, 'Credit Sale Has Payments',
-            msg,
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No)
-        if confirm != QMessageBox.Yes:
-            return False
-        res = api.void_sale(row['id'], reason.strip(), force_with_payments=True)
-
+    if direct:
+        res = api.void_sale(row['id'], reason.strip())
+    else:
+        res = api.request_sale_void(row['id'], reason.strip())
     if res and res.get('success'):
-        extra = res.get('warning') or ''
-        QMessageBox.information(
-            parent_widget, 'Voided',
-            f'Sale {receipt} has been voided.\nStock has been restored.'
-            + (f'\n\n{extra}' if extra else ''))
+        if direct:
+            try:
+                from backend.void_requests import close_open_for_sale
+                link = _db()
+                api._ensure_approval_table(link)
+                close_open_for_sale(link, int(row['id']), getattr(api, '_username', '') or 'superadmin')
+                link.commit()
+                link.close()
+            except Exception:
+                pass
+            QMessageBox.information(
+                parent_widget, 'Receipt voided',
+                f'Sale {receipt} is voided. Stock was put back once.')
+        elif res.get('duplicate'):
+            QMessageBox.information(
+                parent_widget, 'Already requested',
+                f'Sale {receipt} is already waiting for approval. It is still completed.')
+        else:
+            QMessageBox.information(
+                parent_widget, 'Request sent',
+                f'Sale {receipt} was sent for approval. It stays completed until a manager approves it.')
         return True
 
     QMessageBox.critical(parent_widget, 'Error',
-                         (res or {}).get('error', 'Failed to void sale.'))
+                         (res or {}).get('error', 'Could not send the void request.'))
     return False

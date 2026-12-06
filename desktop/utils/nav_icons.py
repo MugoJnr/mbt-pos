@@ -282,18 +282,18 @@ def section_icon_for_title(title: str, size: int = 18) -> QIcon:
 
 def icon_refresh(size=16, accent=None) -> QIcon:
     def draw(p, s, gold, muted):
-        pen = QPen(gold, max(1.4, s * 0.11), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        # Ring with a gap, and a right-pointing arrow sitting in that gap.
+        # A head drawn on the stroke itself vanished at 18px and read as a "C".
+        pen = QPen(gold, max(1.8, s * 0.11), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
-        p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 40 * 16, 280 * 16)
-        # arrow head
+        p.drawArc(QRectF(s * 0.10, s * 0.37, s * 0.70, s * 0.57), 15 * 16, 310 * 16)
         p.setBrush(QBrush(gold))
         p.setPen(Qt.NoPen)
-        tip = QPointF(s * 0.72, s * 0.22)
         path = QPainterPath()
-        path.moveTo(tip)
-        path.lineTo(tip + QPointF(-s * 0.16, s * 0.04))
-        path.lineTo(tip + QPointF(-s * 0.02, s * 0.18))
+        path.moveTo(QPointF(s * 0.92, s * 0.14))
+        path.lineTo(QPointF(s * 0.50, s * 0.01))
+        path.lineTo(QPointF(s * 0.50, s * 0.29))
         path.closeSubpath()
         p.drawPath(path)
     return _paint_base(size, draw, accent=accent)
@@ -427,6 +427,17 @@ def icon_gear(size=16, accent=None) -> QIcon:
     return _paint_base(size, draw, accent=accent)
 
 
+def icon_more(size=16, accent=None) -> QIcon:
+    """Three painted dots. The vertical-ellipsis character renders as a colon."""
+    def draw(p, s, gold, muted):
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(muted))
+        radius = max(1.4, s * 0.09)
+        for y in (0.28, 0.50, 0.72):
+            p.drawEllipse(QPointF(s * 0.50, s * y), radius, radius)
+    return _paint_base(size, draw, accent=accent)
+
+
 def icon_plus(size=16, accent=None) -> QIcon:
     def draw(p, s, gold, muted):
         p.setPen(QPen(gold, max(1.6, s * 0.12), Qt.SolidLine, Qt.RoundCap))
@@ -496,6 +507,9 @@ def icon_receipt(size=16, accent=None) -> QIcon:
         p.drawLine(QPointF(s * 0.38, s * 0.46), QPointF(s * 0.62, s * 0.46))
         p.drawLine(QPointF(s * 0.38, s * 0.58), QPointF(s * 0.54, s * 0.58))
     return _paint_base(size, draw, accent=accent)
+
+
+NAV_ICON_BUILDERS['receipts'] = icon_receipt
 
 
 def icon_box(size=16, accent=None) -> QIcon:
@@ -588,6 +602,41 @@ def kpi_pixmap(icon_or_key: str, size: int = 22, accent: str | None = None) -> Q
     return kpi_icon(icon_or_key, size=size, accent=accent).pixmap(size, size)
 
 
+def icon_sidebar_collapse(size=16, accent=None) -> QIcon:
+    """Nav rail with a left chevron. Collapses the sidebar."""
+    def draw(p, s, gold, muted):
+        p.setPen(QPen(muted, max(1.3, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.20, s * 0.68, s * 0.60), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.42, s * 0.20), QPointF(s * 0.42, s * 0.80))
+        p.setPen(QPen(gold, max(1.5, s * 0.11), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(s * 0.72, s * 0.38), QPointF(s * 0.58, s * 0.50))
+        p.drawLine(QPointF(s * 0.58, s * 0.50), QPointF(s * 0.72, s * 0.62))
+    return _paint_base(size, draw, accent=accent)
+
+
+def icon_sidebar_expand(size=16, accent=None) -> QIcon:
+    """Nav rail with a right chevron. Expands the sidebar."""
+    def draw(p, s, gold, muted):
+        p.setPen(QPen(muted, max(1.3, s * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.20, s * 0.68, s * 0.60), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.42, s * 0.20), QPointF(s * 0.42, s * 0.80))
+        p.setPen(QPen(gold, max(1.5, s * 0.11), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(s * 0.58, s * 0.38), QPointF(s * 0.72, s * 0.50))
+        p.drawLine(QPointF(s * 0.72, s * 0.50), QPointF(s * 0.58, s * 0.62))
+    return _paint_base(size, draw, accent=accent)
+
+
+def icon_power(size=16, accent=None) -> QIcon:
+    def draw(p, s, gold, muted):
+        p.setPen(QPen(gold, max(1.4, s * 0.10), Qt.SolidLine, Qt.RoundCap))
+        p.setBrush(Qt.NoBrush)
+        p.drawArc(QRectF(s * 0.24, s * 0.26, s * 0.52, s * 0.52), -60 * 16, 300 * 16)
+        p.drawLine(QPointF(s * 0.50, s * 0.18), QPointF(s * 0.50, s * 0.48))
+    return _paint_base(size, draw, accent=accent)
+
+
 ACTION_ICON_BUILDERS = {
     'refresh': icon_refresh,
     'sun': icon_sun,
@@ -600,9 +649,13 @@ ACTION_ICON_BUILDERS = {
     'settings': icon_settings,
     'gear': icon_settings,
     'plus': icon_plus,
+    'more': icon_more,
     'warning': icon_warning,
     'ai': icon_ai,
     'sparkle': icon_ai,
+    'sidebar_collapse': icon_sidebar_collapse,
+    'sidebar_expand': icon_sidebar_expand,
+    'signout': icon_power,
 }
 
 

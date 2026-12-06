@@ -5,7 +5,7 @@ this module only rearranges visibility, density, and Pro-only accessory chrome.
 """
 from __future__ import annotations
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QPushButton, QRadioButton, QSizePolicy,
@@ -137,7 +137,12 @@ def ensure_checkout_body_order(tab) -> None:
         try:
             bl.addWidget(w)
             if name in always_show:
+                w.setAttribute(Qt.WA_DontShowOnScreen, False)
                 w.show()
+                btn = getattr(w, '_btn', None)
+                if btn is not None:
+                    btn.setAttribute(Qt.WA_DontShowOnScreen, False)
+                    btn.show()
         except Exception:
             pass
     for name in ('_pay_lbl', '_pay', '_cash_paid_lbl', '_var_frame'):
@@ -464,6 +469,101 @@ def pin_checkout_totals(tab) -> None:
                 pass
 
 
+def _secondary_buttons(tab) -> list:
+    buttons = []
+    for name in (
+        '_clr_btn', '_hold_btn', '_resume_btn', '_prv_btn',
+        '_reprint_btn', '_void_btn', '_returns_help_btn',
+    ):
+        b = getattr(tab, name, None)
+        if _alive(b):
+            buttons.append(b)
+    return buttons
+
+
+def secondary_action_columns(buttons, width: int) -> int:
+    """Columns that keep every action label fully inside ``width``."""
+    if not buttons:
+        return 1
+    width = int(width or 0)
+    widest = 64
+    for b in buttons:
+        widest = max(
+            widest,
+            int(b.fontMetrics().horizontalAdvance(b.text() or '') + 22),
+        )
+    gap = 6
+    cols = min(4, len(buttons))
+    if width <= 0:
+        return cols
+    while cols > 1 and (cols * widest + (cols - 1) * gap) > width:
+        cols -= 1
+    return cols
+
+
+def reflow_secondary_actions(tab, width: int) -> None:
+    """Wrap Clear / Hold / Resume / Preview so they stay inside the rail."""
+    grid = getattr(tab, '_checkout_sec_row', None)
+    if grid is None or not hasattr(grid, 'addWidget'):
+        return
+    buttons = _secondary_buttons(tab)
+    if len(buttons) < 4:
+        return
+    cols = secondary_action_columns(buttons, width)
+    if cols == getattr(tab, '_sec_action_cols', None) and grid.count() == len(buttons):
+        return
+    tab._sec_action_cols = cols
+    while grid.count():
+        grid.takeAt(0)
+    for b in buttons:
+        try:
+            b.setMinimumWidth(0)
+            b.setMaximumWidth(16777215)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        except Exception:
+            pass
+        b.show()
+    for i, b in enumerate(buttons):
+        grid.addWidget(b, i // cols, i % cols)
+    for c in range(4):
+        try:
+            grid.setColumnStretch(c, 1 if c < cols else 0)
+        except Exception:
+            pass
+
+
+class _SecondaryActionFit(QObject):
+    """Reflow the action grid when the checkout body or foot changes width."""
+
+    def __init__(self, tab):
+        super().__init__(tab)
+        self._tab = tab
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize:
+            grid = getattr(self._tab, '_checkout_sec_row', None)
+            parent = grid.parentWidget() if grid is not None and hasattr(grid, 'parentWidget') else None
+            if parent is obj:
+                lay = obj.layout()
+                inset = 0
+                if lay is not None:
+                    m = lay.contentsMargins()
+                    inset = int(m.left() + m.right())
+                reflow_secondary_actions(self._tab, max(0, int(event.size().width()) - inset))
+        return False
+
+
+def _watch_secondary_actions(tab) -> None:
+    filt = getattr(tab, '_sec_action_filter', None)
+    if filt is None:
+        filt = _SecondaryActionFit(tab)
+        tab._sec_action_filter = filt
+    for name in ('_actions_body', '_checkout_foot'):
+        host = getattr(tab, name, None)
+        if _alive(host):
+            host.installEventFilter(filt)
+
+
 def apply_secondary_action_grid(tab) -> None:
     """Build the two-row Classic/Explorer Clear…Returns action grid."""
     foot = getattr(tab, '_checkout_foot', None)
@@ -475,6 +575,10 @@ def apply_secondary_action_grid(tab) -> None:
     # Already converted?
     if getattr(tab, '_sec_actions_grid_ok', False):
         style_quiet_secondary_actions(tab)
+        _watch_secondary_actions(tab)
+        host = getattr(tab, '_actions_body', None) or foot
+        if _alive(host):
+            reflow_secondary_actions(tab, int(host.width() or 0))
         return
 
     buttons = []
@@ -513,25 +617,24 @@ def apply_secondary_action_grid(tab) -> None:
     grid.setContentsMargins(0, 0, 0, 0)
     grid.setHorizontalSpacing(6)
     grid.setVerticalSpacing(4)
-    cols = 4
-    for i, b in enumerate(buttons):
+    for b in buttons:
         try:
             b.setMinimumHeight(32)
             b.setMaximumHeight(36)
             b.setMinimumWidth(0)
             b.setMaximumWidth(16777215)
-            if hasattr(b, 'setFixedWidth'):
-                # Undo Classic Clear fixed-width crush
-                b.setMinimumWidth(54)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         except Exception:
             pass
-        grid.addWidget(b, i // cols, i % cols)
         b.show()
     # Insert grid at top of foot (before breathing spacer / Complete Sale)
     fl.insertLayout(0, grid)
     tab._checkout_sec_row = grid
+    tab._sec_action_cols = None
     tab._sec_actions_grid_ok = True
     style_quiet_secondary_actions(tab)
+    _watch_secondary_actions(tab)
+    reflow_secondary_actions(tab, int(foot.width() or 0))
 
 
 def move_secondary_actions_to_scroll(tab) -> None:
@@ -551,14 +654,16 @@ def move_secondary_actions_to_scroll(tab) -> None:
     bl = body.layout()
     if fl is None or bl is None:
         return
-    if getattr(tab, '_sec_actions_in_body', False):
-        return
-    try:
-        fl.removeItem(grid)
-        bl.addLayout(grid)
-        tab._sec_actions_in_body = True
-    except Exception:
-        return
+    if not getattr(tab, '_sec_actions_in_body', False):
+        try:
+            fl.removeItem(grid)
+            bl.addLayout(grid)
+            tab._sec_actions_in_body = True
+            tab._sec_action_cols = None
+        except Exception:
+            return
+    _watch_secondary_actions(tab)
+    reflow_secondary_actions(tab, int(body.width() or 0))
 
 
 def apply_shared_checkout_chrome(tab) -> None:
@@ -651,7 +756,11 @@ def apply_shared_checkout_chrome(tab) -> None:
     bl = body.layout() if _alive(body) else None
     if _alive(st) and bl is not None:
         try:
-            if hasattr(st, 'set_horizontal'):
+            if hasattr(st, 'set_grid'):
+                # 2×2 until the rail is actually wide enough for one row.
+                # A forced single row needs ~360px and clipped Split / Preview.
+                st.set_grid(2)
+            elif hasattr(st, 'set_horizontal'):
                 st.set_horizontal(True)
             st.refresh_theme()
             # Place after payment tiles / before Amount Paid
@@ -708,6 +817,15 @@ def apply_shared_checkout_chrome(tab) -> None:
     apply_secondary_action_grid(tab)
     move_secondary_actions_to_scroll(tab)
     pin_checkout_totals(tab)
+    cust = getattr(tab, '_cust_card', None)
+    scroll = getattr(tab, '_checkout_scroll', None)
+    if _alive(scroll):
+        try:
+            scroll.verticalScrollBar().setValue(0)
+            if _alive(cust):
+                scroll.ensureWidgetVisible(cust, 0, 8)
+        except Exception:
+            pass
 
 def _stash(tab, *widgets) -> None:
     stash = getattr(tab, '_layout_stash', None)
@@ -728,9 +846,9 @@ class CategoryChipBar(QWidget):
     categorySelected = pyqtSignal(str)  # 'All' or category name
     viewAllClicked = pyqtSignal()
 
-    CHIP_BAR_H = 108
-    CHIP_PILL_H = 34
-    CHIP_HOST_H = 56  # air around 34px pills + 1px borders so bottoms stay round
+    CHIP_BAR_H = 30
+    CHIP_PILL_H = 26
+    CHIP_HOST_H = 26
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -741,8 +859,9 @@ class CategoryChipBar(QWidget):
         self.setFixedHeight(self.CHIP_BAR_H)
         self._selected = 'All'
         self._chips = {}
+        self._packed = False
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(10, 26, 12, 26)
+        outer.setContentsMargins(4, 2, 4, 2)
         outer.setSpacing(0)
         outer.setAlignment(Qt.AlignVCenter)
 
@@ -751,7 +870,7 @@ class CategoryChipBar(QWidget):
         self._wrap.setFixedHeight(self.CHIP_HOST_H)
         self._wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         root = QHBoxLayout(self._wrap)
-        root.setContentsMargins(0, 11, 0, 11)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
         root.setAlignment(Qt.AlignVCenter)
         self._flow = root
@@ -771,8 +890,32 @@ class CategoryChipBar(QWidget):
         root.addWidget(self._view_all, 0)
         self.refresh_theme()
 
+    def set_packed(self, enabled: bool) -> None:
+        """Pack All / category / More as a group instead of stretching across the column."""
+        if enabled:
+            self.pack_to(int(getattr(self, '_pack_budget', 520) or 520))
+        else:
+            self._packed = False
+
+    def pack_to(self, budget: int) -> None:
+        """Show as many chips as fit in ``budget`` pixels, then More."""
+        budget = max(180, int(budget))
+        if (
+            getattr(self, '_packed', False)
+            and int(getattr(self, '_pack_budget', 0) or 0) == budget
+            and int(self.width() or 0) > 0
+        ):
+            return
+        self._packed = True
+        self._pack_budget = budget
+        labels = getattr(self, '_all_labels', None)
+        if labels:
+            self.set_categories([n for n in labels if n != 'All'])
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if getattr(self, '_packed', False):
+            return
         # Re-pack when the product column width changes (laptop / 3-col layouts)
         self.repack_for_width(force=False)
 
@@ -832,7 +975,10 @@ class CategoryChipBar(QWidget):
         labels = ['All'] + [n for n in (names or []) if n and n != 'All']
         self._all_labels = list(labels)
         try:
-            avail = max(160, int(self.width()) - 100)
+            if getattr(self, '_packed', False):
+                avail = max(180, int(getattr(self, '_pack_budget', 520) or 520))
+            else:
+                avail = max(160, int(self.width()) - 100)
         except Exception:
             avail = 360
         budget = max(100, avail - 12)
@@ -842,20 +988,23 @@ class CategoryChipBar(QWidget):
         for name in labels:
             try:
                 fm = self.fontMetrics()
-                elide_px = 96 if avail < 320 else (110 if avail < 420 else (120 if len(name) > 10 else 132))
-                text = fm.elidedText(name, Qt.ElideRight, elide_px)
-                chip_w = min(elide_px + 20, max(56, fm.horizontalAdvance(text) + 28))
+                natural = fm.horizontalAdvance(name) + 36
+                if natural > 176:
+                    text = fm.elidedText(name, Qt.ElideRight, 148)
+                    chip_w = fm.horizontalAdvance(text) + 36
+                else:
+                    text = name
+                    chip_w = max(52, natural)
             except Exception:
                 text = name
                 chip_w = 88
             need = chip_w + (spacing if shown else 0)
-            if shown and used + need > budget and len(shown) >= 2:
+            # Keep every name whole. A chip that does not fit moves to More
+            # instead of being clipped to "Be".
+            if shown and used + need > budget:
                 break
             shown.append((name, text, chip_w))
             used += need
-            cap = 2 if avail < 300 else (3 if avail < 420 else 4)
-            if len(shown) >= cap:
-                break
         insert_at = 0
         for name, text, chip_w in shown:
             b = QPushButton()
@@ -866,6 +1015,7 @@ class CategoryChipBar(QWidget):
             b.setToolTip(name)
             b.setText(text)
             b.setFixedWidth(chip_w)
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             b.clicked.connect(lambda _=False, n=name: self.select(n, emit=True))
             self._flow.insertWidget(insert_at, b, 0)
             insert_at += 1
@@ -886,8 +1036,9 @@ class CategoryChipBar(QWidget):
             b.clicked.connect(lambda _=False, n=self._selected: self.select(n, emit=True))
             self._flow.insertWidget(insert_at, b, 0)
             self._chips[self._selected] = b
-        # Keep More on the right with a gap, not overlapping chips.
-        self._flow.insertStretch(max(0, self._flow.count() - 1), 1)
+        # Names stay together on the left. Spare width stays after More,
+        # so the row does not crush the pills or scatter them.
+        self._flow.addStretch(1)
         overflow = max(0, len(labels) - len(shown))
         self._view_all.setVisible(True)
         if overflow:
@@ -901,6 +1052,9 @@ class CategoryChipBar(QWidget):
             self._selected in self._chips or self._selected == 'All') else 'All'
         self.select(keep, emit=False)
         self.refresh_theme()
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(16777215)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def select(self, name: str, emit=True):
         name = name or 'All'
@@ -936,13 +1090,13 @@ class CategoryChipBar(QWidget):
             if on:
                 b.setStyleSheet(
                     f"QPushButton#posCatChip{{background:{C['gold']};color:#1A1A1A;"
-                    f"border:none;border-radius:17px;padding:0 14px;margin:0;"
+                    f"border:none;border-radius:{self.CHIP_PILL_H // 2}px;padding:0 8px;margin:0;"
                     f"min-height:{self.CHIP_PILL_H}px;max-height:{self.CHIP_PILL_H}px;"
                     f"font-size:11px;font-weight:800;}}")
             else:
                 b.setStyleSheet(
                     f"QPushButton#posCatChip{{background:{C['card2']};color:{C['text2']};"
-                    f"border:1px solid {C['border']};border-radius:17px;padding:0 14px;margin:0;"
+                    f"border:1px solid {C['border']};border-radius:{self.CHIP_PILL_H // 2}px;padding:0 8px;margin:0;"
                     f"min-height:{self.CHIP_PILL_H}px;max-height:{self.CHIP_PILL_H}px;"
                     f"font-size:11px;font-weight:700;}}"
                     f"QPushButton#posCatChip:hover{{border-color:{C['gold']};color:{C['text']};}}")
@@ -950,7 +1104,7 @@ class CategoryChipBar(QWidget):
     def refresh_theme(self):
         self._view_all.setStyleSheet(
             f"QPushButton#posCatViewAll{{color:{C['text2']};font-size:10px;font-weight:700;"
-            f"background:{C['card2']};border:1px solid {C['border']};border-radius:17px;"
+            f"background:{C['card2']};border:1px solid {C['border']};border-radius:{self.CHIP_PILL_H // 2}px;"
             f"padding:0 12px;margin:0;min-width:72px;"
             f"min-height:{self.CHIP_PILL_H}px;max-height:{self.CHIP_PILL_H}px;}}"
             f"QPushButton#posCatViewAll:hover{{border-color:{C['gold']};color:{C['text']};}}")
@@ -975,6 +1129,8 @@ class SaleTypeGroup(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('posSaleType')
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self._horizontal = False
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(8, 6, 8, 6)
@@ -987,6 +1143,8 @@ class SaleTypeGroup(QWidget):
         self._root.addWidget(self._hdr)
         self._radio_host = QWidget(self)
         self._radio_host.setObjectName('posSaleTypeRadios')
+        self._radio_host.setMinimumWidth(0)
+        self._radio_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self._radio_lay = QVBoxLayout(self._radio_host)
         self._radio_lay.setContentsMargins(0, 0, 0, 0)
         self._radio_lay.setSpacing(3)
@@ -996,6 +1154,8 @@ class SaleTypeGroup(QWidget):
         for key, label in self._OPTIONS:
             rb = QRadioButton(label)
             rb.setObjectName('posSaleTypeRadio')
+            rb.setMinimumWidth(0)
+            rb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             rb.setToolTip({
                 'cash': 'Collect full payment now (Cash / M-Pesa / Card / Bank / Split)',
                 'credit': 'Credit Sale — charge to customer account (pay later)',
@@ -1059,6 +1219,41 @@ class SaleTypeGroup(QWidget):
         for c in range(int(cols)):
             self._radio_lay.setColumnStretch(c, 1)
         self.refresh_theme()
+
+    def _horizontal_need(self) -> int:
+        radios = list(self._radios.values())
+        if not radios:
+            return 0
+        need = 16
+        for rb in radios:
+            need += max(int(rb.sizeHint().width() or 0), int(rb.fontMetrics().horizontalAdvance(rb.text() or '') + 22))
+        need += 8 * (len(radios) - 1)
+        return need
+
+    def fit_width(self, width: int) -> None:
+        """One row when the labels fit; 2×2 when a single row would clip."""
+        width = int(width or 0)
+        if width <= 0 or getattr(self, '_fitting', False):
+            return
+        self._fitting = True
+        try:
+            if width >= self._horizontal_need():
+                self.set_horizontal(True)
+            else:
+                self.set_grid(2)
+        finally:
+            self._fitting = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_width(event.size().width())
+
+    def minimumSizeHint(self):
+        radios = list(self._radios.values())
+        widest = 80
+        for rb in radios:
+            widest = max(widest, int(rb.fontMetrics().horizontalAdvance(rb.text() or '') + 28))
+        return QSize(widest, 72)
 
     def set_horizontal(self, horizontal: bool = True):
         """Compact single-row radios for Classic / Explorer rails."""
@@ -1196,7 +1391,7 @@ def ensure_pro_widgets(tab) -> None:
             ('Resume', C['gold'], '_resume_held'),
             ('Suspend Sale', warn, '_suspend_sale'),
             ('Clear Cart', C['err'], '_clear'),
-            ('Void Sale', C['err'], '_void_sale'),
+            ('Request Void', C['err'], '_void_sale'),
             ('Return / Exchange', warn, '_open_return_sale'),
             ('Reprint', info, '_reprint_receipt'),
             ('Print Preview', info, '_preview'),
@@ -1524,6 +1719,9 @@ def sync_category_chips(tab) -> None:
     chips.set_categories(names)
     cur = cat.currentText() or 'All Categories'
     chips.select('All' if cur.lower().startswith('all') else cur, emit=False)
+    bar = getattr(tab, '_catalog_bar', None)
+    if _alive(bar) and hasattr(bar, 'relayout'):
+        bar.relayout(force=True)
 
 
 NARROW_RAIL = 340
@@ -1616,7 +1814,7 @@ def sync_pro_square_layout(tab) -> None:
     layout_combo = getattr(tab, '_layout_combo', None)
     if _alive(layout_combo):
         try:
-            layout_combo.setFixedWidth(112 if narrow_prod else 150)
+            layout_combo.setFixedWidth(128 if narrow_prod else 168)
         except Exception:
             pass
 
@@ -1624,12 +1822,8 @@ def sync_pro_square_layout(tab) -> None:
     search_row_lay = search_bar.layout() if _alive(search_bar) else None
     if search_row_lay is not None:
         try:
-            if narrow_prod:
-                search_row_lay.setContentsMargins(8, 8, 8, 8)
-                search_row_lay.setSpacing(6)
-            else:
-                search_row_lay.setContentsMargins(12, 10, 12, 10)
-                search_row_lay.setSpacing(8)
+            search_row_lay.setContentsMargins(4, 0, 4, 0)
+            search_row_lay.setSpacing(6)
         except Exception:
             pass
 
@@ -1719,10 +1913,11 @@ def apply_checkout_pro_chrome(tab) -> None:
     cat = getattr(tab, '_cat', None)
     if _alive(cat):
         cat.hide()
-    for name in ('_focus_btn', '_refresh_btn'):
-        w = getattr(tab, name, None)
-        if _alive(w):
-            w.hide()
+    if not _alive(getattr(tab, '_catalog_bar', None)):
+        for name in ('_focus_btn', '_refresh_btn'):
+            w = getattr(tab, name, None)
+            if _alive(w):
+                w.hide()
     # Layout switcher stays visible so cashiers can leave Checkout Pro without Settings
     layout_combo = getattr(tab, '_layout_combo', None)
     if _alive(layout_combo):
@@ -1730,6 +1925,8 @@ def apply_checkout_pro_chrome(tab) -> None:
 
     product = getattr(tab, '_product_panel', None)
     chips = tab._cat_chips
+    if _alive(getattr(tab, '_catalog_bar', None)):
+        chips = None
     if _alive(product) and _alive(chips):
         pl = product.layout()
         if pl is not None:
@@ -1753,7 +1950,8 @@ def apply_checkout_pro_chrome(tab) -> None:
             except Exception:
                 pass
             try:
-                pl.setSpacing(10)
+                pl.setSpacing(0)
+                pl.setContentsMargins(0, 0, 0, 0)
             except Exception:
                 pass
             chips.show()
@@ -1783,14 +1981,22 @@ def apply_checkout_pro_chrome(tab) -> None:
         search.setPlaceholderText('Search or scan…')
         search.setToolTip('Search or scan barcode, product name or SKU')
     if _alive(layout_combo):
-        layout_combo.setFixedWidth(150)
+        layout_combo.setFixedWidth(168)
         layout_combo.setToolTip(
             'Checkout layout — Retail Classic / Product Explorer / Checkout Pro.\n'
             'Also available in Settings → Jump: Checkout')
+    biz = getattr(tab, '_business_day_bar', None)
+    if _alive(biz) and hasattr(biz, 'set_tight'):
+        biz.set_tight(True)
+    if _alive(search_bar) and hasattr(search_bar, 'set_single_row') and not _alive(getattr(tab, '_catalog_bar', None)):
+        search_bar.set_single_row(True)
+    bar = getattr(tab, '_catalog_bar', None)
+    if _alive(bar) and hasattr(bar, 'relayout'):
+        bar.relayout(force=True)
     search_row_lay = search_bar.layout() if _alive(search_bar) else None
     if search_row_lay is not None:
-        search_row_lay.setContentsMargins(12, 10, 12, 10)
-        search_row_lay.setSpacing(8)
+        search_row_lay.setContentsMargins(4, 0, 4, 0)
+        search_row_lay.setSpacing(6)
 
     # Larger cards / fill scroll
     grid = getattr(tab, '_prod_grid', None)
@@ -1807,7 +2013,9 @@ def apply_checkout_pro_chrome(tab) -> None:
         cnt.hide()
     rev = getattr(tab, '_cart_max_btn', None)
     if _alive(rev):
-        rev.hide()
+        review = bool(getattr(tab, '_cart_maximized', False))
+        rev.setText('Back to products' if review else 'View Cart')
+        rev.show()
 
     clist = getattr(tab, '_cart_list', None)
     if _alive(clist):
@@ -2222,6 +2430,12 @@ def _ensure_body_pro_sections(tab, bl):
         except Exception:
             pass
         pcl.insertWidget(1, cust)
+        try:
+            cust.setAttribute(Qt.WA_DontShowOnScreen, False)
+            cust.setMinimumHeight(36)
+            cust.show()
+        except Exception:
+            pass
     if _alive(row) and not getattr(tab, '_totals_pinned', False):
         if row.parent() is not pay_card:
             pcl.addWidget(row)
@@ -2240,6 +2454,15 @@ def _ensure_body_pro_sections(tab, bl):
 
     if not _in_body(pay_card):
         bl.insertWidget(0, pay_card)
+    try:
+        # The card is created off-screen so construction does not flash a window.
+        # Leave that flag set and the customer chip never appears on the till.
+        pay_card.setAttribute(Qt.WA_DontShowOnScreen, False)
+        pay_card.show()
+        if _alive(cust):
+            cust.show()
+    except Exception:
+        pass
 
     # Payment Method (header + tiles) stays in the body — immediately under Checkout.
     pay_seg = getattr(tab, '_pay_seg', None)
@@ -2332,17 +2555,26 @@ def _ensure_body_pro_sections(tab, bl):
 def restore_shared_chrome(tab) -> None:
     """Undo Checkout Pro–specific chrome when switching to other layouts."""
     chips = getattr(tab, '_cat_chips', None)
-    if _alive(chips):
+    if _alive(chips) and not _alive(getattr(tab, '_catalog_bar', None)):
         chips.hide()
         _stash(tab, chips)
 
     cat = getattr(tab, '_cat', None)
-    if _alive(cat):
+    if _alive(cat) and not _alive(getattr(tab, '_catalog_bar', None)):
         cat.show()
+    search_bar = getattr(tab, '_search_bar', None)
+    if _alive(search_bar) and hasattr(search_bar, 'set_single_row') and not _alive(getattr(tab, '_catalog_bar', None)):
+        search_bar.set_single_row(False)
+    biz = getattr(tab, '_business_day_bar', None)
+    if _alive(biz) and hasattr(biz, 'set_tight') and not getattr(biz, '_inline', False):
+        biz.set_tight(False)
     for name in ('_focus_btn', '_refresh_btn'):
         w = getattr(tab, name, None)
         if _alive(w):
             w.show()
+    bar = getattr(tab, '_catalog_bar', None)
+    if _alive(bar) and hasattr(bar, 'relayout'):
+        bar.relayout(force=True)
 
     search = getattr(tab, '_search', None)
     if _alive(search) and hasattr(search, 'set_pro_icons'):
@@ -2436,6 +2668,15 @@ def restore_shared_chrome(tab) -> None:
 
     pay_card = getattr(tab, '_pro_pay_card', None)
     if _alive(pay_card):
+        cust = getattr(tab, '_cust_card', None)
+        if bl is not None and _alive(cust):
+            try:
+                cust.setAttribute(Qt.WA_DontShowOnScreen, False)
+            except Exception:
+                pass
+            bl.insertWidget(0, cust)
+            cust.setMinimumHeight(36)
+            cust.show()
         pay_card.hide()
         _stash(tab, pay_card)
 

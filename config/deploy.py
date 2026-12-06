@@ -89,7 +89,7 @@ def verify_cloudflare_token() -> tuple[bool, str]:
 def shop_settings_defaults() -> dict:
     """Inserted into system_settings for new installs (INSERT OR IGNORE)."""
     return {
-        'shop_name': 'My Shop',
+        'shop_name': '',
         'shop_address': '',
         'shop_phone': '',
         'shop_email': '',
@@ -100,6 +100,15 @@ def shop_settings_defaults() -> dict:
         'sync_interval': '30',
         'printer_name': '',
         'printer_port': 'USB',
+        'printer_connection': 'USB',
+        'printer_host': '',
+        'paper_size': '80',
+        'document_policy': 'C',
+        'print_customer_copy': '1',
+        'print_duplicate_copy': '0',
+        'show_document_preview': '0',
+        'allow_cashier_doc_override': '0',
+        'allow_reprint': '1',
         'auto_print': '1',
         'auto_report_daily': '1',
         'auto_report_weekly': '0',

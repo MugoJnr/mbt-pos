@@ -11,7 +11,7 @@ from desktop.utils.pos_components import (
     ProductCard, ProductGrid, PaymentSegment, SummaryCard,
     CustomerCard, CartList, PosSearchBar,
     safe_price as _safe_price,
-    fmt_stock_short as _fmt_stock_short, round_qty, refresh_pos_components,
+    fmt_stock_short as _fmt_stock_short, qty_step_for_unit, round_qty, refresh_pos_components,
 )
 from desktop.utils.option_lists import POS_PAYMENT_METHODS
 from desktop.utils.select_controls import Select
@@ -106,6 +106,8 @@ class SalesTab(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         build_shared_panels(self)
+        from desktop.pos.mpesa_prompt import wire_mpesa_prompt
+        wire_mpesa_prompt(self)
 
         self._shell = QWidget()
         self._shell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -114,6 +116,10 @@ class SalesTab(QWidget):
         layout_id = DEFAULT_CHECKOUT_LAYOUT
         try:
             cfg = self.api.get_settings() or {}
+            from desktop.utils.pos_components import set_pos_qty_step
+            from desktop.utils.wheel_scroll import apply_saved_interval
+            set_pos_qty_step(cfg.get('wheel_pos_qty') or 0.25)
+            apply_saved_interval(self.api)
             layout_id = normalize_layout_id(cfg.get(CHECKOUT_LAYOUT_KEY))
         except Exception:
             layout_id = DEFAULT_CHECKOUT_LAYOUT
@@ -121,6 +127,60 @@ class SalesTab(QWidget):
         apply_layout_shell(self, layout_id)
         self._sync_layout_combo(layout_id)
         self._update_hold_buttons()
+
+    def _open_backdate_requests(self):
+        from desktop.tabs.backdate_dialog import BackdateDialog
+        BackdateDialog(self.api, self.user, self).exec_()
+
+    def _request_price_correction(self):
+        from PyQt5.QtWidgets import QDialog, QFormLayout, QComboBox, QLineEdit, QDialogButtonBox
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Request a discount or price correction')
+        form = QFormLayout(dlg)
+        kind = QComboBox()
+        kind.addItem('Price correction', 'price_override')
+        kind.addItem('Discount', 'large_discount')
+        product = QLineEdit()
+        product.setPlaceholderText('Product or receipt')
+        amount = QLineEdit()
+        amount.setPlaceholderText('Amount')
+        reason = QLineEdit()
+        reason.setPlaceholderText('Why this should change')
+        form.addRow('Request', kind)
+        form.addRow('About', product)
+        form.addRow('Amount', amount)
+        form.addRow('Reason', reason)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText('Submit request')
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        result = self.api.request_sale_correction({
+            'type': kind.currentData(),
+            'product_name': product.text().strip(),
+            'title': product.text().strip(),
+            'amount': amount.text().strip(),
+            'reason': reason.text().strip(),
+        })
+        if result.get('success'):
+            QMessageBox.information(self, 'Request sent', result.get('message') or 'Waiting for approval.')
+            return
+        QMessageBox.warning(self, 'Request not sent', result.get('error') or 'The request was not saved.')
+
+    def _open_requests_centre(self, kind=''):
+        from desktop.tabs.requests_centre_dialog import RequestsCentreDialog
+        RequestsCentreDialog(self.api, self.user, self, initial_type=kind or '').exec_()
+
+    def _open_debt(self):
+        widget = self
+        while widget is not None:
+            goto = getattr(widget, '_goto', None)
+            if callable(goto):
+                goto('debt')
+                return
+            widget = widget.parent()
 
     def _sync_layout_combo(self, layout_id: str):
         """Keep POS Layout combo aligned without re-firing change handlers."""
@@ -374,10 +434,10 @@ class SalesTab(QWidget):
 
         btn = getattr(self, '_cart_max_btn', None)
         if btn is not None:
-            btn.setText('Restore' if enabled else 'Review')
+            btn.setText('Back to products' if enabled else 'View Cart')
             btn.setToolTip(
-                'Return to product picker' if enabled else
-                'Enlarge the cart to review and edit many items. Esc or Restore to add products again.')
+                'Return to the product list. The sale stays as it is.' if enabled else
+                'Open a larger cart so you can check and edit a long sale.')
             # Pro chrome hides Review in the header; show it while maximized so
             # cashiers can Restore without hunting the quick-actions pad.
             if layout_id == 'checkout_pro':
@@ -387,11 +447,7 @@ class SalesTab(QWidget):
                     if cnt is not None:
                         n = len(getattr(self, 'cart', []) or [])
                         cnt.setText(f'{n} item{"s" if n != 1 else ""}')
-                        cnt.setVisible(bool(enabled))
-                    if not enabled:
-                        btn.hide()
-                        if cnt is not None:
-                            cnt.hide()
+                        cnt.setVisible(True)
                 except Exception:
                     pass
 
@@ -501,6 +557,16 @@ class SalesTab(QWidget):
         # First open or stale: load after this event so shell paints first
         QTimer.singleShot(0, lambda: self.refresh(defer_grid=True))
 
+    def hideEvent(self, event):
+        """Drop the catalog cache when the till is left.
+
+        A sale on this screen updates its own cards. Stock changed on the
+        dashboard, or on another screen, must show when the cashier comes back
+        instead of waiting out the short cache.
+        """
+        super().hideEvent(event)
+        self.invalidate_catalog()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         try:
@@ -571,7 +637,28 @@ class SalesTab(QWidget):
         info = self._compute_rounding()
         return round(float(info.get('amount_due', max(0.0, self._total - float(self._credit_to_apply or 0)))), 2)
 
+    def _using_tender_lines(self) -> bool:
+        board = getattr(self, '_tender_lines', None)
+        if board is None:
+            return False
+        method = self._pay.currentText() if hasattr(self, '_pay') else ''
+        return method == 'Mixed'
+
+    def _on_tender_lines_changed(self):
+        if not self._using_tender_lines():
+            return
+        self._update_rounding_ui()
+        self._calc_change()
+        self._sync_split_mpesa_ui()
+
     def _elec_portion(self) -> float:
+        if self._using_tender_lines():
+            from desktop.utils.payment_tenders import is_credit_method
+            return round(sum(
+                row['amount'] for row in self._tender_lines.rows()
+                if str(row.get('method') or '').lower() != 'cash'
+                and not is_credit_method(row.get('method') or '')
+            ), 2)
         if not hasattr(self, '_elec_paid'):
             return 0.0
         return round(float(self._elec_paid.value() or 0), 2)
@@ -603,6 +690,17 @@ class SalesTab(QWidget):
     def _tendered_now(self, method=None) -> tuple:
         """Cash + electronic collected at till (excludes leftover debt)."""
         method = method or (self._pay.currentText() if hasattr(self, '_pay') else 'Cash')
+        if self._using_tender_lines():
+            cash = elec = 0.0
+            from desktop.utils.payment_tenders import is_credit_method
+            for row in self._tender_lines.rows():
+                name = str(row.get('method') or '')
+                amount = round(float(row.get('amount') or 0), 2)
+                if name.lower() == 'cash':
+                    cash += amount
+                elif not is_credit_method(name):
+                    elec += amount
+            return round(cash, 2), round(elec, 2), round(cash + elec, 2)
         cash = float(self._paid.value() or 0) if hasattr(self, '_paid') else 0.0
         elec = self._elec_portion() if self._is_split_method(method) else 0.0
         if elec < 0.009:
@@ -649,6 +747,8 @@ class SalesTab(QWidget):
 
     def _maybe_autofill_split_remainder(self) -> bool:
         """When Mixed and cash is typed, fill electronic with the unpaid remainder."""
+        if self._using_tender_lines():
+            return False
         if not hasattr(self, '_elec_paid'):
             return False
         method = self._pay.currentText() if hasattr(self, '_pay') else 'Cash'
@@ -671,28 +771,36 @@ class SalesTab(QWidget):
 
     def _sync_split_mpesa_ui(self):
         method = self._pay.currentText() if hasattr(self, '_pay') else 'Cash'
-        if method == 'M-Pesa':
-            return
-        show = method == 'Mixed' and self._elec_method_name() == 'M-Pesa'
+        show = method == 'M-Pesa'
+        if not show and method == 'Mixed':
+            if self._using_tender_lines():
+                from backend.mpesa_service import _is_mpesa
+                show = any(
+                    _is_mpesa(str(row.get('method') or ''))
+                    for row in self._tender_lines.rows()
+                )
+            else:
+                show = self._elec_method_name() == 'M-Pesa'
         if hasattr(self, '_mpesa_frame'):
             try:
                 self._mpesa_frame.setVisible(show)
             except RuntimeError:
                 pass
-        if show:
-            cfg = self._cfg()
-            till = cfg.get('mpesa_till', '').strip()
-            pb = cfg.get('mpesa_paybill', '').strip()
-            biz = cfg.get('mpesa_business_name', '') or cfg.get('shop_name', 'Shop')
-            parts = [biz]
-            if till:
-                parts.append(f'Till: {till}')
-            if pb:
-                parts.append(f'Paybill: {pb}')
-            if not till and not pb:
-                parts.append('Set Till/Paybill in Settings → M-Pesa')
-            if hasattr(self, '_mpesa_info'):
-                self._mpesa_info.setText(' · '.join(parts))
+        if not show:
+            return
+        cfg = self._cfg()
+        till = cfg.get('mpesa_till', '').strip()
+        pb = cfg.get('mpesa_paybill', '').strip()
+        biz = cfg.get('mpesa_business_name', '') or cfg.get('shop_name', 'Shop')
+        parts = [biz]
+        if till:
+            parts.append(f'Till: {till}')
+        if pb:
+            parts.append(f'Paybill: {pb}')
+        if not till and not pb:
+            parts.append('Set Till/Paybill in Settings → M-Pesa')
+        if hasattr(self, '_mpesa_info'):
+            self._mpesa_info.setText(' · '.join(parts))
 
     def _on_elec_paid_changed(self, *_args):
         if not getattr(self, '_elec_programmatic', False):
@@ -924,9 +1032,14 @@ class SalesTab(QWidget):
                         self._split_hdr.setText('Split Pay — remainder on account')
                     else:
                         self._split_summary.setText(
-                            f'Type cash paid (e.g. 500). Remaining due is {em}. '
-                            'Or type the electronic amount first — cash fills the rest.')
-                        self._split_hdr.setText('Split Pay — cash + electronic')
+                            'Add a payment for each method. Remaining updates as you type.')
+                        self._split_hdr.setText('Split Pay')
+                if hasattr(self, '_tender_lines'):
+                    credit_left = self._tender_lines.remainder_on_credit()
+                    self._tender_lines.set_due(self._amount_due(), self._currency)
+                    self._split_hdr.setText(
+                        'Split Pay — remainder on account' if credit_left else 'Split Pay')
+                    self._split_summary.setText(self._tender_lines.summary(self._currency))
                 self._sync_split_mpesa_ui()
 
 
@@ -1160,8 +1273,20 @@ class SalesTab(QWidget):
                 self._maybe_autofill_cash_paid(focus=False)
                 if method == 'Mixed':
                     self._sync_split_mpesa_ui()
+        if hasattr(self, '_tender_lines') and method == 'Mixed':
+            self._set_cash_paid_ui_visible(False)
+            self._tender_lines.set_due(self._amount_due(), getattr(self, '_currency', 'KES'))
+        self._sync_new_customer_section(method)
         self._update_rounding_ui()
         self._calc_change()
+
+    def _sync_new_customer_section(self, method: str = ''):
+        card = getattr(self, '_cust_card', None)
+        if card is None or not hasattr(card, 'show_new_customer_section'):
+            return
+        method = method or (self._pay.currentText() if hasattr(self, '_pay') else '')
+        show = method in ('Credit Sale', 'Credit Account', 'Part Payment') or self._is_part_sale()
+        card.show_new_customer_section(show)
 
     def refresh(self, force: bool = False, defer_grid: bool = False):
         """Reload catalog from DB and repaint the product grid.
@@ -1197,41 +1322,26 @@ class SalesTab(QWidget):
                 self._on_customer_changed()
         except Exception:
             pass
-        cats = sorted({p.get('category') or 'General' for p in self.products})
-        # Prefer managed category list when available; drop supplier-tag noise
-        try:
-            from desktop.utils.display_category import (
-                looks_like_supplier_tag, display_category,
-            )
-            cleaned = set()
-            for p in self.products:
-                lab, _ = display_category(p.get('category') or '', p.get('name') or '')
-                if lab and lab != 'Uncategorized':
-                    cleaned.add(lab)
-                elif p.get('category') and not looks_like_supplier_tag(p.get('category') or ''):
-                    cleaned.add(p.get('category'))
-            if cleaned:
-                cats = sorted(cleaned)
+        cats = set()
+        has_blank = False
+        for p in self.products:
+            raw = (p.get('category') or '').strip()
+            if raw:
+                cats.add(raw)
             else:
-                cats = [c for c in cats if not looks_like_supplier_tag(c)]
-        except Exception:
-            pass
+                has_blank = True
         try:
             managed = [c.get('name') for c in (self.api.get_categories() or []) if c.get('name')]
-            if managed:
-                try:
-                    from desktop.utils.display_category import looks_like_supplier_tag as _slt
-                    managed = [c for c in managed if not _slt(c)]
-                except Exception:
-                    pass
-                cats = sorted(set(cats) | set(managed))
+            cats.update(name for name in managed if (name or '').strip())
         except Exception:
             pass
-        self._rebuild_category_combo(cats)
+        labels = sorted(cats, key=str.casefold)
+        if has_blank:
+            labels.append('Uncategorised')
+        self._rebuild_category_combo(labels)
         try:
-            if getattr(self, '_checkout_layout', '') == 'checkout_pro':
-                from desktop.pos.checkout_pro_chrome import sync_category_chips
-                sync_category_chips(self)
+            from desktop.pos.checkout_pro_chrome import sync_category_chips
+            sync_category_chips(self)
         except Exception:
             pass
         self._catalog_loaded = True
@@ -1351,13 +1461,19 @@ class SalesTab(QWidget):
             def _cat_match(p):
                 if cat in ('All Categories', 'All', ''):
                     return True
-                lab, _ = _dcat(p.get('category') or '', p.get('name') or '')
-                raw = (p.get('category') or 'General')
-                return lab == cat or raw == cat
+                raw = (p.get('category') or '').strip()
+                if cat == 'Uncategorised':
+                    return not raw
+                lab, _ = _dcat(raw, p.get('name') or '')
+                return raw == cat or lab == cat
         except Exception:
             def _cat_match(p):
-                return (cat in ('All Categories', 'All', '')
-                        or (p.get('category') or 'General') == cat)
+                raw = (p.get('category') or '').strip()
+                if cat in ('All Categories', 'All', ''):
+                    return True
+                if cat == 'Uncategorised':
+                    return not raw
+                return raw == cat
 
         filtered = filter_pos_products(
             self.products, q, category=cat, cat_match=_cat_match,
@@ -1416,26 +1532,44 @@ class SalesTab(QWidget):
             self._prod_grid.retint()
         refresh_pos_components(self)
 
+    def _catalog_inner_width(self) -> int:
+        """Width the product cards can actually occupy, margins excluded."""
+        grid = getattr(self, '_prod_grid', None)
+        extra = 36
+        if grid is not None:
+            try:
+                m = grid._grid.contentsMargins()
+                extra = int(m.left() + m.right())
+            except Exception:
+                extra = 36
+        scroll = getattr(self, '_prod_scroll', None)
+        vp = 0
+        if scroll is not None and scroll.viewport() is not None:
+            try:
+                vp = int(scroll.viewport().width() or 0)
+            except Exception:
+                vp = 0
+        left = getattr(self, '_product_panel', None) or getattr(self, '_left_panel', None)
+        pane = 0
+        if left is not None:
+            try:
+                pane = int(left.width() or 0)
+            except Exception:
+                pane = 0
+        base = vp if vp > 80 else pane
+        if base <= 80:
+            return 760
+        return max(120, base - extra)
+
     def _product_columns(self) -> int:
         layout_id = getattr(self, '_checkout_layout', 'product_explorer')
+        available = self._catalog_inner_width()
         if layout_id == 'checkout_pro':
             # Measured, not assumed: a hardcoded 2 clipped the right-hand card
             # whenever the Pro product column was under ~560px.
-            try:
-                left = getattr(self, '_product_panel', None) or self._left_panel
-                available = int(left.width()) - 48
-            except Exception:
-                available = 380
             if hasattr(self, '_prod_grid'):
                 return self._prod_grid.columns_for_width(available)
             return 1
-        try:
-            left = getattr(self, '_product_panel', None) or self._left_panel
-            # Measured, never floored: the catalog column is drag-resizable now,
-            # so a minimum of 640 would clip cards once it is narrowed.
-            available = max(160, left.width() - 48)
-        except Exception:
-            available = 760
         if layout_id == 'retail_classic':
             # Prefer denser list feel on supermarket layout
             if hasattr(self, '_prod_grid'):
@@ -1444,7 +1578,7 @@ class SalesTab(QWidget):
             return self._prod_grid.columns_for_width(available)
         card_w = 214 if self._is_light else 206
         gap = 14
-        cols = max(2, int((available + gap) // (card_w + gap)))
+        cols = max(1, int((available + gap) // (card_w + gap)))
         return min(4, cols)
 
     def _prod_btn(self, p):
@@ -1561,25 +1695,14 @@ class SalesTab(QWidget):
                 _sfx('low_stock')
         except (TypeError, ValueError):
             pass
-        for idx, item in enumerate(self.cart):
-            if item['product_id'] == p['id']:
-                item['quantity'] = round(item['quantity'] + 1.0, 2)
-                self._apply_line_total(item)
-                self._cart_select_idx = idx
-                self._refresh_cart()
-                return
-        self.cart.append({
-            'product_id':   p['id'],
-            'product_name': p.get('name', ''),
-            'sku':          p.get('sku', '') or '',
-            'category':     p.get('category') or 'General',
-            'quantity':     1.0,
-            'unit_price':   p.get('price', 0),
-            'discount':     0.0,
-            'total':        p.get('price', 0),
-        })
-        self._cart_select_idx = len(self.cart) - 1
-        self._refresh_cart()
+        current = round(sum(
+            float(item.get('quantity') or 0)
+            for item in self.cart
+            if item.get('product_id') == p['id'] and not item.get('fifo_override')
+        ), 4)
+        step = qty_step_for_unit(p.get('unit'), decimal_qty=p.get('allow_decimal_qty'))
+        quantity = 1.0 if current <= 0 else round(current + step, 4)
+        self._replace_product_lines(p, quantity)
 
     def _cart_fg(self):
         """High-contrast cart text — never inherit a stale light-mode dark fg on dark bg."""
@@ -1743,6 +1866,197 @@ class SalesTab(QWidget):
         """Open business-day sales browser for the selected (or today) date."""
         self._open_business_day_sales()
 
+    def begin_backdated_sale(self):
+        """Stash the live cart and open a past-day sale in the normal cart.
+
+        An admin or manager records that day directly. A cashier is asked for a
+        reason and the sale stays a request until someone else approves it.
+        """
+        from datetime import timedelta
+        from PyQt5.QtWidgets import QInputDialog
+        from desktop.utils.date_controls import apply_shop_day_edit, pick_shop_day_dialog
+        from desktop.utils.quiet_ui import soft_warn
+        from desktop.utils.security import can_set_business_day
+        from desktop.utils.shop_time import shop_today
+        direct = can_set_business_day(self.user)
+        yesterday = shop_today() - timedelta(days=1)
+        day = pick_shop_day_dialog(
+            self,
+            yesterday,
+            title='Business date' if direct else 'Business date for this request',
+            max_date=yesterday,
+        )
+        if day is None:
+            return
+        reason = ''
+        if not direct:
+            from desktop.utils.option_lists import BACKDATE_REASONS
+            from desktop.utils.select_controls import prompt_reason
+            reason = prompt_reason(
+                self,
+                title='Backdating request',
+                prompt='Why is this sale for an earlier day? Choose a reason. Stock and money stay unchanged until it is approved.',
+                reasons=BACKDATE_REASONS,
+            )
+            if not reason or len(reason.strip()) < 3 or reason.strip() == 'Other':
+                soft_warn(self, 'A backdated sale needs a reason before the cart opens.')
+                return
+            reason = reason.strip()
+        self._stashed_cart = [dict(item) for item in (self.cart or [])]
+        self._clear()
+        self._backdate_request_mode = not direct
+        self._backdate_reason = reason
+        self._business_day = day
+        editor = getattr(self, '_biz_date', None)
+        if editor is not None:
+            self._business_day = apply_shop_day_edit(editor, day, today=shop_today(), block_signals=False)
+        self._sync_business_day_warn()
+
+    def _exit_backdate_mode(self, restore=True):
+        stash = [dict(item) for item in (getattr(self, '_stashed_cart', None) or [])]
+        self._backdate_request_mode = False
+        self._backdate_reason = ''
+        self._stashed_cart = None
+        self._reset_business_day_today()
+        # Always replace the request lines. An empty stash means the till
+        # had no cart before the request, so Complete Sale must not still
+        # be holding the lines that were just sent for approval.
+        if restore:
+            self.cart = stash
+            self._refresh_cart()
+
+    def _submit_cashier_backdate(self, sale_payload: dict, cust_id) -> bool:
+        """A past date, or an explicit request, is saved for approval instead of posted."""
+        from datetime import date as date_cls
+        from desktop.utils.quiet_ui import info_toast, soft_warn
+        from desktop.utils.security import can_set_business_day, has_permission
+        from desktop.utils.shop_time import shop_today
+        day = getattr(self, '_business_day', None)
+        if not isinstance(day, date_cls):
+            try:
+                day = date_cls(day.year(), day.month(), day.day())
+            except Exception:
+                return False
+        forced = bool(getattr(self, '_backdate_request_mode', False))
+        if day >= shop_today():
+            if forced:
+                soft_warn(self, 'Choose a past business date before sending this request.')
+                return True
+            return False
+        if not forced and can_set_business_day(self.user):
+            return False
+        if not has_permission(self.user, 'sales.request_backdate'):
+            soft_warn(self, 'This till records sales for today.')
+            return True
+        if getattr(self, '_backdate_busy', False):
+            return True
+        reason = (getattr(self, '_backdate_reason', '') or '').strip()
+        if len(reason) < 3 or reason == 'Other':
+            from desktop.utils.option_lists import BACKDATE_REASONS
+            from desktop.utils.select_controls import prompt_reason
+            typed = prompt_reason(
+                self,
+                title='Backdating request',
+                prompt='Choose why this sale is for an earlier day. A listed reason is enough. For Other, write what happened.',
+                reasons=BACKDATE_REASONS,
+            )
+            typed = (typed or '').strip()
+            if len(typed) < 3 or typed == 'Other':
+                soft_warn(self, 'The sale was not recorded. Choose a reason, or write one after Other.')
+                return True
+            reason = typed
+            self._backdate_reason = reason
+        method = str(sale_payload.get('payment_method') or 'Cash')
+        label = {
+            'part payment': 'Part Payment',
+            'credit sale': 'Credit Sale',
+            'mixed': 'Mixed',
+            'cash': 'Cash',
+            'm-pesa': 'M-Pesa',
+        }.get(method.lower(), method)
+        body = {
+            'business_date': self._business_day_iso(),
+            'reason': reason,
+            'sales': [{
+                'customer_id': cust_id,
+                'payment_method': label,
+                'amount_paid': sale_payload.get('amount_paid') or 0,
+                'cash_paid': sale_payload.get('cash_paid') or 0,
+                'electronic_paid': sale_payload.get('electronic_paid') or 0,
+                'mpesa_ref': sale_payload.get('mpesa_ref') or '',
+                'notes': sale_payload.get('notes') or '',
+                'lines': [{
+                    'product_id': item.get('product_id'),
+                    'product_name': item.get('product_name'),
+                    'quantity': item.get('quantity'),
+                    'unit_price': item.get('unit_price'),
+                    'discount': item.get('discount') or 0,
+                } for item in self.cart],
+            }],
+        }
+        from PyQt5.QtWidgets import QMessageBox
+        preview = [
+            f"Business date {body['business_date']}",
+            f"Reason: {reason}",
+            f"Payment: {label}",
+            f"Amount: {float(sale_payload.get('total') or sale_payload.get('amount_paid') or 0):,.2f}",
+        ]
+        for item in body['sales'][0]['lines']:
+            preview.append(
+                f"{item.get('product_name') or 'Product'}  "
+                f"{item.get('quantity')} × {float(item.get('unit_price') or 0):,.2f}"
+            )
+        from backend.dated_actions import warning_for
+        preview.append(warning_for(body['business_date']))
+        preview.append('This does not record the sale until an administrator approves it.')
+        box = QMessageBox(self)
+        box.setWindowTitle('Review backdated sale')
+        box.setText('\n'.join(preview))
+        submit_btn = box.addButton('Submit for approval', QMessageBox.AcceptRole)
+        draft_btn = box.addButton('Save draft', QMessageBox.ActionRole)
+        back_btn = box.addButton('Back to cart', QMessageBox.RejectRole)
+        for btn in (submit_btn, draft_btn, back_btn):
+            btn.setMinimumWidth(168)
+        box.setMinimumWidth(520)
+        box.exec_()
+        chosen = box.clickedButton()
+        if chosen not in (submit_btn, draft_btn):
+            return True
+        self._backdate_busy = True
+        try:
+            created = self.api.create_backdate_request(body) or {}
+            if created.get('error') or not created.get('id'):
+                soft_warn(self, created.get('error') or 'The request was not saved.')
+                return True
+            if chosen is submit_btn:
+                submitted = self.api.submit_backdate_request(created['id'], created.get('version')) or {}
+                if submitted.get('error'):
+                    soft_warn(self, submitted.get('error') or 'The request was saved but not submitted.')
+                    return True
+                created = submitted
+                info_toast(
+                    self,
+                    f"Request {created.get('reference')} is pending approval. The sale was not recorded.",
+                    tone='ok',
+                    ms=4500,
+                )
+            else:
+                info_toast(
+                    self,
+                    f"Draft {created.get('reference')} was saved. It is not a sale.",
+                    tone='ok',
+                    ms=4500,
+                )
+            if forced:
+                self._exit_backdate_mode(restore=True)
+            else:
+                self._reset_business_day_today()
+                self._clear()
+            self._open_backdate_requests()
+        finally:
+            self._backdate_busy = False
+        return True
+
     def _business_day_iso(self) -> str:
         from desktop.utils.shop_time import business_day_iso
         return business_day_iso(getattr(self, '_business_day', None))
@@ -1754,6 +2068,9 @@ class SalesTab(QWidget):
         from desktop.utils.shop_time import shop_today
         from desktop.utils.date_controls import apply_shop_day_edit
         today = shop_today()
+        if getattr(self, '_backdate_request_mode', False):
+            self._sync_business_day_warn()
+            return
         ed = getattr(self, '_biz_date', None)
         cur = getattr(self, '_business_day', today)
         if not isinstance(cur, date_cls):
@@ -1770,7 +2087,10 @@ class SalesTab(QWidget):
             # Max was frozen before calendar/clock moved forward → prior "today" pin
             if old_max_d < today and (not can_set_business_day(self.user) or cur >= old_max_d):
                 cur = today
-        if not can_set_business_day(self.user) or cur > today:
+        from desktop.utils.security import has_permission
+        can_keep_past = can_set_business_day(self.user) or has_permission(
+            self.user, 'sales.request_backdate')
+        if not can_keep_past or cur > today:
             cur = today
         self._business_day = cur
         if ed is not None:
@@ -1781,12 +2101,50 @@ class SalesTab(QWidget):
         warn = getattr(self, '_biz_warn', None)
         if warn is None:
             return
-        from desktop.utils.shop_time import shop_today
+        from desktop.utils.shop_time import sale_day_caption, shop_today
+        from desktop.utils.theme import C
         day = getattr(self, '_business_day', shop_today())
-        if day != shop_today():
-            warn.setText(f'Recording sales for {day.isoformat()} (not today)')
-        else:
+        text, tone = sale_day_caption(day)
+        if getattr(self, '_backdate_request_mode', False):
+            reason = getattr(self, '_backdate_reason', '') or ''
+            warn.setText(
+                f'{text}. Request only — {reason}. '
+                'Complete Sale asks you to review it. Back to today cancels and restores the previous cart.'
+            )
+            warn.setStyleSheet(
+                f"color:{C.get('err', '#DC2626')};font-size:12px;font-weight:800;"
+                f"background:transparent;"
+            )
+            self._refresh_business_day_bar()
+            return
+        if tone == 'today':
             warn.setText('')
+        else:
+            from desktop.utils.security import can_set_business_day
+            if not can_set_business_day(self.user):
+                text = f'{text}. Approval is required before this sale is recorded.'
+            warn.setText(text)
+            warn.setStyleSheet(
+                f"color:{C.get('err', '#DC2626')};font-size:12px;font-weight:800;"
+                f"background:transparent;"
+            )
+        self._refresh_business_day_bar()
+
+    def _refresh_business_day_bar(self):
+        bar = getattr(self, '_business_day_bar', None)
+        if bar is None or getattr(bar, '_applying', False):
+            return
+        request = getattr(bar, '_request_layout', None)
+        if request:
+            request()
+            return
+        try:
+            bar._apply_layout(force=True)
+        except Exception:
+            pass
+        catalog = getattr(self, '_catalog_bar', None)
+        if catalog is not None and hasattr(catalog, 'relayout'):
+            catalog.relayout(force=True)
 
     def _on_business_day_changed(self, qdate):
         from desktop.utils.security import can_set_business_day
@@ -1795,7 +2153,8 @@ class SalesTab(QWidget):
         from datetime import date as date_cls
         today = shop_today()
         ed = getattr(self, '_biz_date', None)
-        if not can_set_business_day(self.user):
+        from desktop.utils.security import has_permission
+        if not can_set_business_day(self.user) and not has_permission(self.user, 'sales.request_backdate'):
             self._business_day = today
             if ed is not None:
                 apply_shop_day_edit(ed, today, today=today)
@@ -1827,53 +2186,77 @@ class SalesTab(QWidget):
                 pass
 
     def _reset_business_day_today(self):
+        from desktop.utils.quiet_ui import info_toast
         from desktop.utils.shop_time import shop_today
         from desktop.utils.date_controls import apply_shop_day_edit
+        if getattr(self, '_backdate_request_mode', False):
+            self._exit_backdate_mode(restore=True)
+            info_toast(self, 'Backdated sale cancelled. The previous cart is restored.', tone='ok')
+            return
         today = shop_today()
         ed = getattr(self, '_biz_date', None)
         self._business_day = today
         if ed is not None:
-            # Must raise maximumDate before setDate or Qt keeps the old year
-            self._business_day = apply_shop_day_edit(ed, today, today=today)
+            # Must raise maximumDate before setDate or Qt keeps the old year.
+            # Leave signals on so the button caption follows the date. The
+            # hidden edit used to update while the button stayed on the old day.
+            self._business_day = apply_shop_day_edit(
+                ed, today, today=today, block_signals=False)
+        bar = getattr(self, '_business_day_bar', None)
+        picker = getattr(bar, '_picker', None) if bar is not None else None
+        if picker is not None:
+            picker._sync_label()
         self._sync_business_day_warn()
 
     def _open_business_day_sales(self):
-        from desktop.dialogs.business_day_dialog import (
-            open_business_day_sales, BusinessDaySalesDialog,
-        )
-        mode, items, sale_id = open_business_day_sales(
+        from desktop.dialogs.business_day_dialog import open_business_day_sales
+
+        def _on_lines(items, meta):
+            self._apply_copied_sale_lines(
+                items,
+                source_sale_id=(meta or {}).get('sale_id'),
+                copy_day=bool((meta or {}).get('copy_day')),
+                replace=bool((meta or {}).get('replace')),
+                customer_id=(meta or {}).get('customer_id'),
+                receipt=(meta or {}).get('receipt') or '',
+            )
+
+        open_business_day_sales(
             self.api, self,
             day=self._business_day_iso(),
             currency=getattr(self, '_currency', 'KES'),
             user=self.user,
+            on_lines=_on_lines,
         )
-        if mode in (
-            BusinessDaySalesDialog.RESULT_COPY,
-            BusinessDaySalesDialog.RESULT_COPY_DAY,
-        ) and items:
-            self._apply_copied_sale_lines(
-                items,
-                source_sale_id=sale_id,
-                copy_day=(mode == BusinessDaySalesDialog.RESULT_COPY_DAY),
-            )
 
-    def _apply_copied_sale_lines(self, items, *, source_sale_id=None, copy_day=False):
-        """Load copied line items into cart; confirm if cart not empty."""
-        import copy
-        from PyQt5.QtWidgets import QMessageBox
-        if self.cart:
-            r = QMessageBox.question(
-                self, 'Replace Cart?',
-                'Current cart is not empty. Replace it with the copied sale lines?',
-                QMessageBox.Yes | QMessageBox.No)
-            if r != QMessageBox.Yes:
-                return
-        self.cart = copy.deepcopy(items)
+    def _apply_copied_sale_lines(
+        self, items, *, source_sale_id=None, copy_day=False,
+        replace=False, customer_id=None, receipt='',
+    ):
+        """Load copied lines into the cart. A later copy is added, not wiped."""
+        from desktop.utils.copy_sale import copied_cart_lines, place_copied_lines
+        products = {}
+        for product in self.products or []:
+            try:
+                products[int(product.get('id') or 0)] = product
+            except (TypeError, ValueError):
+                continue
+        lines = copied_cart_lines(items, products)
+        if not lines:
+            return
+        was_empty = not self.cart or replace
+        self.cart = place_copied_lines(self.cart, lines, replace=replace)
         for it in self.cart:
             self._apply_line_total(it)
+        if was_empty and customer_id and hasattr(self, '_customer'):
+            try:
+                self._customer.select_customer(int(customer_id))
+                self._on_customer_changed()
+            except Exception:
+                pass
         note = getattr(self, '_note', None)
         if note is not None:
-            tag = 'Copied day totals' if copy_day else f'Copied sale #{source_sale_id or "?"}'
+            tag = receipt or ('Copied day' if copy_day else f'Copied sale #{source_sale_id or "?"}')
             prev = (note.text() or '').strip()
             note.setText(f'{prev} | {tag}'.strip(' |') if prev else tag)
         self._refresh_cart()
@@ -2060,23 +2443,61 @@ class SalesTab(QWidget):
 
     def _qty(self, idx, v):
         if 0 <= idx < len(self.cart):
+            from PyQt5.QtWidgets import QMessageBox
+            from desktop.utils.quantities import QuantityError, parse_quantity
+            unit = self.cart[idx].get('unit')
+            try:
+                q = parse_quantity(v, unit, decimal_qty=self.cart[idx].get('allow_decimal_qty'))
+            except QuantityError as exc:
+                message = str(exc)
+                if 'whole units' in message:
+                    name = self.cart[idx].get('product_name') or 'This product'
+                    message = f"'{name}' is sold in whole units."
+                if hasattr(self, '_cart_list'):
+                    self._cart_list.update_row(idx, self.cart[idx])
+                from PyQt5.QtWidgets import QWidget
+                if isinstance(self, QWidget):
+                    QMessageBox.warning(self, 'Quantity', message)
+                return
             self._cart_select_idx = idx
-            q = round_qty(v, 0.25)
-            self.cart[idx]['quantity'] = round(q, 2)
-            self._apply_line_total(self.cart[idx])
-            if hasattr(self, '_cart_list'):
-                self._cart_list.update_row(idx, self.cart[idx])
-                self._cart_list.select_index(idx, focus_qty=False, scroll=False)
-            self._recalc()
+            self.cart[idx]['quantity'] = q
+            if self.cart[idx].get('fifo_override'):
+                self._apply_line_total(self.cart[idx])
+                self._refresh_cart()
+                return
+            product_id = self.cart[idx].get('product_id')
+            total = round(sum(
+                float(item.get('quantity') or 0)
+                for item in self.cart
+                if item.get('product_id') == product_id and not item.get('fifo_override')
+            ), 4)
+            self._replace_product_lines(self.cart[idx], total)
+            return
 
     def _change_qty(self, idx, delta):
         if not (0 <= idx < len(self.cart)):
             return
-        new_q = round_qty(self.cart[idx]['quantity'] + delta, 0.25)
+        new_q = round_qty(
+            self.cart[idx]['quantity'] + delta,
+            qty_step_for_unit(
+                self.cart[idx].get('unit'),
+                decimal_qty=self.cart[idx].get('allow_decimal_qty'),
+            ),
+            minimum=0.01,
+        )
         self.cart[idx]['quantity'] = round(new_q, 2)
-        self._apply_line_total(self.cart[idx])
         self._cart_select_idx = idx
-        self._refresh_cart()
+        if self.cart[idx].get('fifo_override'):
+            self._apply_line_total(self.cart[idx])
+            self._refresh_cart()
+            return
+        product_id = self.cart[idx].get('product_id')
+        total = round(sum(
+            float(item.get('quantity') or 0)
+            for item in self.cart
+            if item.get('product_id') == product_id and not item.get('fifo_override')
+        ), 4)
+        self._replace_product_lines(self.cart[idx], total)
 
     def _rm(self, idx):
         if 0 <= idx < len(self.cart):
@@ -2282,6 +2703,8 @@ class SalesTab(QWidget):
         except Exception:
             pass
         StateResetManager.reset_pos(self, cfg, force_walk_in=True)
+        if hasattr(self, '_tender_lines'):
+            self._tender_lines.reset()
 
     def _process(self):
         if getattr(self, '_processing_sale', False):
@@ -2294,6 +2717,9 @@ class SalesTab(QWidget):
         if getattr(self, '_pro_sale_type', 'cash') == 'quotation':
             self._preview()
             return
+        if not getattr(self, '_sale_token', ''):
+            import uuid
+            self._sale_token = str(uuid.uuid4())
         self._processing_sale = True
         charge = getattr(self, '_charge_btn', None)
         if charge is not None:
@@ -2317,11 +2743,23 @@ class SalesTab(QWidget):
         is_credit = self._is_credit_sale()
         is_debt = is_part or is_credit
         due = self._amount_due()
+        self._pending_alloc = None
+        if pay_method == 'Mixed' and self._using_tender_lines():
+            from desktop.utils.payment_tenders import allocate_sale
+            rows = self._tender_lines.rows_for_sale(due)
+            alloc = allocate_sale(due, rows)
+            if alloc.get('error'):
+                soft_warn(self, alloc['error'])
+                return
+            if float(alloc.get('credit') or 0) > 0.009:
+                is_debt = True
+                is_part = True
+            self._pending_alloc = alloc
         credit_applied = round(float(self._credit_to_apply or 0), 2)
         cfg = self.config_getter() or {}
         variance_enabled = cfg.get('variance_enabled', '1') == '1'
 
-        if pay_method in ('Cash', 'Mixed') and not is_part:
+        if pay_method in ('Cash', 'Mixed') and not is_part and not self._pending_alloc:
             elec = self._elec_portion()
             cash_due = self._cash_due_amount()
             cash_paid = float(self._paid.value() or 0)
@@ -2348,7 +2786,7 @@ class SalesTab(QWidget):
                     self,
                     'Cash Paid is less than Amount Due — pay remainder, Split, or Part Payment.')
                 return
-        if is_part:
+        if is_part and not self._pending_alloc:
             _c, _e, _paid_chk = self._tendered_now(pay_method)
             if _paid_chk < 0.01:
                 soft_warn(self, 'Enter the amount paid now — leftover becomes customer debt.')
@@ -2378,6 +2816,12 @@ class SalesTab(QWidget):
         cust_id = None
         if hasattr(self, '_customer'):
             cust_id = self._customer.selected_id()
+        if is_debt and not cust_id:
+            card = getattr(self, '_cust_card', None)
+            if card is not None and hasattr(card, 'has_typed_new_customer') and card.has_typed_new_customer():
+                cust_id = card.save_new_customer()
+                if not cust_id:
+                    return
         if is_debt and not cust_id:
             from desktop.dialogs.credit_customer_dialogs import ensure_credit_customer
             cust_id = ensure_credit_customer(self, self.api)
@@ -2413,6 +2857,12 @@ class SalesTab(QWidget):
             excess = round(cash_paid_now - self._cash_due_amount(), 2) if not is_debt else 0.0
         else:
             excess = round(paid_now - due, 2) if not is_debt else 0.0
+        if self._pending_alloc:
+            excess = 0.0
+            change_amount = float(self._pending_alloc.get('change') or 0)
+            cash_paid_now = float(self._pending_alloc.get('cash_tendered') or 0)
+            elec_now = float(self._pending_alloc.get('electronic') or 0)
+            paid_now = float(self._pending_alloc.get('collected') or 0)
 
         _cash_like_excess = (
             pay_method == 'Cash'
@@ -2502,7 +2952,22 @@ class SalesTab(QWidget):
                 )
             from desktop.utils.payment_tenders import build_tenders, format_tenders
             tenders = []
-            if is_split:
+            if self._pending_alloc:
+                tenders = list(self._pending_alloc.get('tenders') or [])
+                is_split = True
+                pay_label = (
+                    'part payment' if float(self._pending_alloc.get('credit') or 0) > 0.009
+                    else 'mixed'
+                )
+                elec = float(self._pending_alloc.get('electronic') or 0)
+                named = next((
+                    row.get('method') for row in tenders
+                    if str(row.get('method') or '').lower() not in ('cash', 'credit')
+                    and str(row.get('status') or 'confirmed') == 'confirmed'
+                ), '')
+                if named:
+                    elec_method_name = str(named)
+            elif is_split:
                 tenders = build_tenders(
                     cash_paid=cash_paid_now,
                     electronic_paid=elec,
@@ -2526,9 +2991,31 @@ class SalesTab(QWidget):
                     elec = paid_now
                     elec_method_name = pay_method
                     cash_paid_now = 0.0
+            from desktop.utils.payment_tenders import electronic_method_label
+            combined_electronic = electronic_method_label(tenders)
+            if combined_electronic:
+                elec_method_name = combined_electronic
             note_bits = [self._note.text().strip()]
-            if is_split:
-                note_bits.append('Split: ' + format_tenders(tenders))
+            if is_split and tenders:
+                money = [
+                    row for row in tenders
+                    if str(row.get('status') or 'confirmed').lower() == 'confirmed'
+                ]
+                credit_rows = [
+                    row for row in tenders
+                    if str(row.get('status') or '').lower() == 'outstanding'
+                ]
+                paid_note = format_tenders(money)
+                if paid_note:
+                    note_bits.append('Paid: ' + paid_note)
+                credit_total = 0.0
+                for row in credit_rows:
+                    try:
+                        credit_total += float(row.get('amount') or 0)
+                    except (TypeError, ValueError):
+                        pass
+                if credit_total > 0.009:
+                    note_bits.append(f'Credit {credit_total:,.2f}')
             notes_joined = ' | '.join(b for b in note_bits if b)
             sale_payload = {
                 'items':          self.cart,
@@ -2554,12 +3041,27 @@ class SalesTab(QWidget):
                     if (pay_method == 'M-Pesa' or (is_split and elec_method_name == 'M-Pesa'))
                     else ''
                 ),
+                'mpesa_payment_id': (
+                    getattr(self, '_mpesa_payment_id', '') or ''
+                    if (pay_method == 'M-Pesa' or (is_split and elec_method_name == 'M-Pesa'))
+                    else ''
+                ),
                 'sale_date':      self._business_day_iso(),
+                'client_token':   getattr(self, '_sale_token', '') or '',
             }
             if cust_id:
                 sale_payload['customer_id'] = cust_id
             if variance_payload:
                 sale_payload['variance'] = variance_payload
+            if self._submit_cashier_backdate(sale_payload, cust_id):
+                return
+            prompt_state = getattr(self, '_mpesa_prompt_state', '')
+            if prompt_state in ('sending', 'prompt_sent', 'waiting', 'unknown', 'preparing'):
+                soft_warn(
+                    self,
+                    'The phone prompt is not verified yet. The sale was not completed.',
+                )
+                return
             res = self.api.create_sale(sale_payload)
             if res and res.get('success'):
                 rn  = res.get('receipt_number', 'N/A')
@@ -2615,24 +3117,212 @@ class SalesTab(QWidget):
                         msg += f'Change:   {self._currency} {change_amount:,.2f}\n'
                     sale_complete_feedback(self, 'Sale Complete', msg)
                 self._try_print_receipt(sid, rn)
-                # Refresh stock/products first, then force After Sale defaults
-                # (Walk-in must win after credit sale — do not leave John selected).
-                self.refresh(force=True)
+                # The sale is already committed. Update the sold cards from the
+                # saved quantities, then reload the catalog after this click
+                # returns so the cashier is not waiting on a full grid rebuild.
+                self._refresh_sold_stock(sale_payload.get('items') or [])
+                QTimer.singleShot(0, lambda: self.refresh(force=True, defer_grid=True))
                 from desktop.utils.state_reset import StateResetManager
                 cfg = {}
                 try:
                     cfg = self.config_getter() or {}
                 except Exception:
                     pass
+                self._sale_token = ''
                 StateResetManager.reset_pos(self, cfg, force_walk_in=True)
                 self.sale_completed.emit()
             else:
                 err = (res or {}).get('error') if isinstance(res, dict) else None
+                if isinstance(res, dict) and res.get('code') == 'batch_price_review':
+                    self._apply_batch_price_lines(res.get('lines') or [])
                 _sfx('error')
                 soft_warn(self, err or 'Failed to record sale.')
         except Exception as e:
             _sfx('error')
             soft_warn(self, f'Sale failed: {e}')
+
+    def _choose_batch(self, idx):
+        """Sell one named batch instead of the oldest stock. The cart updates before payment."""
+        if not (0 <= idx < len(self.cart)):
+            return
+        from desktop.utils.security import has_permission
+        if not has_permission(self.user, 'inventory.sales.override_fifo'):
+            soft_warn(self, 'You cannot choose a batch.')
+            return
+        item = self.cart[idx]
+        if item.get('fifo_override'):
+            soft_warn(self, 'That line is already a chosen batch.')
+            return
+        pid = item.get('product_id')
+        history = self.api.get_product_history(pid) or {}
+        batches = [
+            batch for batch in (history.get('batches') or [])
+            if float(batch.get('remaining_qty') or 0) > 0.0001
+        ]
+        if not batches:
+            soft_warn(self, 'This product has no batch with stock left.')
+            return
+        labels = [
+            f"{batch.get('batch_ref')}   left {batch.get('remaining_qty')}   sells {float(batch.get('effective_sell_price') or 0):,.2f}"
+            for batch in batches
+        ]
+        choice, ok = QInputDialog.getItem(
+            self, 'Choose a batch',
+            'The oldest batch would sell first.\nChoose a different batch:',
+            labels, 0, False,
+        )
+        if not ok:
+            return
+        batch = batches[labels.index(choice)]
+        qty, ok = QInputDialog.getDouble(
+            self, 'Quantity', 'Quantity from this batch:',
+            min(float(item.get('quantity') or 1), float(batch.get('remaining_qty') or 1)),
+            0.01, float(batch.get('remaining_qty') or 1), 2,
+        )
+        if not ok:
+            return
+        reason, ok = QInputDialog.getText(self, 'Reason', 'Why is this batch being sold first?')
+        if not ok or len(str(reason).strip()) < 3:
+            soft_warn(self, 'Enter a reason. The batch was not chosen.')
+            return
+        result = self.api.quote_batch_override(
+            pid, [{'layer_id': batch.get('id'), 'quantity': qty}], reason,
+        ) or {}
+        if result.get('error'):
+            soft_warn(self, result['error'])
+            return
+        old = round(sum(
+            float(row.get('quantity') or 0)
+            for row in self.cart
+            if row.get('product_id') == pid and not row.get('fifo_override')
+        ), 4)
+        rest = round(old - float(qty), 4)
+        self.cart = [
+            row for row in self.cart
+            if not (row.get('product_id') == pid and not row.get('fifo_override'))
+        ]
+        if rest > 0.0001:
+            self._replace_product_lines(item, rest)
+        for line in result.get('lines') or []:
+            built = {
+                'product_id': pid,
+                'product_name': line.get('label') or item.get('base_name') or item.get('product_name'),
+                'base_name': item.get('base_name') or item.get('product_name'),
+                'sku': item.get('sku') or '',
+                'quantity': float(line.get('quantity') or 0),
+                'unit': item.get('unit') or 'pcs',
+                'allow_decimal_qty': item.get('allow_decimal_qty'),
+                'unit_price': float(line.get('unit_price') or 0),
+                'discount': 0.0,
+                'batch_priced': True,
+                'fifo_override': True,
+                'layer_id': line.get('layer_id'),
+                'override_reason': str(reason).strip(),
+                'batch_refs': line.get('batch_refs') or [],
+            }
+            self._apply_line_total(built)
+            self.cart.append(built)
+        self._refresh_cart()
+        fifo = result.get('fifo_lines') or []
+        fifo_text = ', '.join(
+            f"{line.get('quantity')} at {float(line.get('unit_price') or 0):,.2f}"
+            for line in fifo
+        ) or 'no older batch'
+        soft_warn(
+            self,
+            f"FIFO would have sold {fifo_text}.\n"
+            f"This sale takes {qty:g} from {batch.get('batch_ref')} "
+            f"at {float(line.get('unit_price') or 0):,.2f}.\n"
+            f"Reason: {str(reason).strip()}",
+        )
+
+    def _replace_product_lines(self, product, quantity):
+        """Price this product from its batches before payment."""
+        pid = int(product.get('id') or product.get('product_id') or 0)
+        quantity = round(float(quantity or 0), 4)
+        if not pid or quantity <= 0:
+            return
+        raw_name = product.get('base_name') or product.get('name') or product.get('product_name') or 'Product'
+        name = str(raw_name).split(' · B')[0]
+        quote = {}
+        try:
+            quote = self.api.quote_product_sale(pid, quantity) or {}
+        except Exception:
+            quote = {}
+        built = []
+        for line in quote.get('lines') or []:
+            item = {
+                'product_id': pid,
+                'product_name': line.get('label') or name,
+                'base_name': name,
+                'sku': product.get('sku') or '',
+                'category': (product.get('category') or '').strip(),
+                'quantity': float(line.get('quantity') or 0),
+                'unit': product.get('unit') or 'pcs',
+                'allow_decimal_qty': product.get('allow_decimal_qty'),
+                'unit_price': float(line.get('unit_price') or 0),
+                'discount': 0.0,
+                'batch_priced': bool(line.get('split')),
+                'batch_refs': line.get('batch_refs') or [],
+            }
+            self._apply_line_total(item)
+            built.append(item)
+        if not built:
+            price = float(product.get('price') or product.get('unit_price') or 0)
+            item = {
+                'product_id': pid,
+                'product_name': name,
+                'base_name': name,
+                'sku': product.get('sku') or '',
+                'category': (product.get('category') or '').strip(),
+                'quantity': quantity,
+                'unit': product.get('unit') or 'pcs',
+                'allow_decimal_qty': product.get('allow_decimal_qty'),
+                'unit_price': price,
+                'discount': 0.0,
+            }
+            self._apply_line_total(item)
+            built = [item]
+        new_cart = []
+        placed = False
+        for item in self.cart:
+            if int(item.get('product_id') or 0) == pid and not item.get('fifo_override'):
+                if not placed:
+                    new_cart.extend(built)
+                    placed = True
+                continue
+            new_cart.append(item)
+        if not placed:
+            new_cart.extend(built)
+        self.cart = new_cart
+        self._cart_select_idx = max(0, len(self.cart) - 1)
+        self._refresh_cart()
+
+    def _apply_batch_price_lines(self, lines):
+        """Replace one cart price with the FIFO batch prices the sale refused."""
+        product_ids = {int(line.get('product_id') or 0) for line in lines}
+        self.cart = [
+            item for item in self.cart
+            if int(item.get('product_id') or 0) not in product_ids
+        ]
+        for line in lines:
+            name = line.get('product_name') or 'Product'
+            for part in line.get('segments') or []:
+                qty = float(part.get('quantity') or 0)
+                unit = float(part.get('unit_price') or 0)
+                item = {
+                    'product_id': int(line.get('product_id') or 0),
+                    'product_name': f"{name} · {part.get('batch_ref') or part.get('layer_id')}",
+                    'sku': '',
+                    'quantity': qty,
+                    'unit_price': unit,
+                    'discount': 0.0,
+                    'batch_priced': True,
+                }
+                self._apply_line_total(item)
+                self.cart.append(item)
+        self._cart_select_idx = max(0, len(self.cart) - 1)
+        self._refresh_cart()
 
     def _get_printer(self):
         if self._printer_mgr is None:
@@ -2693,22 +3383,68 @@ class SalesTab(QWidget):
             'mpesa_till':     (self.config_getter() or {}).get('mpesa_till', ''),
             'mpesa_paybill':  (self.config_getter() or {}).get('mpesa_paybill', ''),
             'mpesa_ref':      sale.get('mpesa_ref', '') or '',
+            'mpesa_verification': sale.get('mpesa_verification', '') or '',
             'receipt_footer': (self.config_getter() or {}).get('receipt_footer', 'Thank you!'),
         }
 
-    def _try_print_receipt(self, sale_id, receipt_number):
-        """Print receipt after sale — failures never affect the recorded sale."""
-        cfg = self.config_getter() or {}
-        if cfg.get('auto_print', '1') != '1':
+    def _refresh_sold_stock(self, items):
+        """Update the cards that were just sold. Other products stay as painted."""
+        ids = []
+        for line in items or []:
+            pid = line.get('product_id') or line.get('id')
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError):
+                continue
+            if pid not in ids:
+                ids.append(pid)
+        if not ids:
             return
         try:
-            data = self._build_print_data(sale_id, receipt_number)
-            if data:
-                self._get_printer().print_receipt(data)
+            stocks = self.api.product_stocks(ids)
+        except Exception:
+            return
+        for product in self.products or []:
+            if product.get('id') in stocks:
+                product['stock'] = stocks[product.get('id')]
+        grid = getattr(self, '_prod_grid', None)
+        if grid is not None and hasattr(grid, 'apply_stock'):
+            grid.apply_stock(stocks)
+
+    def _try_print_receipt(self, sale_id, receipt_number):
+        """Print the saved document. A printer failure never resubmits the sale."""
+        cfg = self.config_getter() or {}
+        if str(cfg.get('auto_print', '1')) != '1':
+            self._open_sale_document(sale_id)
+            return
+        try:
+            outcome = self.api.print_sale_document(sale_id, automatic=True, reprint=False)
         except Exception as e:
             import logging
             logging.getLogger(__name__).warning(
                 'Receipt print failed (sale %s kept): %s', receipt_number, e)
+            outcome = {
+                'printed': False,
+                'sale_saved': True,
+                'message': (
+                    'Sale saved successfully. Printer unavailable. '
+                    'You can view, download or print the document later.'
+                ),
+            }
+        notice = ''
+        if outcome and not outcome.get('printed') and not outcome.get('skipped') and outcome.get('message'):
+            notice = outcome['message']
+            info_toast(self, notice, tone='warn', ms=6500)
+        self._open_sale_document(sale_id, notice=notice)
+
+    def _open_sale_document(self, sale_id, notice=''):
+        try:
+            from desktop.dialogs.sale_document_dialog import SaleDocumentDialog
+            self._doc_dialog = SaleDocumentDialog(self.api, int(sale_id), self, notice=notice)
+            self._doc_dialog.present()
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('Document window did not open: %s', exc)
 
     def _reprint_receipt(self):
         default = self._last_receipt or ''
@@ -2729,15 +3465,10 @@ class SalesTab(QWidget):
             if not row:
                 soft_warn(self, f'No sale found: {receipt}')
                 return
+            self._open_sale_document(row['id'])
             if row['status'] == 'voided':
-                soft_warn(self, 'This sale was voided — receipt not reprinted.')
-                return
-            data = self._build_print_data(row['id'], receipt)
-            if not data:
-                soft_warn(self, 'Could not load sale data.')
-                return
-            self._get_printer().print_receipt(data)
-            info_toast(self, f'Receipt {receipt} sent to printer.')
+                info_toast(self, f'{receipt} is voided. The reprint keeps the original number and is marked voided.')
+            return
         except Exception as e:
             soft_warn(self, f'Print error: {e}')
 
@@ -2863,7 +3594,10 @@ class SalesTab(QWidget):
             }
             if hasattr(self, '_customer') and self._customer.selected_id():
                 data['customer_name'] = self._customer.currentText().split('  ·  ')[0]
-            txt = generate_receipt_text(data, cfg.get('shop_name', 'My Shop'), self._currency)
+            shop = str(cfg.get('shop_name') or '').strip()
+            if shop.lower() in ('', 'my shop'):
+                shop = 'Shop name not set'
+            txt = generate_receipt_text(data, shop, self._currency)
             dlg = QDialog(self); dlg.setWindowTitle('Invoice Preview')
             dlg.resize(480, 580); lv = QVBoxLayout(dlg)
             te = QTextEdit(); te.setReadOnly(True); te.setFont(QFont('Consolas', 11))

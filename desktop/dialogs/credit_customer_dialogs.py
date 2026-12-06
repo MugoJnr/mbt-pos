@@ -71,6 +71,8 @@ class CreditCustomerChoiceDialog(QDialog):
         cancel = SecondaryBtn('Cancel', 42)
         cancel.clicked.connect(self.reject)
         lay.addWidget(cancel)
+        from desktop.utils.dialog_keys import wire_dialog_keys
+        wire_dialog_keys(self, primary=existing, cancel=cancel)
 
         from desktop.utils.state_reset import StateResetManager
         StateResetManager.clear_modal_on_close(self)
@@ -129,6 +131,8 @@ class QuickCustomerDialog(QDialog):
         save.clicked.connect(self._save)
         br.addWidget(cancel, 1)
         br.addWidget(save, 1)
+        from desktop.utils.dialog_keys import wire_dialog_keys
+        wire_dialog_keys(self, primary=save, cancel=cancel)
         lay.addRow(br)
 
         from desktop.utils.state_reset import StateResetManager
@@ -199,20 +203,13 @@ class CustomerPickerDialog(QDialog):
         self.search.textChanged.connect(self._filter)
         lay.addWidget(self.search)
 
-        try:
-            from desktop.utils.select_controls import SearchableSelect
-            self._use_select = True
-            self.picker = SearchableSelect(placeholder='Search customers…')
-            lay.addWidget(self.picker)
-            self._list = None
-        except Exception:
-            self._use_select = False
-            from PyQt5.QtWidgets import QListWidget, QListWidgetItem
-            self.picker = None
-            self._list = QListWidget()
-            self._list.setMinimumHeight(280)
-            self._list.itemDoubleClicked.connect(lambda *_: self._accept())
-            lay.addWidget(self._list)
+        from PyQt5.QtWidgets import QListWidget, QListWidgetItem
+        self._use_select = False
+        self.picker = None
+        self._list = QListWidget()
+        self._list.setMinimumHeight(280)
+        self._list.itemDoubleClicked.connect(lambda *_: self._accept())
+        lay.addWidget(self._list, 1)
 
         br = QHBoxLayout()
         cancel = SecondaryBtn('Cancel', 42)
@@ -221,6 +218,8 @@ class CustomerPickerDialog(QDialog):
         ok.clicked.connect(self._accept)
         br.addWidget(cancel, 1)
         br.addWidget(ok, 1)
+        from desktop.utils.dialog_keys import wire_dialog_keys
+        wire_dialog_keys(self, primary=ok, cancel=cancel)
         lay.addLayout(br)
 
         self._load()

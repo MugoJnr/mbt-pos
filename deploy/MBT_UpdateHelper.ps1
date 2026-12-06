@@ -8,15 +8,27 @@
   (SYSTEM / Highest). The unprivileged POS app writes a job file, then runs:
     schtasks /Run /TN "MBT_POS_UpdateHelper"
 
-  This script ONLY executes a verified MBT_POS_Setup*.exe with /S.
+  This script ONLY executes an MBT_POS_Setup*.exe with /S after:
+    - copying it into an Administrators/SYSTEM-only stage folder,
+    - matching the SHA-256 of that copy,
+    - checking the offline release signature (deploy\update_pubkey.xml),
+    - refusing anything not newer than the installed version.
   It never runs arbitrary commands from the job file.
 #>
 $ErrorActionPreference = 'Stop'
 $TaskName = 'MBT_POS_UpdateHelper'
-$BrandRoot = Join-Path $env:LOCALAPPDATA 'MugoByte\MBT POS'
-$JobPath = Join-Path $BrandRoot 'update_job.json'
-$ResultPath = Join-Path $BrandRoot 'update_job_result.json'
-$LogPath = Join-Path $env:TEMP 'mbt_update.log'
+# This runs as SYSTEM, so $env:LOCALAPPDATA / $env:TEMP are the system
+# profile, not the shop user's. Jobs live under ProgramData instead.
+# The job file is written by the unprivileged app and is untrusted: every
+# field is checked against the release signature below.
+$ProgramDataRoot = Join-Path $env:ProgramData 'MugoByte\MBT POS'
+$JobDir = Join-Path $ProgramDataRoot 'update_jobs'
+$JobPath = Join-Path $JobDir 'update_job.json'
+$ResultPath = Join-Path $JobDir 'update_job_result.json'
+$StageDir = Join-Path $ProgramDataRoot 'helper_stage'
+$PubKeyPath = Join-Path $PSScriptRoot 'update_pubkey.xml'
+$LogPath = Join-Path $ProgramDataRoot 'mbt_update_helper.log'
+$MessagePrefix = 'MBT-POS-UPDATE-V1'
 
 function Write-MbtLog([string]$Message) {
     $line = '{0}  helper: {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -24,7 +36,7 @@ function Write-MbtLog([string]$Message) {
 }
 
 function Write-Result([hashtable]$Payload) {
-    New-Item -ItemType Directory -Force -Path $BrandRoot | Out-Null
+    New-Item -ItemType Directory -Force -Path $JobDir | Out-Null
     ($Payload | ConvertTo-Json -Compress) | Set-Content -LiteralPath $ResultPath -Encoding UTF8
 }
 
@@ -36,8 +48,7 @@ function Test-AllowedInstallerPath([string]$Path) {
     if ($full -match '[;&|<>`]') { return $false }
 
     $allowedRoots = @(
-        [System.IO.Path]::GetFullPath($env:TEMP),
-        [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'MugoByte\MBT POS\updates')),
+        [System.IO.Path]::GetFullPath((Join-Path $env:SystemDrive 'Users')),
         [System.IO.Path]::GetFullPath((Join-Path $env:ProgramData 'MugoByte\MBT POS\updates'))
     )
     foreach ($root in $allowedRoots) {
@@ -59,6 +70,41 @@ function Get-FileSha256([string]$Path) {
     } finally { $sha.Dispose() }
 }
 
+function Protect-StageDir {
+    # Only SYSTEM and Administrators may touch the staged copy, so the file
+    # that is hashed, signature-checked and run cannot be swapped by a user.
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    & icacls.exe $StageDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed: $LASTEXITCODE" }
+}
+
+function Test-ReleaseSignature([string]$Ver, [string]$Sha, [string]$SigB64) {
+    if (-not (Test-Path -LiteralPath $PubKeyPath)) { return 'no_pinned_key' }
+    try { $sig = [System.Convert]::FromBase64String(($SigB64 -replace '\s', '')) } catch { return 'bad_signature_encoding' }
+    if (-not $sig -or $sig.Length -lt 256) { return 'missing_signature' }
+    $msg = [System.Text.Encoding]::ASCII.GetBytes("$MessagePrefix`n$Ver`n$Sha`n")
+    $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+    try {
+        $rsa.FromXmlString((Get-Content -LiteralPath $PubKeyPath -Raw -Encoding ASCII))
+        if ($rsa.KeySize -lt 3072) { return 'weak_pinned_key' }
+        if ($rsa.VerifyData($msg, 'SHA256', $sig)) { return 'ok' }
+        return 'bad_signature'
+    } catch {
+        return 'signature_check_error'
+    } finally { $rsa.Dispose() }
+}
+
+function Get-InstalledVersion {
+    try {
+        return [string](Get-ItemProperty -LiteralPath 'HKLM:\Software\MugoByte\MBT POS' -Name Version -ErrorAction Stop).Version
+    } catch { return '' }
+}
+
+function Test-NewerVersion([string]$New, [string]$Old) {
+    if (-not $Old) { return $true }
+    try { return ([version]$New) -gt ([version]$Old) } catch { return $false }
+}
+
 Write-MbtLog 'started'
 if (-not (Test-Path -LiteralPath $JobPath)) {
     Write-MbtLog 'no job file'
@@ -77,7 +123,8 @@ try {
 $requestId = [string]($job.request_id)
 $installer = [string]($job.installer_path)
 $expected = ([string]($job.sha256)).Trim().ToLowerInvariant() -replace '^sha256:', '' -replace '\s', ''
-$version = [string]($job.version)
+$version = ([string]($job.version)).Trim() -replace '^v', ''
+$signature = [string]($job.signature)
 
 if (-not $expected -or $expected.Length -ne 64 -or $expected -notmatch '^[0-9a-f]{64}$') {
     Write-MbtLog 'missing or invalid checksum in job'
@@ -97,17 +144,35 @@ if (-not (Test-Path -LiteralPath $installer)) {
     exit 6
 }
 
-try {
-    Unblock-File -LiteralPath $installer -ErrorAction SilentlyContinue
-    $zone = "${installer}:Zone.Identifier"
-    if (Test-Path -LiteralPath $zone) {
-        Remove-Item -LiteralPath $zone -Force -ErrorAction SilentlyContinue
-    }
-} catch {}
+if ($version -notmatch '^[0-9][0-9.]{0,31}$') {
+    Write-MbtLog "refused version: $version"
+    Write-Result @{ ok = $false; exit_code = 9; error = 'bad_version'; request_id = $requestId; version = $version }
+    exit 9
+}
 
-$actual = Get-FileSha256 $installer
+$installed = Get-InstalledVersion
+if (-not (Test-NewerVersion $version $installed)) {
+    # A correctly signed old release is still a downgrade.
+    Write-MbtLog "refused downgrade: job=$version installed=$installed"
+    Write-Result @{ ok = $false; exit_code = 10; error = 'not_newer'; request_id = $requestId; version = $version }
+    exit 10
+}
+
+$name = [System.IO.Path]::GetFileName([System.IO.Path]::GetFullPath($installer))
+try {
+    Protect-StageDir
+    $staged = Join-Path $StageDir $name
+    Copy-Item -LiteralPath $installer -Destination $staged -Force
+} catch {
+    Write-MbtLog "staging failed: $_"
+    Write-Result @{ ok = $false; exit_code = 11; error = 'stage_failed'; request_id = $requestId; version = $version }
+    exit 11
+}
+
+$actual = Get-FileSha256 $staged
 if ($actual -ne $expected) {
     Write-MbtLog "checksum mismatch expected=$expected actual=$actual"
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     Write-Result @{
         ok = $false; exit_code = 7; error = 'checksum_mismatch'
         request_id = $requestId; version = $version
@@ -116,6 +181,15 @@ if ($actual -ne $expected) {
     exit 7
 }
 
+$sigResult = Test-ReleaseSignature $version $actual $signature
+if ($sigResult -ne 'ok') {
+    Write-MbtLog "release signature refused: $sigResult"
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Write-Result @{ ok = $false; exit_code = 8; error = "signature_$sigResult"; request_id = $requestId; version = $version }
+    exit 8
+}
+
+$installer = $staged
 Write-MbtLog "running silent install v$version path=$installer"
 try {
     $p = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
@@ -137,4 +211,5 @@ Write-Result @{
 }
 
 try { Remove-Item -LiteralPath $JobPath -Force -ErrorAction SilentlyContinue } catch {}
+try { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue } catch {}
 if ($ok) { exit 0 } else { exit $code }

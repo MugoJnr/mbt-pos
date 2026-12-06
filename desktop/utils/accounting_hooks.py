@@ -34,21 +34,18 @@ def _safe_call(fn, *args, safe=True, **kwargs):
 
 
 def _sale_cogs_lines(db, sale_id: int) -> tuple[list, float]:
-    """Build COGS + Inventory lines from sale items × product cost_price."""
-    items = db.execute(
-        "SELECT si.quantity, si.product_id, si.product_name, "
-        "COALESCE(p.cost_price, 0) as cost_price "
-        "FROM sale_items si "
-        "LEFT JOIN products p ON p.id=si.product_id "
-        "WHERE si.sale_id=?",
-        (sale_id,)
-    ).fetchall()
+    """COGS from the cost recorded on this sale. A missing record posts no COGS."""
     total_cost = D(0)
-    for it in items:
-        qty = D(it['quantity'] or 0)
-        cost = D(it['cost_price'] or 0)
-        total_cost += qty * cost
-    total_cost = D(total_cost)
+    try:
+        row = db.execute(
+            """SELECT COALESCE(SUM(quantity * unit_cost), 0)
+               FROM cost_layer_uses
+               WHERE sale_id=? AND COALESCE(reversed, 0)=0""",
+            (sale_id,),
+        ).fetchone()
+        total_cost = D(row[0] if row else 0)
+    except Exception:
+        total_cost = D(0)
     lines = []
     if total_cost > 0:
         lines.append({
@@ -62,6 +59,48 @@ def _sale_cogs_lines(db, sale_id: int) -> tuple[list, float]:
             'memo': f'Inventory out sale #{sale_id}',
         })
     return lines, money_float(total_cost)
+
+
+def _tender_account_debits(sale, product_tender, change_amount, receipt_number):
+    """Debit each confirmed tender to its own asset account.
+
+    Returns None when the sale has no tender list, or when the list does not
+    add up to the amount kept. The older single-bucket posting then remains.
+    Cash change is taken off the cash debit so the drawer is not overstated.
+    """
+    from desktop.utils.payment_tenders import is_credit_method, parse_tenders
+    rows = parse_tenders(sale.get('payment_tenders'))
+    if not rows:
+        return None
+    buckets = {}
+    for row in rows:
+        status = str(row.get('status') or 'confirmed').strip().lower()
+        method = str(row.get('method') or '').strip()
+        if status != 'confirmed' or not method or is_credit_method(method):
+            continue
+        amount = D(row.get('amount') or 0)
+        if amount <= 0:
+            continue
+        code = payment_method_account(method)
+        buckets[code] = buckets.get(code, D(0)) + amount
+    if not buckets:
+        return None
+    if change_amount > 0 and buckets.get('1000', D(0)) > 0:
+        buckets['1000'] = buckets['1000'] - change_amount
+        if buckets['1000'] <= 0:
+            buckets.pop('1000', None)
+    posted = sum(buckets.values(), D(0))
+    if abs(posted - product_tender) > D('0.02'):
+        return None
+    return [
+        {
+            'account_code': code,
+            'debit': amount,
+            'memo': f'Payment {code} {receipt_number}',
+        }
+        for code, amount in buckets.items()
+        if amount > 0
+    ]
 
 
 def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
@@ -83,7 +122,9 @@ def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
             return {'success': True, 'journal_id': existing['id'], 'idempotent': True}
 
         rn = sale.get('receipt_number') or str(sale_id)
-        entry_date = (sale.get('created_at') or date.today().isoformat())[:10]
+        entry_date = (
+            sale.get('sale_date') or sale.get('created_at') or date.today().isoformat()
+        )[:10]
         method = (sale.get('payment_method') or 'cash').strip().lower()
         original_total = D(
             sale.get('original_total') if sale.get('original_total') is not None
@@ -191,8 +232,13 @@ def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
             # Overpay without variance record — treat residual as change already handled
             ar_amount = D(0)
 
-        # Split tender across cash / electronic accounts for mixed payments
-        if product_tender > 0:
+        # Split tender across cash / electronic accounts for mixed payments.
+        # A saved tender list is posted per method. Card must not follow M-Pesa
+        # into 1010, and Airtel must not be rewritten as a cash sale.
+        tender_debits = _tender_account_debits(sale, product_tender, change_amount, rn)
+        if tender_debits:
+            lines.extend(tender_debits)
+        elif product_tender > 0:
             if electronic_paid > 0 and method in ('cash', 'mixed', 'split'):
                 e_amt = min(electronic_paid, product_tender)
                 c_amt = product_tender - e_amt
@@ -311,6 +357,51 @@ def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
     return _safe_call(_run, safe=safe)
 
 
+def post_missing_sale_journals(db, *, user_id=None, username='') -> dict:
+    """Post a journal for each completed sale that does not have one.
+
+    Idempotent. Does not change the receipt total. Cost comes only from the
+    cost already recorded on the sale. Each sale is its own savepoint, so one
+    failure does not keep a half-written journal or undo the others.
+    """
+    from desktop.utils.accounting_engine import ensure_accounting_schema
+    ensure_accounting_schema(db)
+    rows = db.execute(
+        """SELECT id FROM sales
+           WHERE COALESCE(status, 'completed')='completed'
+             AND NOT EXISTS (
+               SELECT 1 FROM journal_entries j
+               WHERE j.source_module='sales'
+                 AND j.source_id=CAST(sales.id AS TEXT)
+                 AND j.entry_type='sale'
+                 AND j.status='posted'
+                 AND j.deleted_at IS NULL
+             )
+           ORDER BY id"""
+    ).fetchall()
+    posted = 0
+    failed = 0
+    for row in rows:
+        sale_id = row[0]
+        db.execute("SAVEPOINT sale_journal")
+        result = post_sale_journal(
+            db, sale_id, user_id=user_id, username=username, safe=True,
+        )
+        if result.get('success') and not result.get('error'):
+            db.execute("RELEASE sale_journal")
+            if not result.get('idempotent'):
+                posted += 1
+        else:
+            db.execute("ROLLBACK TO sale_journal")
+            db.execute("RELEASE sale_journal")
+            failed += 1
+            logger.error(
+                'sale journal missing after repair sale_id=%s result=%s',
+                sale_id, result.get('error') or result.get('reason') or 'not posted',
+            )
+    return {'posted': posted, 'failed': failed, 'checked': len(rows)}
+
+
 def _simplified_sale_lines(sale, original_total, rounding, credit_applied,
                            product_tender, ar_amount, tip, transport, deposit,
                            misc, method, rn) -> list:
@@ -347,6 +438,150 @@ def _simplified_sale_lines(sale, original_total, rounding, credit_applied,
     return lines
 
 
+def post_return_journal(db, return_sale_id: int, *, refund_total=0, cash_refund=0,
+                        debt_reduced=0, cost=0, method='cash', receipt='',
+                        entry_date='', user_id=None, username='', safe=True) -> dict:
+    """Reduce sales, cash or debt, and COGS for a product return or a cash refund."""
+    def _run():
+        existing = find_posted_entry(db, 'sales', str(return_sale_id), 'sale_return')
+        if existing:
+            return {'success': True, 'journal_id': existing['id'], 'idempotent': True}
+        refund = D(refund_total)
+        cash = D(cash_refund)
+        debt = D(debt_reduced)
+        cogs = D(cost)
+        if refund <= 0 and cogs <= 0:
+            return {'skipped': True, 'reason': 'zero'}
+        lines = []
+        if refund > 0:
+            lines.append({
+                'account_code': '4000',
+                'debit': refund,
+                'memo': f'Return {receipt}',
+            })
+        if cash > 0:
+            lines.append({
+                'account_code': payment_method_account(method or 'cash'),
+                'credit': cash,
+                'memo': f'Refund {receipt}',
+            })
+        if debt > 0:
+            lines.append({
+                'account_code': '1100',
+                'credit': debt,
+                'memo': f'Debt reduced {receipt}',
+            })
+        gap = refund - cash - debt
+        if gap > D('0.009'):
+            lines.append({
+                'account_code': payment_method_account(method or 'cash'),
+                'credit': gap,
+                'memo': f'Refund balance {receipt}',
+            })
+        elif gap < D('-0.009'):
+            lines.append({
+                'account_code': '4000',
+                'debit': abs(gap),
+                'memo': f'Return balance {receipt}',
+            })
+        if cogs > 0:
+            lines.append({
+                'account_code': '1200',
+                'debit': cogs,
+                'memo': f'Inventory back {receipt}',
+            })
+            lines.append({
+                'account_code': '5000',
+                'credit': cogs,
+                'memo': f'COGS reversed {receipt}',
+            })
+        return post_journal(
+            db, lines,
+            description=f'Return {receipt or return_sale_id}',
+            entry_date=(entry_date or date.today().isoformat())[:10],
+            source_module='sales',
+            source_id=str(return_sale_id),
+            entry_type='sale_return',
+            user_id=user_id,
+            username=username,
+        )
+    return _safe_call(_run, safe=safe)
+
+
+def post_stock_receipt_journal(db, receipt_id: int, *, user_id=None, username='',
+                               safe=True) -> dict:
+    """Dr Inventory, Cr Accounts Payable for one posted goods receipt.
+
+    A later supplier payment posts its own journal. This entry is the invoice.
+    """
+    def _run():
+        row = db.execute(
+            "SELECT * FROM stock_receipts WHERE id=?", (int(receipt_id),)
+        ).fetchone()
+        if not row:
+            return {'error': 'Receipt not found'}
+        row = dict(row)
+        if str(row.get('status') or 'posted').lower() == 'reversed':
+            return {'skipped': True, 'reason': 'reversed'}
+        existing = find_posted_entry(db, 'stock_receipts', str(receipt_id), 'receipt')
+        if existing:
+            return {'success': True, 'journal_id': existing['id'], 'idempotent': True}
+        total = D(row.get('grand_total') or 0)
+        if total <= 0:
+            return {'skipped': True, 'reason': 'no amount'}
+        number = row.get('receipt_number') or str(receipt_id)
+        entry_date = (row.get('effective_date') or row.get('created_at') or date.today().isoformat())[:10]
+        return post_journal(
+            db,
+            [
+                {'account_code': '1200', 'debit': total, 'memo': f'Goods received {number}'},
+                {'account_code': '2000', 'credit': total, 'memo': f'Supplier invoice {number}'},
+            ],
+            description=f'Goods receipt {number}',
+            entry_date=entry_date,
+            source_module='stock_receipts',
+            source_id=str(receipt_id),
+            entry_type='receipt',
+            user_id=user_id,
+            username=username,
+        )
+
+    return _safe_call(_run, safe=safe)
+
+
+def post_supplier_payment_journal(db, payment_id: int, *, amount=0, method='cash',
+                                  number='', entry_date='', user_id=None,
+                                  username='', safe=True) -> dict:
+    """Cash leaving the shop to a supplier reduces the cash account."""
+    def _run():
+        existing = find_posted_entry(db, 'supplier', str(payment_id), 'supplier_payment')
+        if existing:
+            return {'success': True, 'journal_id': existing['id'], 'idempotent': True}
+        paid = D(amount)
+        if paid <= 0:
+            return {'skipped': True, 'reason': 'zero'}
+        label = number or str(payment_id)
+        return post_journal(
+            db,
+            [
+                {'account_code': '2000', 'debit': paid, 'memo': f'Supplier payment {label}'},
+                {
+                    'account_code': payment_method_account(method or 'cash'),
+                    'credit': paid,
+                    'memo': f'Supplier payment {label}',
+                },
+            ],
+            description=f'Supplier payment {label}',
+            entry_date=(entry_date or date.today().isoformat())[:10],
+            source_module='supplier',
+            source_id=str(payment_id),
+            entry_type='supplier_payment',
+            user_id=user_id,
+            username=username,
+        )
+    return _safe_call(_run, safe=safe)
+
+
 def reverse_sale_journal(db, sale_id: int, *, reason='', user_id=None,
                          username='', safe=True) -> dict:
     def _run():
@@ -368,7 +603,7 @@ def reverse_sale_journal(db, sale_id: int, *, reason='', user_id=None,
 def post_debt_payment_journal(db, payment_id: int = None, *,
                               invoice_id=None, amount=None,
                               payment_method='cash', payment_receipt='',
-                              user_id=None, username='', safe=True) -> dict:
+                              user_id=None, username='', entry_date=None, safe=True) -> dict:
     """Dr Cash/M-Pesa … Cr Accounts Receivable."""
     def _run():
         src_id = str(payment_id or payment_receipt or f'{invoice_id}:{amount}')
@@ -388,7 +623,7 @@ def post_debt_payment_journal(db, payment_id: int = None, *,
                  'memo': f'AR collection inv={invoice_id}'},
             ],
             description=f'Debt payment {payment_receipt or src_id}',
-            entry_date=date.today().isoformat(),
+            entry_date=(entry_date or date.today().isoformat())[:10],
             source_module='debt',
             source_id=src_id,
             entry_type='debt_payment',
@@ -398,10 +633,37 @@ def post_debt_payment_journal(db, payment_id: int = None, *,
     return _safe_call(_run, safe=safe)
 
 
+_CONSUMPTION_BOOKS = {
+    '6100': 'Internal consumption',
+    '6200': 'Inventory shrinkage',
+    '6300': 'Inventory expiry',
+    '3300': 'Owner drawings',
+}
+
+
+def consumption_debit_account(reason: str) -> str:
+    """Staff and shop use stay an operating cost. Damage, expiry, and owner drawings do not."""
+    text = (reason or '').lower()
+    if any(word in text for word in ('owner', 'drawing', 'personal use')):
+        return '3300'
+    if 'expir' in text:
+        return '6300'
+    if any(word in text for word in ('damage', 'wastage', 'waste', 'spoil', 'broken')):
+        return '6200'
+    return '6100'
+
+
+def consumption_books_label(reason: str) -> str:
+    code = consumption_debit_account(reason)
+    return f"{code} {_CONSUMPTION_BOOKS[code]}"
+
+
 def post_consumption_journal(db, consumption_id: int, *, user_id=None,
                              username='', safe=True) -> dict:
-    """Dr Internal Consumption expense, Cr Inventory."""
+    """Dr the account that matches the reason, Cr Inventory. Not every use is an expense."""
     def _run():
+        from desktop.utils.accounting_engine import seed_chart_of_accounts
+        seed_chart_of_accounts(db)
         existing = find_posted_entry(db, 'consumption', str(consumption_id),
                                      'consumption')
         if existing:
@@ -413,7 +675,6 @@ def post_consumption_journal(db, consumption_id: int, *, user_id=None,
             return {'error': 'Consumption not found'}
         amount = D(cons['total_cost'] or 0)
         if amount <= 0:
-            # Sum lines
             row = db.execute(
                 "SELECT COALESCE(SUM(total_cost),0) FROM stock_consumption_items "
                 "WHERE consumption_id=?", (consumption_id,)
@@ -422,10 +683,12 @@ def post_consumption_journal(db, consumption_id: int, *, user_id=None,
         if amount <= 0:
             return {'skipped': True, 'reason': 'zero cost'}
         ref = cons['reference_no']
+        reason = cons['reason'] if 'reason' in cons.keys() else ''
+        account = consumption_debit_account(reason)
         return post_journal(
             db,
             [
-                {'account_code': '6100', 'debit': amount,
+                {'account_code': account, 'debit': amount,
                  'memo': f'Internal use {ref}'},
                 {'account_code': '1200', 'credit': amount,
                  'memo': f'Inventory out {ref}'},

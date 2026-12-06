@@ -20,7 +20,7 @@ from desktop.utils.widgets import (PrimaryBtn, SecondaryBtn, DangerBtn, Card,
                                     tbl_center, page_layout, H2, Caption,
                                     lovable_tab_qss, Badge, section_card)
 from desktop.utils.security import (
-    ROLE_SUPERADMIN, ask_superadmin_pin, set_superadmin_pin,
+    ROLE_SUPERADMIN, ask_superadmin_pin, collect_superadmin_pin, set_superadmin_pin,
     verify_superadmin_pin,
 )
 from desktop.utils.option_lists import STOCK_ADJUSTMENT_REASONS
@@ -91,8 +91,11 @@ class SecurityTab(QWidget):
         tabs = QTabWidget()
         tabs.setProperty('mbtLovableTabs', True)
         tabs.setStyleSheet(lovable_tab_qss())
-        tabs.addTab(self._build_pin_tab(),        'PIN Setup')
-        tabs.addTab(self._build_stock_adj_tab(),  'Stock Adjust')
+        source = (self.user or {}).get('user') or self.user or {}
+        role = str(source.get('role') or '').lower()
+        if role == 'superadmin':
+            tabs.addTab(self._build_pin_tab(),        'PIN Setup')
+            tabs.addTab(self._build_stock_adj_tab(),  'Stock Adjust')
         tabs.addTab(self._build_stock_log_tab(),  'Stock Log')
         tabs.addTab(self._build_sales_edit_tab(), 'Sale Edits / Voids')
         tabs.addTab(self._build_audit_tab(),      'Full Audit Log')
@@ -284,11 +287,13 @@ class SecurityTab(QWidget):
                 f"Reason: {reason}\n\nContinue?",
                 QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
-        if not ask_superadmin_pin(self.api, self, reason='Stock Adjustment'):
+        pin = collect_superadmin_pin(self.api, self, reason='Stock Adjustment')
+        if not pin:
             return
         res = self.api.adjust_stock(
             prod['id'], new_qty, reason,
             expected_stock=float(prod.get('stock') or 0),
+            pin=pin,
         )
         if res and res.get('success'):
             self._adj_result.setText(
@@ -371,7 +376,7 @@ class SecurityTab(QWidget):
         self._void_receipt = QLineEdit(); self._void_receipt.setPlaceholderText(
             'Receipt number  e.g. RCP-20260520-0001')
         self._void_receipt.setMinimumHeight(38); vl.addWidget(self._void_receipt, 1)
-        void_btn = DangerBtn('Void Sale', 42); void_btn.clicked.connect(self._void_sale)
+        void_btn = DangerBtn('Request Void', 42); void_btn.clicked.connect(self._void_sale)
         vl.addWidget(void_btn)
         view_btn = SecondaryBtn('View Receipt', 42); view_btn.clicked.connect(self._view_receipt)
         view_btn.setToolTip('Open full receipt with line items (including voided)')
@@ -465,23 +470,94 @@ class SecurityTab(QWidget):
     def _build_audit_tab(self):
         w = QWidget(); lay = QVBoxLayout(w)
         lay.setContentsMargins(20, 16, 20, 16); lay.setSpacing(12)
+        self._audit_page = 0
         top = QHBoxLayout()
         top.addWidget(H2('Full Audit Log'))
         top.addStretch()
+        self._audit_query = QLineEdit()
+        self._audit_query.setPlaceholderText('Search action, user, receipt')
+        self._audit_query.setFixedWidth(260)
+        self._audit_query.returnPressed.connect(self._search_audit)
+        top.addWidget(self._audit_query)
+        find = SecondaryBtn('Search', 38); find.clicked.connect(self._search_audit)
+        prev = SecondaryBtn('Previous', 38); prev.clicked.connect(self._audit_prev)
+        nxt = SecondaryBtn('Next', 38); nxt.clicked.connect(self._audit_next)
         ref = SecondaryBtn('Refresh', 38); ref.clicked.connect(self._load_audit)
-        top.addWidget(ref); lay.addLayout(top)
+        exp = SecondaryBtn('Export', 38); exp.clicked.connect(self._export_audit)
+        for btn in (find, prev, nxt, ref, exp):
+            top.addWidget(btn)
+        lay.addLayout(top)
+        self._audit_status = Caption('The newest events are shown first.')
+        lay.addWidget(self._audit_status)
         self._audit_tbl = make_table(
             ['Time', 'User', 'Action', 'Module', 'Details'],
             stretch_col=4, row_height=36)
         for col, w2 in [(0,140),(1,110),(2,160),(3,100)]:
             self._audit_tbl.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
             self._audit_tbl.setColumnWidth(col, w2)
+        self._audit_tbl.cellClicked.connect(self._open_audit)
         lay.addWidget(self._audit_tbl)
         return w
 
+    def _open_audit(self, row, _col):
+        item = self._audit_tbl.item(row, 0)
+        payload = item.data(Qt.UserRole) if item is not None else None
+        if not payload:
+            return
+        audit_event_dialog(self, payload).exec_()
+
+    def _export_audit(self):
+        if not self.api.can_view_audit():
+            QMessageBox.warning(self, 'Audit history', 'You cannot export the audit history.')
+            return
+        import os
+        folder = os.environ.get('MBT_AUDIT_EXPORT_DIR') or os.path.expanduser('~')
+        path, _ = QFileDialog.getSaveFileName(
+            self, 'Export audit history',
+            os.path.join(folder, 'audit-history.csv'),
+            'CSV (*.csv)',
+        )
+        if not path:
+            return
+        query = self._audit_query.text() if hasattr(self, '_audit_query') else ''
+        try:
+            count = self.api.export_audit_csv(path, q=query)
+        except Exception as exc:
+            QMessageBox.critical(self, 'Audit history', str(exc))
+            return
+        QMessageBox.information(
+            self, 'Audit history',
+            f'Wrote {count} events.\n{path}',
+        )
+
+    def _search_audit(self):
+        self._audit_page = 0
+        self._load_audit()
+
+    def _audit_prev(self):
+        self._audit_page = max(0, self._audit_page - 1)
+        self._load_audit()
+
+    def _audit_next(self):
+        self._audit_page += 1
+        self._load_audit()
+
     def _load_audit(self):
         try:
-            logs = self.api.get_audit_log()
+            if not self.api.can_view_audit():
+                self._audit_tbl.setRowCount(0)
+                self._audit_status.setText('You cannot view the audit history.')
+                return
+            query = self._audit_query.text() if hasattr(self, '_audit_query') else ''
+            page = getattr(self, '_audit_page', 0)
+            logs = self.api.get_audit_log(q=query, limit=50, offset=page * 50)
+            if page and not logs:
+                self._audit_page = max(0, page - 1)
+                self._audit_status.setText('There is no further page.')
+                return
+            self._audit_status.setText(
+                f'Page {page + 1}. {len(logs)} event(s) on this page. History is read-only.'
+            )
             self._audit_tbl.setRowCount(0)
             action_colors = {
                 'VOID_SALE': C['warn'], 'STOCK_ADJUSTED': C['gold'],
@@ -497,8 +573,9 @@ class SecurityTab(QWidget):
                 self._audit_tbl.insertRow(i)
                 action = lg.get('action', '')
                 color  = action_colors.get(action, C['text'])
-                self._audit_tbl.setItem(i, 0, tbl_item(
-                    (lg.get('created_at','') or '')[:16]))
+                when = tbl_item((lg.get('created_at','') or '')[:16])
+                when.setData(Qt.UserRole, dict(lg))
+                self._audit_tbl.setItem(i, 0, when)
                 self._audit_tbl.setItem(i, 1, tbl_item(lg.get('username','') or 'system'))
                 self._audit_tbl.setItem(i, 2, tbl_center(action, color))
                 self._audit_tbl.setItem(i, 3, tbl_item(lg.get('module','') or ''))
@@ -510,3 +587,26 @@ class SecurityTab(QWidget):
         self._load_audit()
         self._load_stock_log()
         self._load_edits()
+
+
+def audit_event_dialog(parent, payload):
+    """The till's audit detail. Sections stay separate from the list row."""
+    from backend.audit_detail import audit_sections, describe_event
+    event = describe_event(payload or {})
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(f"Audit event {event.get('id') or ''}".strip())
+    dialog.resize(560, 520)
+    layout = QVBoxLayout(dialog)
+    for title, rows in audit_sections(event):
+        box = QGroupBox(title)
+        form = QFormLayout(box)
+        for label, value in rows:
+            shown = QLabel(str(value))
+            shown.setWordWrap(True)
+            shown.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addRow(label, shown)
+        layout.addWidget(box)
+    close = QPushButton("Close")
+    close.clicked.connect(dialog.accept)
+    layout.addWidget(close)
+    return dialog

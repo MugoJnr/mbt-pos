@@ -6,6 +6,9 @@
 PyQt5>=5.15
 PyQt5-sip>=12.11
 
+# Product photographs — decode, reject corrupt files, and write thumbnails
+Pillow>=10.0
+
 # Auth & security
 pyjwt>=2.8
 bcrypt>=4.0
@@ -20,16 +23,23 @@ idna>=3.4
 
 # Excel export
 openpyxl>=3.1
+pypdf>=5.0
+pyzipper>=0.3.6
+msoffcrypto-tool>=5.4
 et_xmlfile>=1.1
 
 # Optional: AES-GCM helper (Windows CNG works without it)
-cryptography>=41.0
+cryptography>=50.0.0   # MBT-021: PYSEC-2026-3552 fixed in 50.0.0
 
 # Web framework — desktop uses it for DB init; the optional web dashboard
 # (web_launcher.py + backend/app.py) runs a local Flask server for remote access.
-werkzeug>=2.3
+werkzeug>=3.1.9        # MBT-021: PYSEC-2026-4312 fixed in 3.1.9
 flask>=2.3
 flask-cors>=4.0
 click>=8.1
 # Optional: enables websocket support for the web dashboard (imported lazily)
 flask-sock>=0.7
+
+# Build-time / bundled by PyInstaller. MBT-021: setuptools <84.1.0 carries 6 advisories
+# (PYSEC-2022-43012, PYSEC-2025-49, PYSEC-2026-1918, PYSEC-2026-3447, GHSA-xmj3-9gf7-h52w).
+setuptools>=84.1.0

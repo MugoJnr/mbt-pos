@@ -196,25 +196,17 @@ def start_flask():
 
 
 def download_cloudflared():
-    """Auto-download cloudflared if not found — runs silently."""
-    if sys.platform == 'win32':
-        url  = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
-        dest = str(BASE_DIR / 'cloudflared.exe')
-    elif sys.platform == 'darwin':
-        url  = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz'
-        dest = '/usr/local/bin/cloudflared'
-    else:
-        url  = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
-        dest = str(BASE_DIR / 'cloudflared')
-    log.info(f"Downloading cloudflared from GitHub → {dest}")
+    """Download the pinned cloudflared and check it before use (MBT-020)."""
+    from backend.cloudflared_pin import download_verified
+    name = 'cloudflared.exe' if sys.platform == 'win32' else 'cloudflared'
+    dest = str(BASE_DIR / name)
+    log.info(f"Downloading pinned cloudflared → {dest}")
     try:
-        urllib.request.urlretrieve(url, dest)
-        if sys.platform != 'win32':
-            os.chmod(dest, 0o755)
-        log.info("cloudflared downloaded successfully")
+        download_verified(dest)
+        log.info("cloudflared downloaded and verified")
         return dest
     except Exception as e:
-        log.error(f"cloudflared download failed: {e}")
+        log.error(f"cloudflared download failed or did not verify: {e}")
         return None
 
 def find_cloudflared():

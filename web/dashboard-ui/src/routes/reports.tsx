@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
+import { SaleReceiptDialog } from "@/components/sale-receipt-dialog";
 import {
   Button,
   Card,
@@ -20,9 +21,10 @@ import {
   Select,
   Table,
 } from "@/components/ui-kit";
-import { GET } from "@/lib/api";
-import { downloadApi, exportQuery } from "@/lib/download";
-import { addDaysISO, KES, todayISO } from "@/lib/format";
+import { GET, POST, getUser } from "@/lib/api";
+import { downloadApiPost, exportQuery } from "@/lib/download";
+import { ExportLockDialog } from "@/components/export-lock-dialog";
+import { KES, localISO, rangeForPreset } from "@/lib/format";
 
 export const Route = createFileRoute("/reports")({
   component: Reports,
@@ -30,27 +32,11 @@ export const Route = createFileRoute("/reports")({
 
 const TABS = ["Sales List", "Top Products", "By Payment", "By Cashier"] as const;
 
-function rangeForPreset(preset: string): { start: string; end: string } {
-  const end = todayISO();
-  if (preset === "Yesterday") {
-    const y = addDaysISO(-1);
-    return { start: y, end: y };
-  }
-  if (preset === "This Week") return { start: addDaysISO(-6), end };
-  if (preset === "This Month") {
-    const d = new Date();
-    const start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
-    return { start, end };
-  }
-  if (preset === "Custom") return { start: end, end };
-  return { start: end, end };
-}
-
 function Reports() {
   const [tab, setTab] = useState<(typeof TABS)[number]>("Sales List");
   const [preset, setPreset] = useState("Today");
-  const [customStart, setCustomStart] = useState(todayISO());
-  const [customEnd, setCustomEnd] = useState(todayISO());
+  const [customStart, setCustomStart] = useState(localISO());
+  const [customEnd, setCustomEnd] = useState(localISO());
   const [employee, setEmployee] = useState("");
   const [payment, setPayment] = useState("");
   const [category, setCategory] = useState("");
@@ -62,10 +48,31 @@ function Reports() {
   );
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState(0);
+  const [openSaleId, setOpenSaleId] = useState<number | null>(null);
+  const [lockFormat, setLockFormat] = useState<string | null>(null);
+  const [lockError, setLockError] = useState("");
+  const [costSale, setCostSale] = useState("");
+  const [costProduct, setCostProduct] = useState("");
+  const [costValue, setCostValue] = useState("");
+  const [costReason, setCostReason] = useState("");
+  const [costMessage, setCostMessage] = useState("");
+  const canCorrectCost = ["admin", "superadmin"].includes(String(getUser()?.role || ""));
+  const sectionOptions = [
+    ["sales", "Sales"],
+    ["debt", "Debt"],
+    ["inventory", "Inventory"],
+    ["out_of_stock", "Out of stock"],
+    ["low_stock", "Low stock"],
+    ["variance", "Payment variance"],
+  ] as const;
+  const [sections, setSections] = useState<string[]>(sectionOptions.map((item) => item[0]));
   const pageSize = 25;
 
   const range = useMemo(() => {
-    if (preset === "Custom") return { start: customStart, end: customEnd };
+    if (preset === "Custom" || preset === "Choose a day") {
+      const end = preset === "Choose a day" ? customStart : customEnd;
+      return { start: customStart, end: end < customStart ? customStart : end };
+    }
     return rangeForPreset(preset);
   }, [preset, customStart, customEnd]);
 
@@ -82,8 +89,19 @@ function Reports() {
     [range, employee, payment, category, customer, q],
   );
 
+  const reportUser = getUser();
+  const reportActions = Array.isArray(reportUser?.effective_permissions)
+    ? reportUser.effective_permissions.map(String)
+    : null;
+  const canOpenReports = reportActions
+    ? reportActions.includes("reports.view_all")
+    : ["viewer", "manager", "admin", "superadmin"].includes(
+        String(reportUser?.role || "").toLowerCase(),
+      );
   const dataQ = useQuery({
     queryKey: ["reports-data", filterParams],
+    enabled: canOpenReports,
+    retry: false,
     queryFn: () =>
       GET<any>("/reports/data", {
         start: filterParams.start,
@@ -100,13 +118,16 @@ function Reports() {
   const summary = data.summary || {};
   const topProducts = Array.isArray(data.top_products) ? data.top_products : [];
   const byPayment = Array.isArray(data.by_payment) ? data.by_payment : [];
+  const collectedMethods = Array.isArray(data.collected_methods) ? data.collected_methods : [];
   const hourly = Array.isArray(data.hourly) ? data.hourly : [];
   const cashiers = Array.isArray(data.cashiers) ? data.cashiers : [];
   const sales = Array.isArray(data.sales) ? data.sales : [];
   const meta = data.meta || {};
   const currency = data.currency || "KES";
 
-  const payTotal = byPayment.reduce((s: number, p: any) => s + Number(p.total || 0), 0) || 1;
+  const payTotal = collectedMethods
+    .filter((p: any) => p.method !== "Credit issued")
+    .reduce((s: number, p: any) => s + Number(p.collected || 0), 0) || 1;
   const maxHourly = Math.max(1, ...hourly.map((h: any) => Number(h.total || 0)));
 
   const sortedSales = useMemo(() => {
@@ -131,21 +152,36 @@ function Reports() {
   const pageCount = Math.max(1, Math.ceil(sortedSales.length / pageSize));
   const pageRows = sortedSales.slice(page * pageSize, page * pageSize + pageSize);
 
-  async function doExport(format: string, openPrint = false) {
+  async function doExport(format: string, password: string) {
     try {
       setExporting(format);
-      const qs = exportQuery({ ...filterParams, format, ...(openPrint ? { print: "1" } : {}) });
-      if (format === "html" && openPrint) {
-        window.open(`/api/reports/export?${qs}`, "_blank");
+      setLockError("");
+      const ext = format === "csv" ? "zip" : format;
+      if (!sections.length) {
+        setLockError("Select at least one section.");
         return;
       }
-      await downloadApi(`/reports/export?${qs}`, `MBT_Sales.${format}`);
-      toast.success(`${format.toUpperCase()} downloaded`);
+      await downloadApiPost(
+        "/reports/export",
+        { ...filterParams, format, password, confirm: password, sections },
+        `MBT_Sales.${ext}`,
+      );
+      setLockFormat(null);
+      toast.success(format === "csv" ? "Encrypted ZIP downloaded" : `${format.toUpperCase()} encrypted and downloaded`);
     } catch (e: any) {
-      toast.error(e?.message || "Export failed");
+      setLockError(e?.message || "Export failed");
     } finally {
       setExporting(null);
     }
+  }
+
+  function printReport() {
+    const ok = window.confirm(
+      "A printed page is not encrypted. Anyone who can see the paper can read the report. Continue?",
+    );
+    if (!ok) return;
+    const qs = exportQuery({ ...filterParams, format: "html", print: "1" });
+    window.open(`/api/reports/export?${qs}`, "_blank");
   }
 
   function toggleSort(key: typeof sortKey) {
@@ -157,8 +193,51 @@ function Reports() {
     setPage(0);
   }
 
+  if (!canOpenReports || data?.error) {
+    return (
+      <AppShell title="Reports">
+        <PageHeader
+          eyebrow="Operations"
+          title="Reports"
+          icon={<BarChart3 className="h-4 w-4" />}
+          description="This login cannot open the shop report."
+        />
+        <Card className="p-4">
+          <div className="text-sm font-semibold text-text">This report is not available for your login.</div>
+          <p className="mt-1 text-sm text-text2">
+            A manager can open sales, profit, and inventory reports. Your own till totals stay on the dashboard.
+          </p>
+        </Card>
+      </AppShell>
+    );
+  }
+  if (dataQ.isPending || dataQ.isLoading) {
+    return (
+      <AppShell title="Reports">
+        <PageHeader
+          eyebrow="Operations"
+          title="Reports"
+          icon={<BarChart3 className="h-4 w-4" />}
+          description="Loading this report."
+        />
+        <Card className="p-4 text-sm text-text2">Loading the report…</Card>
+      </AppShell>
+    );
+  }
   return (
     <AppShell title="Reports">
+      <ExportLockDialog
+        open={lockFormat != null}
+        kind={lockFormat === "csv" ? "CSV" : lockFormat === "pdf" ? "PDF" : "Excel workbook"}
+        busy={!!exporting}
+        error={lockError}
+        onCancel={() => {
+          if (!exporting) setLockFormat(null);
+        }}
+        onConfirm={(password) => {
+          if (lockFormat) void doExport(lockFormat, password);
+        }}
+      />
       <PageHeader
         eyebrow="Operations"
         title="Reports"
@@ -170,7 +249,10 @@ function Reports() {
               variant="secondary"
               className="min-h-[44px]"
               disabled={!!exporting}
-              onClick={() => doExport("xlsx")}
+              onClick={() => {
+                setLockError("");
+                setLockFormat("xlsx");
+              }}
             >
               <FileSpreadsheet className="h-4 w-4" /> Excel
             </Button>
@@ -178,7 +260,10 @@ function Reports() {
               variant="secondary"
               className="min-h-[44px]"
               disabled={!!exporting}
-              onClick={() => doExport("csv")}
+              onClick={() => {
+                setLockError("");
+                setLockFormat("csv");
+              }}
             >
               <Download className="h-4 w-4" /> CSV
             </Button>
@@ -186,7 +271,10 @@ function Reports() {
               variant="secondary"
               className="min-h-[44px]"
               disabled={!!exporting}
-              onClick={() => doExport("pdf")}
+              onClick={() => {
+                setLockError("");
+                setLockFormat("pdf");
+              }}
             >
               <FileText className="h-4 w-4" /> PDF
             </Button>
@@ -194,7 +282,7 @@ function Reports() {
               variant="primary"
               className="min-h-[44px]"
               disabled={!!exporting}
-              onClick={() => doExport("html", true)}
+              onClick={printReport}
             >
               <Printer className="h-4 w-4" /> Print
             </Button>
@@ -214,15 +302,15 @@ function Reports() {
               }}
               className="mt-1 min-h-[44px]"
             >
-              {["Today", "Yesterday", "This Week", "This Month", "Custom"].map((p) => (
+              {["Today", "Yesterday", "Choose a day", "This Week", "Last Week", "This Month", "Last Month", "This Year", "Custom"].map((p) => (
                 <option key={p}>{p}</option>
               ))}
             </Select>
           </label>
-          {preset === "Custom" ? (
+          {preset === "Custom" || preset === "Choose a day" ? (
             <>
               <label className="block text-xs font-semibold text-text2">
-                Start
+                {preset === "Choose a day" ? "Day" : "Start"}
                 <Input
                   type="date"
                   value={customStart}
@@ -230,6 +318,7 @@ function Reports() {
                   className="mt-1 min-h-[44px]"
                 />
               </label>
+              {preset === "Custom" ? (
               <label className="block text-xs font-semibold text-text2">
                 End
                 <Input
@@ -239,6 +328,7 @@ function Reports() {
                   className="mt-1 min-h-[44px]"
                 />
               </label>
+              ) : null}
             </>
           ) : (
             <div className="text-xs text-text2 flex items-end gap-1 pb-3">
@@ -327,6 +417,123 @@ function Reports() {
         </div>
       </Card>
 
+      <Card className="mb-4 p-4">
+        <div className="mb-2 text-xs font-semibold text-text2">
+          Include in the file · {sections.length} selected
+        </div>
+        <div className="flex flex-wrap gap-3">
+          {sectionOptions.map(([key, label]) => (
+            <label key={key} className="flex min-h-[36px] items-center gap-2 text-sm text-text">
+              <input
+                type="checkbox"
+                checked={sections.includes(key)}
+                onChange={(e) => {
+                  setSections((current) =>
+                    e.target.checked ? [...current, key] : current.filter((item) => item !== key),
+                  );
+                }}
+              />
+              {label}
+            </label>
+          ))}
+          <button
+            type="button"
+            className="text-sm font-semibold text-gold"
+            onClick={() => setSections(sectionOptions.map((item) => item[0]))}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            className="text-sm font-semibold text-text2"
+            onClick={() => setSections([])}
+          >
+            Clear
+          </button>
+        </div>
+        <p className="mt-2 text-xs text-text2">
+          Excel and PDF use this choice. Out of stock is only products with zero quantity. It is not the full inventory list.
+        </p>
+      </Card>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+        <Card className="p-4">
+          <div className="text-xs font-semibold text-text2">Sale value</div>
+          <div className="mt-1 text-xl font-bold">{KES(summary.sales_value ?? summary.total_revenue ?? 0, currency)}</div>
+          <div className="mt-1 text-xs text-text2">What was sold. This is not cash in the drawer.</div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-xs font-semibold text-text2">Money collected</div>
+          <div className="mt-1 text-xl font-bold">{KES(summary.collected ?? 0, currency)}</div>
+          <div className="mt-1 text-xs text-text2">
+            Cash {KES(summary.cash_collected ?? 0, currency)} · M-Pesa {KES(summary.mpesa_collected ?? 0, currency)} · Card {KES(summary.card_collected ?? 0, currency)} · Bank {KES(summary.bank_collected ?? 0, currency)}
+          </div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-xs font-semibold text-text2">Credit issued</div>
+          <div className="mt-1 text-xl font-bold">{KES(summary.credit_issued ?? 0, currency)}</div>
+          <div className="mt-1 text-xs text-text2">
+            Left unpaid when the sale was made. Still owed now {KES(summary.outstanding_on_sales ?? 0, currency)}. A later repayment is not a new sale.
+          </div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-xs font-semibold text-text2">
+            {Number(summary.uncosted_lines || 0) > 0 ? "Verified gross profit" : "Gross profit"}
+          </div>
+          <div className="mt-1 text-xl font-bold">
+            {summary.profit == null ? "—" : KES(summary.profit, currency)}
+          </div>
+          <div className="mt-1 text-xs text-text2">
+            {summary.profit == null
+              ? "Hidden for this login."
+              : `Cost of goods ${KES(summary.cogs || 0, currency)}. ${
+                  Number(summary.uncosted_lines || 0) > 0
+                    ? `${summary.uncosted_lines} lines, ${Number(summary.uncosted_units || 0)} units across ${Number(summary.uncosted_products || 0)} products, ${KES(summary.uncosted_revenue || 0, currency)}, have no cost and are not in this profit.`
+                    : "Every sold line in this list has a cost. This is not net profit."
+                }`}
+          </div>
+        </Card>
+      </div>
+
+      {canCorrectCost && Number(summary.uncosted_lines || 0) > 0 ? (
+        <Card className="p-4 mb-4">
+          <div className="text-sm font-semibold">Record a missing cost</div>
+          <p className="mt-1 text-xs text-text2">
+            This changes historical profit for that line. The sale total stays as it was. Use a supplier invoice or goods receipt, not a guess.
+          </p>
+          <div className="mt-3 grid grid-cols-2 lg:grid-cols-4 gap-2">
+            <Input aria-label="Sale id" placeholder="Sale id" value={costSale} onChange={(e) => setCostSale(e.target.value)} />
+            <Input aria-label="Product id" placeholder="Product id" value={costProduct} onChange={(e) => setCostProduct(e.target.value)} />
+            <Input aria-label="Unit cost" placeholder="Unit cost" value={costValue} onChange={(e) => setCostValue(e.target.value)} />
+            <Input aria-label="Reason" placeholder="Reason or invoice" value={costReason} onChange={(e) => setCostReason(e.target.value)} />
+          </div>
+          <div className="mt-2 flex items-center gap-3">
+            <Button
+              type="button"
+              variant="primary"
+              onClick={async () => {
+                setCostMessage("");
+                const result = await POST<any>("/cost-reconciliation", {
+                  sale_id: Number(costSale),
+                  product_id: Number(costProduct),
+                  unit_cost: Number(costValue),
+                  reason: costReason,
+                });
+                if (!result || result.error) {
+                  setCostMessage(result?.error || "The cost was not recorded.");
+                  return;
+                }
+                setCostMessage(`Recorded. Sale total remains ${KES(result.sale_total, currency)}.`);
+                setCostReason("");
+              }}
+            >
+              Save cost
+            </Button>
+            {costMessage ? <span className="text-xs text-text2">{costMessage}</span> : null}
+          </div>
+        </Card>
+      ) : null}
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
         <Card className="p-5 lg:col-span-2">
           <SectionTitle>
@@ -355,19 +562,22 @@ function Reports() {
           </div>
         </Card>
         <Card className="p-5">
-          <SectionTitle>By Payment</SectionTitle>
+          <SectionTitle>Money collected by method</SectionTitle>
+          <p className="mb-2 text-xs text-text2">
+            A split sale is divided across the methods used. Credit issued is shown separately and is not cash.
+          </p>
           <ul className="space-y-3 text-sm">
-            {byPayment.length === 0 ? (
+            {collectedMethods.length === 0 ? (
               <li className="text-text2">No sales in range</li>
             ) : (
-              byPayment.map((r: any) => {
-                const pct = Math.round((Number(r.total || 0) / payTotal) * 100);
+              collectedMethods.map((r: any) => {
+                const pct = Math.min(100, Math.round((Number(r.collected || 0) / payTotal) * 100));
                 return (
-                  <li key={r.payment_method}>
+                  <li key={r.method}>
                     <div className="flex justify-between text-text2 mb-1">
-                      <span className="capitalize">{r.payment_method || "cash"}</span>
+                      <span>{r.method}</span>
                       <span className="text-text font-semibold">
-                        {pct}% · {KES(r.total, currency)}
+                        {pct}% · {KES(r.collected, currency)}
                       </span>
                     </div>
                     <div className="h-1.5 rounded-full bg-panel overflow-hidden">
@@ -454,7 +664,15 @@ function Reports() {
             >
               {pageRows.map((r: any) => (
                 <tr key={r.id || r.receipt_number}>
-                  <td className="px-4 py-2.5 font-mono text-text">{r.receipt_number}</td>
+                  <td className="px-4 py-2.5 font-mono text-text">
+                    <button
+                      type="button"
+                      className="font-semibold text-gold hover:underline"
+                      onClick={() => setOpenSaleId(Number(r.id))}
+                    >
+                      {r.receipt_number}
+                    </button>
+                  </td>
                   <td className="px-4 py-2.5 text-text2 tabular-nums">
                     {(r.created_at || "").slice(0, 16)}
                   </td>
@@ -494,6 +712,7 @@ function Reports() {
           </>
         )}
       </Card>
+      <SaleReceiptDialog saleId={openSaleId} currency={currency} onClose={() => setOpenSaleId(null)} />
     </AppShell>
   );
 }

@@ -1,5 +1,6 @@
 """MBT POS - Inventory | MugoByte Technologies"""
 import logging
+import os
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore    import *
@@ -14,7 +15,8 @@ from desktop.utils.widgets import (Card, H2, Caption, PrimaryBtn, SecondaryBtn,
                                     apply_table_row_backgrounds, table_row_bg_hex,
                                     align_header_right)
 from desktop.utils.security import (has_permission, require_permission,
-                                     ask_superadmin_pin, ROLE_SUPERADMIN)
+                                     ask_superadmin_pin, collect_superadmin_pin,
+                                     ROLE_SUPERADMIN)
 from desktop.utils.option_lists import STOCK_ADJUSTMENT_REASONS, PRODUCT_STATUSES
 from desktop.utils.select_controls import (
     SearchableSelect, ReasonSelect, Select, ReasonDialog,
@@ -39,44 +41,144 @@ def _safe_float(v, default=0.0):
         return default
 
 
+def _issue_since_label(raw):
+    """Show a full minute, not an elided year-month stub."""
+    text = str(raw or '').strip().replace('T', ' ')
+    if len(text) >= 16 and text[4:5] == '-' and text[7:8] == '-':
+        return text[:16]
+    return text
+
+
 def _fmt_stock(v, unit=None):
-    """Display stock — prefer whole numbers; one decimal only when truly fractional."""
-    f = _safe_float(v, 0)
-    if abs(f - round(f)) < 0.05:
-        return str(int(round(f)))
-    # Continuous units (kg, L, m): one clean decimal, never trailing noise
-    return f"{f:.1f}".rstrip('0').rstrip('.') if abs(f) >= 0.1 else f"{f:.2f}"
+    """Display stock to the stored precision, without trailing zeros."""
+    text = f"{_safe_float(v, 0):.4f}".rstrip('0').rstrip('.')
+    return text or '0'
 
 
-def _stock_pill(row_i, label, tone, tooltip=''):
-    """
-    Unified stock badge — color-coded pill, right-aligned in the Stock column.
-    tone: err (OUT) | warn (low) | ok (in stock). Label stays short (OUT / qty).
-    """
+def _stock_item(label, tone, tooltip=''):
+    """Stock cell drawn as text so a refresh does not build a widget per row."""
+    tone_key = {'err': 'err', 'warn': 'warn', 'ok': 'ok'}.get(tone, 'text')
+    item = tbl_right(label, tone=tone_key)
+    if tooltip:
+        item.setToolTip(tooltip)
     if tone == 'err':
-        bg, fg = C['err'], C.get('on_danger', '#FFFFFF')
-    elif tone == 'warn':
-        bg, fg = C['warn'], C.get('gold_fg', '#0B1220')
-    else:
-        bg, fg = C.get('ok_dim', C['card2']), C['ok']
-    badge = QLabel(label)
-    badge.setAlignment(Qt.AlignCenter)
-    badge.setFixedHeight(22)
-    # Size to contents so "OUT" / "41.5" never clip inside the pill
-    badge.adjustSize()
-    badge.setMinimumWidth(max(44, badge.sizeHint().width() + 16))
-    badge.setToolTip(tooltip)
-    badge.setStyleSheet(
-        f"QLabel {{ background:{bg}; color:{fg}; border:none; border-radius:6px; "
-        f"font-size:11px; font-weight:800; padding:0 8px; }}")
-    wrap = QWidget()
-    wrap.setAutoFillBackground(True)
-    wrap.setStyleSheet(f'background: {table_row_bg_hex(row_i)}; border: none;')
-    wl = QHBoxLayout(wrap)
-    wl.setContentsMargins(6, 4, 10, 4)
-    wl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    wl.addWidget(badge)
-    return wrap
+        item.setData(Qt.UserRole + 40, 'out_of_stock')
+    return item
+
+
+class _ElideLabel(QLabel):
+    """Single-line label. The full text stays in the tooltip.
+
+    ``cap`` limits how much width a warning badge may claim so the product
+    name keeps the cell. A cap of 0 means the label prefers its own text.
+    """
+
+    def __init__(self, text, parent=None, cap=0):
+        super().__init__(parent)
+        self._full = text or ''
+        self._cap = int(cap or 0)
+        self.setToolTip(self._full)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setText(self._full)
+
+    def _height(self):
+        return max(18, self.fontMetrics().height())
+
+    def _text_width(self):
+        return self.fontMetrics().horizontalAdvance(self._full) + 4
+
+    def minimumSizeHint(self):
+        if self._cap:
+            return QSize(min(56, self._text_width()), self._height())
+        return QSize(min(96, self._text_width()), self._height())
+
+    def sizeHint(self):
+        width = self._text_width()
+        if self._cap:
+            width = min(width, self._cap)
+        return QSize(width, self._height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = max(0, self.contentsRect().width())
+        elided = self.fontMetrics().elidedText(self._full, Qt.ElideRight, width)
+        if self.text() != elided:
+            self.setText(elided)
+
+
+class _FlowLayout(QLayout):
+    """Wrap toolbar buttons so they cannot force the inventory page wider than the window."""
+
+    def __init__(self, parent=None, spacing=10):
+        super().__init__(parent)
+        self._items = []
+        self.setSpacing(spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect, test_only):
+        x = rect.x()
+        y = rect.y()
+        line_height = 0
+        spacing = self.spacing()
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + spacing
+            if next_x - spacing > rect.right() and line_height > 0:
+                x = rect.x()
+                y = y + line_height + spacing
+                next_x = x + hint.width() + spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y()
+
+
+# Floors stay readable. Caps stop one long SKU or category from pushing Actions off-screen.
+_COL_FLOOR = {0: 168, 1: 96, 2: 112, 3: 156, 4: 156, 5: 76, 6: 64, 7: 204}
+_COL_CAP = {1: 168, 2: 188, 3: 220, 4: 220, 5: 120, 6: 96, 7: 220}
 
 
 class InventoryTab(QWidget):
@@ -91,7 +193,10 @@ class InventoryTab(QWidget):
         return (self.user.get('user') or self.user).get('role', 'cashier')
 
     def _build(self):
-        lay, _ = page_layout(self)  # 20/18 rhythm
+        lay, self._page_scroll = page_layout(self)  # 20/18 rhythm
+        page = self._page_scroll.widget()
+        if page is not None:
+            page.setMinimumWidth(0)
 
         chrome, _ = PageChrome(
             'Inventory',
@@ -100,20 +205,122 @@ class InventoryTab(QWidget):
 
         # Toolbar: search + primary + secondary + ghost
         tb = QHBoxLayout(); tb.setSpacing(10)
-        self._search = SearchBar('Search by name or SKU\u2026')
+        self._search = SearchBar('Search name, SKU, or barcode\u2026')
+        self._search.setAccessibleName('Search products')
         self._search.textChanged.connect(self._filter)
         tb.addWidget(self._search, 1)
+        self._cost_filter = QComboBox()
+        self._cost_filter.setMinimumHeight(40)
+        self._cost_filter.setMinimumWidth(220)
+        for label, code in (
+            ('All costing', ''),
+            ('Missing buying price', 'missing_price'),
+            ('Zero or invalid cost', 'zero_or_invalid'),
+            ('Missing FIFO layer', 'missing_fifo'),
+            ('Stock without cost', 'stock_without_cost'),
+            ('Costing needs review', 'inconsistent'),
+            ('Costing complete', 'complete'),
+        ):
+            self._cost_filter.addItem(label, code)
+        self._cost_filter.currentIndexChanged.connect(self._filter)
+        tb.addWidget(self._cost_filter)
+        lay.addLayout(tb)
+
+        filt = QHBoxLayout()
+        filt.setSpacing(10)
+        self._status_filter = QComboBox()
+        self._status_filter.setMinimumHeight(40)
+        self._status_filter.setAccessibleName('Product status')
+        for label, code in (
+            ('All products', 'all'),
+            ('In stock', 'in'),
+            ('Low stock', 'low'),
+            ('Out of stock', 'out'),
+        ):
+            self._status_filter.addItem(label, code)
+        self._status_filter.currentIndexChanged.connect(self._filter)
+        filt.addWidget(self._status_filter)
+
+        self._category_filter = QComboBox()
+        self._category_filter.setMinimumHeight(40)
+        self._category_filter.setMinimumWidth(180)
+        self._category_filter.setAccessibleName('Product category')
+        self._category_filter.addItem('All categories', 'all')
+        self._category_filter.addItem('Uncategorised', '__uncategorised__')
+        self._category_filter.currentIndexChanged.connect(self._filter)
+        filt.addWidget(self._category_filter, 1)
+
+        self._sort_filter = QComboBox()
+        self._sort_filter.setMinimumHeight(40)
+        self._sort_filter.setAccessibleName('Sort products')
+        for label, code in (
+            ('Name A\u2013Z', 'name_asc'),
+            ('Name Z\u2013A', 'name_desc'),
+            ('Lowest stock first', 'stock_asc'),
+            ('Highest stock first', 'stock_desc'),
+            ('Recently added', 'created'),
+            ('Recently updated', 'updated'),
+        ):
+            self._sort_filter.addItem(label, code)
+        self._sort_filter.currentIndexChanged.connect(self._filter)
+        filt.addWidget(self._sort_filter)
+
+        self._shown = Caption('0 products')
+        self._shown.setAccessibleName('Matching products')
+        filt.addWidget(self._shown)
+        clear = GhostBtn('Clear filters', 40)
+        clear.setAccessibleName('Clear filters')
+        clear.setToolTip('Show every product, sorted by name')
+        clear.clicked.connect(self._clear_filters)
+        filt.addWidget(clear)
+        lay.addLayout(filt)
+
+        # Buttons wrap onto extra rows. A single non-wrapping bar was wider than
+        # the till and pushed the product table, including Actions, past the window.
+        tools = _FlowLayout(spacing=10)
+        self._tool_flow = tools
 
         if has_permission(self.user, 'inventory.create'):
             add = PrimaryBtn('+ Add Product', 40)
             add.clicked.connect(self._add)
-            tb.addWidget(add)
+            tools.addWidget(add)
 
-        cats_btn = SecondaryBtn('Category Visuals', 40)
-        cats_btn.setToolTip('Assign offline icons or images to product categories')
-        cats_btn.clicked.connect(self._manage_categories)
-        tb.addWidget(cats_btn)
+        if has_permission(self.user, 'categories.manage'):
+            cats_btn = SecondaryBtn('Shop categories', 40)
+            cats_btn.setToolTip('Add, rename, or remove categories for this shop')
+            cats_btn.clicked.connect(self._manage_categories)
+            tools.addWidget(cats_btn)
 
+        if has_permission(self.user, 'inventory.receive'):
+            recv = SecondaryBtn('Receive Stock', 40)
+            recv.setToolTip('Receive a supplier delivery. No extra PIN.')
+            recv.clicked.connect(self._receive_stock_dialog)
+            tools.addWidget(recv)
+        if has_permission(self.user, 'inventory.view'):
+            from desktop.dialogs.restock_dialog import can_open_restock
+            if can_open_restock(self.user):
+                restock_btn = SecondaryBtn('Restock Lists', 40)
+                restock_btn.setToolTip('Lists of products to buy. This does not change stock or the open sale.')
+                restock_btn.clicked.connect(self._open_restock)
+                tools.addWidget(restock_btn)
+            issues_btn = SecondaryBtn('Issues', 40)
+            issues_btn.setToolTip('Business issues for stock and products. A sale is not blocked.')
+            issues_btn.clicked.connect(self._open_issues)
+            batches_btn = SecondaryBtn('Batches', 40)
+            batches_btn.setToolTip('Every delivery batch, including finished batches')
+            batches_btn.clicked.connect(self._open_batches)
+            tools.addWidget(batches_btn)
+            tools.addWidget(issues_btn)
+            count_btn = SecondaryBtn('Stocktake', 40)
+            count_btn.setToolTip('Count stock. Applying the count is Super-Admin only.')
+            count_btn.clicked.connect(self._open_stocktake)
+            tools.addWidget(count_btn)
+
+        if has_permission(self.user, 'inventory.receive') and self._role() != ROLE_SUPERADMIN:
+            ask = SecondaryBtn('Request Adjustment', 40)
+            ask.setToolTip('Ask a Super-Admin to change stock. This does not change stock.')
+            ask.clicked.connect(self._request_adjustment_dialog)
+            tools.addWidget(ask)
         if self._role() == ROLE_SUPERADMIN:
             adj = SecondaryBtn('Adjust Stock', 40)
             try:
@@ -122,19 +329,19 @@ class InventoryTab(QWidget):
             except Exception:
                 pass
             adj.clicked.connect(self._adjust_stock_dialog)
-            tb.addWidget(adj)
-            recv = SecondaryBtn('Receive Stock', 40)
-            recv.setToolTip('Receive delivery from a supplier (increases stock)')
-            recv.clicked.connect(self._receive_stock_dialog)
-            tb.addWidget(recv)
+            tools.addWidget(adj)
+            pending = SecondaryBtn('Adjustment Requests', 40)
+            pending.setToolTip('Approve or reject cashier stock-adjustment requests')
+            pending.clicked.connect(self._review_adjustment_requests)
+            tools.addWidget(pending)
             sups = SecondaryBtn('Suppliers', 40)
             sups.clicked.connect(self._suppliers_dialog)
-            tb.addWidget(sups)
+            tools.addWidget(sups)
 
         exp = SecondaryBtn('Export Excel', 40)
         exp.setToolTip('Export inventory snapshot and stock movements to Excel')
         exp.clicked.connect(self._export_inventory)
-        tb.addWidget(exp)
+        tools.addWidget(exp)
 
         ref = GhostBtn('Refresh', 40)
         try:
@@ -143,8 +350,11 @@ class InventoryTab(QWidget):
         except Exception:
             pass
         ref.clicked.connect(self.refresh)
-        tb.addWidget(ref)
-        lay.addLayout(tb)
+        tools.addWidget(ref)
+        tool_host = QWidget()
+        tool_host.setLayout(tools)
+        tool_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        lay.addWidget(tool_host)
 
         # â”€â”€ Table in card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         wrap = Card()
@@ -152,6 +362,7 @@ class InventoryTab(QWidget):
         self._tbl = make_table(
             ['Name', 'SKU', 'Category', 'Price', 'Cost', 'Stock', 'Unit', 'Actions'],
             stretch_col=0, row_height=56)
+        self._tbl.cellClicked.connect(self._on_cell_clicked)
         self._tbl.setAlternatingRowColors(False)  # zebra via BackgroundRole only
         hdr = self._tbl.horizontalHeader()
         hdr.setSectionsClickable(True)
@@ -162,29 +373,31 @@ class InventoryTab(QWidget):
             f"font-size:11px; font-weight:700; letter-spacing:0.6px; "
             f"padding:10px 12px; border:none; border-bottom:2px solid {C['border2']}; }}")
         # Category shows retail category (not supplier tags); tooltips carry source.
-        widths = {
-            1: 88,    # SKU
-            2: 200,   # Category — wider so labels don't mid-word truncate
-            3: 122,   # Price
-            4: 122,   # Cost — room for KES 4,450.00
-            5: 100,   # Stock — OUT / numeric pills, right-aligned
-            6: 100,   # Unit — avoid "per ..." truncation
-            7: 92,    # Actions — ⋮ control + header "Actions" fully visible
-        }
-        for col, w in widths.items():
-            mode = QHeaderView.Interactive if col == 2 else QHeaderView.Fixed
-            hdr.setSectionResizeMode(col, mode)
-            self._tbl.setColumnWidth(col, w)
-        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
-        hdr.setMinimumSectionSize(72)
+        # Widths are applied in _fit_columns so Actions stays inside a 1920 till
+        # and the horizontal bar only appears when the window is too narrow.
+        hdr.setMinimumSectionSize(56)
+        if not has_permission(self.user, 'inventory.view_cost'):
+            self._tbl.setColumnHidden(4, True)
         hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        actions_head = self._tbl.horizontalHeaderItem(7)
+        if actions_head is not None:
+            actions_head.setTextAlignment(Qt.AlignCenter)
         align_header_right(self._tbl, 3, 4, 5)
         self._tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._tbl.setWordWrap(False)
         self._tbl.setTextElideMode(Qt.ElideRight)
+        self._tbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self._tbl.setMinimumWidth(0)
         # Keep Actions header fully painted (avoid right-edge clip into scrollbar)
         self._tbl.horizontalHeader().setStretchLastSection(False)
+        self._tbl.setStyleSheet(
+            "QScrollBar:horizontal{height:14px;background:#142033;margin:0;}"
+            f"QScrollBar::handle:horizontal{{background:{C['gold']};"
+            "min-width:72px;border-radius:5px;}"
+            "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{width:0;height:0;}"
+            "QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal{background:#142033;}"
+        )
         wl.addWidget(self._tbl)
         lay.addWidget(wrap, 1)
         # Sticky-style footer card — clear gap so last table row never looks overlapped
@@ -212,6 +425,10 @@ class InventoryTab(QWidget):
 
     def on_show(self): self.refresh()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._fit_columns)
+
     def apply_theme(self, is_light=None):
         """Retint chrome + table after ThemeManager.apply (no DB reload).
 
@@ -224,16 +441,8 @@ class InventoryTab(QWidget):
             refresh_themed_widgets(self)
             self._apply_stats_style()
             # Rebuild visible rows from cached products so accents + buttons use live C
-            q = (self._search.text() or '').lower() if hasattr(self, '_search') else ''
-            if q:
-                prods = [p for p in (self.products or [])
-                         if q in (p.get('name') or '').lower()
-                         or q in (p.get('sku') or '').lower()
-                         or q in (p.get('category') or '').lower()]
-            else:
-                prods = list(self.products or [])
-            if prods:
-                self._populate(prods)
+            if self.products:
+                self._filter()
             else:
                 retint_table_items(self._tbl)
         except Exception as e:
@@ -242,18 +451,150 @@ class InventoryTab(QWidget):
     def refresh(self):
         try:
             self.products = self.api.get_products() or []
-        except Exception:
-            self.products = []
+        except Exception as e:
+            self._stats.setText(f"  Inventory is busy. Showing the last list. ({e})")
+            return
         try:
             self._categories_by_name = self.api.categories_by_name_map()
         except Exception:
             self._categories_by_name = {}
         try:
-            self._populate(self.products)
+            self._reload_category_choices()
+            self._filter()
         except Exception as e:
             self.products = []
             self._tbl.setRowCount(0)
             self._stats.setText(f"  Could not load inventory: {e}")
+        self._fit_columns()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._fit_columns)
+
+    def _lock_page_width(self):
+        """Keep the inventory page inside the window.
+
+        A wide size hint used to stretch the page past the till. The window then
+        clipped Actions, and the page scrollbar is intentionally off, so the row
+        buttons could not be reached. The table's own bar is what scrolls them.
+        """
+        scroll = getattr(self, '_page_scroll', None)
+        if scroll is None or scroll.viewport() is None:
+            return 0
+        inner = scroll.widget()
+        visible = scroll.viewport().width()
+        if inner is None or visible < 80:
+            return 0
+        inner.setMinimumWidth(0)
+        if inner.maximumWidth() != visible:
+            inner.setMaximumWidth(visible)
+        if inner.width() != visible:
+            inner.resize(visible, max(inner.height(), scroll.viewport().height()))
+        return visible
+
+    def _visible_width(self):
+        """Width the cashier can actually see, not the table's inflated size hint."""
+        table = self._tbl
+        width = table.viewport().width()
+        scroll = getattr(self, '_page_scroll', None)
+        if scroll is not None and scroll.viewport() is not None:
+            page = scroll.viewport().width() - 40
+            if page > 80 and (width < 80 or width > page + 24):
+                width = page
+        return width
+
+    def _column_pref(self, col):
+        floor = _COL_FLOOR[col]
+        cap = _COL_CAP.get(col, floor)
+        if col == 0:
+            return floor
+        if col == 7:
+            width = floor
+            for row in range(min(self._tbl.rowCount(), 40)):
+                widget = self._tbl.cellWidget(row, 7)
+                if widget is not None:
+                    width = max(width, widget.sizeHint().width() + 12)
+            return min(cap, max(floor, width))
+        fm = self._tbl.fontMetrics()
+        width = floor
+        header = self._tbl.horizontalHeaderItem(col)
+        if header is not None:
+            width = max(width, fm.horizontalAdvance(header.text()) + 36)
+        for row in range(self._tbl.rowCount()):
+            item = self._tbl.item(row, col)
+            if item is None:
+                continue
+            width = max(width, fm.horizontalAdvance(item.text()) + 36)
+            if width >= cap:
+                return cap
+        return min(cap, width)
+
+    def _fit_columns(self):
+        """Put Name, price, stock, SKU and the row buttons in the visible window.
+
+        A narrow window keeps the horizontal scrollbar so the buttons can still
+        be reached. Names ellipsize; the cell tooltip keeps the full name.
+        """
+        table = getattr(self, '_tbl', None)
+        if table is None or table.columnCount() < 8 or getattr(self, '_fitting', False):
+            return
+        visible_page = self._lock_page_width()
+        viewport = self._visible_width()
+        if visible_page and abs(table.viewport().width() - (visible_page - 40)) > 48:
+            tries = getattr(self, '_fit_tries', 0)
+            if tries < 4:
+                self._fit_tries = tries + 1
+                QTimer.singleShot(0, self._fit_columns)
+                return
+        self._fit_tries = 0
+        if viewport < 240:
+            return
+        cols = [col for col in range(table.columnCount()) if not table.isColumnHidden(col)]
+        if 0 not in cols or 7 not in cols:
+            return
+        floors = {col: _COL_FLOOR[col] for col in cols}
+        prefs = {col: max(floors[col], self._column_pref(col)) for col in cols}
+        prefs[0] = floors[0]
+        floor_sum = sum(floors.values())
+        pref_sum = sum(prefs.values())
+        if viewport >= pref_sum:
+            widths = dict(prefs)
+            widths[0] = floors[0] + (viewport - pref_sum)
+        elif viewport >= floor_sum:
+            extra = viewport - floor_sum
+            grow = [col for col in cols if col != 0 and prefs[col] > floors[col]]
+            room = sum(prefs[col] - floors[col] for col in grow)
+            widths = dict(floors)
+            given = 0
+            if room:
+                for col in grow:
+                    share = int(extra * (prefs[col] - floors[col]) / room)
+                    widths[col] = floors[col] + share
+                    given += share
+            widths[0] = floors[0] + (extra - given)
+        else:
+            widths = dict(floors)
+        planned = {col: int(widths[col]) for col in cols}
+        if (
+            all(table.columnWidth(col) == planned[col] for col in cols)
+            and table.horizontalScrollBarPolicy() == Qt.ScrollBarAsNeeded
+        ):
+            if sum(planned.values()) <= viewport + 4:
+                table.horizontalScrollBar().setValue(0)
+            return
+        self._fitting = True
+        try:
+            header = table.horizontalHeader()
+            header.setStretchLastSection(False)
+            header.setMinimumSectionSize(56)
+            for col, width in planned.items():
+                header.setSectionResizeMode(col, QHeaderView.Fixed)
+                table.setColumnWidth(col, width)
+            table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            if sum(planned.values()) <= viewport + 4:
+                table.horizontalScrollBar().setValue(0)
+        finally:
+            self._fitting = False
 
     def _manage_categories(self):
         from desktop.dialogs.category_manager import CategoryManagerDialog
@@ -293,31 +634,118 @@ class InventoryTab(QWidget):
             _log.exception('Inventory export failed')
             QMessageBox.critical(self, 'Export Failed', str(e))
 
-    def _filter(self):
-        q = self._search.text().lower()
+    def _cost_codes(self, product):
+        health = product.get('cost_health') or {}
+        return [item.get('code') for item in (health.get('badges') or [])]
+
+    def _matches_cost_filter(self, product, code):
+        if not code:
+            return True
+        codes = set(self._cost_codes(product))
+        if code == 'zero_or_invalid':
+            return bool(codes & {'explicit_zero', 'invalid_price', 'zero_review'})
+        if code == 'inconsistent':
+            return bool(codes & {'inconsistent', 'zero_review', 'stock_without_cost'})
+        return code in codes
+
+    def _choice(self, box, default):
+        if not hasattr(self, box):
+            return default
+        value = getattr(self, box).currentData()
+        return default if value is None else value
+
+    def _reload_category_choices(self):
+        from desktop.utils.inventory_filters import assigned_category
+        box = self._category_filter
+        current = box.currentData()
+        names = []
+        seen = set()
         try:
-            self._populate([p for p in self.products
-                            if q in p.get('name','').lower()
-                            or q in (p.get('sku') or '').lower()
-                            or q in (p.get('category') or '').lower()])
+            for row in self.api.get_categories() or []:
+                label = assigned_category({'category': row.get('name') or ''})
+                key = label.casefold()
+                if label and key not in seen:
+                    seen.add(key)
+                    names.append(label)
+        except Exception:
+            _log.exception('Could not load shop categories')
+        for product in self.products or []:
+            label = assigned_category(product)
+            key = label.casefold()
+            if label and key not in seen:
+                seen.add(key)
+                names.append(label)
+        names.sort(key=str.casefold)
+        box.blockSignals(True)
+        box.clear()
+        box.addItem('All categories', 'all')
+        for label in names:
+            box.addItem(label, label)
+        box.addItem('Uncategorised', '__uncategorised__')
+        index = box.findData(current if current is not None else 'all')
+        box.setCurrentIndex(index if index >= 0 else 0)
+        box.blockSignals(False)
+
+    def _clear_filters(self):
+        self._search.blockSignals(True)
+        self._search.clear()
+        self._search.blockSignals(False)
+        for box_name, data in (
+            ('_status_filter', 'all'),
+            ('_category_filter', 'all'),
+            ('_sort_filter', 'name_asc'),
+            ('_cost_filter', ''),
+        ):
+            box = getattr(self, box_name)
+            box.blockSignals(True)
+            index = box.findData(data)
+            box.setCurrentIndex(index if index >= 0 else 0)
+            box.blockSignals(False)
+        self._filter()
+
+    def _filter(self):
+        from desktop.utils.inventory_filters import filter_inventory, sort_inventory
+        q = self._search.text()
+        code = self._choice('_cost_filter', '')
+        try:
+            matched = filter_inventory(
+                self.products,
+                query=q,
+                status=self._choice('_status_filter', 'all'),
+                category=self._choice('_category_filter', 'all'),
+            )
+            matched = [p for p in matched if self._matches_cost_filter(p, code)]
+            matched = sort_inventory(matched, self._choice('_sort_filter', 'name_asc'))
+            self._populate(matched)
+            shown = f"{len(matched)} product" if len(matched) == 1 else f"{len(matched)} products"
+            if hasattr(self, '_shown'):
+                self._shown.setText(shown)
+            if not matched and self.products:
+                self._stats.setText('  No products match these filters.')
         except Exception as e:
             _log.exception('Inventory filter error')
             self._stats.setText(f"  Could not filter inventory: {e}")
 
     def _populate(self, prods):
+        self._tbl.setUpdatesEnabled(False)
+        try:
+            self._populate_rows(prods)
+        finally:
+            self._tbl.setUpdatesEnabled(True)
+
+    def _populate_rows(self, prods):
         self._tbl.setRowCount(0)
         cfg  = self.config_getter() or {}
         cur  = cfg.get('currency_symbol', 'KES')
         low  = 0
         can_edit   = has_permission(self.user, 'inventory.edit_info')
-        can_delete = has_permission(self.user, 'inventory.create')
+        can_delete = has_permission(self.user, 'inventory.delete')
 
         for i, p in enumerate(prods):
             try:
                 self._populate_row(i, p, cur, can_edit, can_delete)
-                stock = _safe_float(p.get('stock'), 0)
-                mins = _safe_int(p.get('min_stock'), 5)
-                if stock <= mins:
+                from desktop.utils.inventory_filters import stock_band
+                if stock_band(p) == 'low':
                     low += 1
             except Exception as e:
                 _log.warning(f"Skipping product row {p.get('id')}: {e}")
@@ -325,10 +753,20 @@ class InventoryTab(QWidget):
                 self._tbl.setItem(i, 0, tbl_item(p.get('name', '?') or '?'))
                 self._tbl.setItem(i, 5, tbl_center('\u2014', C['warn']))
 
-        tot = sum(_safe_float(p.get('price')) * _safe_float(p.get('stock')) for p in prods)
-        self._stats.setText(
-            f"  {len(prods)} products  \u00b7  {low} low stock  \u00b7  "
-            f"Stock value: {cur} {tot:,.2f}")
+        stats = f"  {len(prods)} products  \u00b7  {low} low stock"
+        review = 0
+        for product in (self.products or prods):
+            if any(code != 'complete' for code in self._cost_codes(product)):
+                review += 1
+        if review:
+            stats += f"  \u00b7  {review} costing warnings \u00b7 valuation incomplete where a buying price or FIFO layer is missing"
+        if has_permission(self.user, 'inventory.view_cost'):
+            try:
+                value = float((self.api.inventory_value() or {}).get('value') or 0)
+            except Exception:
+                value = 0
+            stats += f"  \u00b7  FIFO value: {cur} {value:,.2f}"
+        self._stats.setText(stats)
         # Final pass — guarantee every visible row has theme-matched zebra roles
         apply_table_row_backgrounds(self._tbl)
         # Zero-stock tint must win over zebra (scan aid vs low-stock red text alone)
@@ -338,16 +776,23 @@ class InventoryTab(QWidget):
 
     def _populate_row(self, i, p, cur, can_edit, can_delete):
         self._tbl.insertRow(i)
+        from desktop.utils.inventory_filters import stock_band
         stock = _safe_float(p.get('stock'), 0)
-        mins = _safe_int(p.get('min_stock'), 5)
-        is_low = stock <= mins
-        is_zero = stock <= 0
+        band = stock_band(p)
+        is_low = band == 'low'
+        is_zero = band == 'out'
 
         from desktop.utils.display_category import display_category, normalize_product_name
+        from desktop.utils.inventory_filters import assigned_category
         raw_name = p.get('name', '') or ''
         name = normalize_product_name(raw_name)
         sku = p.get('sku', '') or ''
-        cat_label, cat_tip = display_category(p.get('category', '') or '', raw_name)
+        raw_cat = assigned_category(p)
+        known = getattr(self, '_categories_by_name', {}) or {}
+        if raw_cat and raw_cat.casefold() in known:
+            cat_label, cat_tip = raw_cat, raw_cat
+        else:
+            cat_label, cat_tip = display_category(p.get('category', '') or '', raw_name)
         unit = p.get('unit', 'pcs') or 'pcs'
         price_s = f"{cur} {_safe_float(p.get('price')):,.2f}"
         cost_s = f"{cur} {_safe_float(p.get('cost_price')):,.2f}"
@@ -355,15 +800,51 @@ class InventoryTab(QWidget):
         name_item = tbl_item(name, tone='text')
         name_item.setToolTip(raw_name if raw_name != name else name)
         self._tbl.setItem(i, 0, name_item)
+        try:
+            from desktop.utils.product_photo import ProductPhotoTile
+            tile = ProductPhotoTile(p.get('image_path') or '', size=36)
+            tile.setEnabled(bool(can_edit))
+            tile.choose = lambda pid=p.get('id'): self._edit(pid) if can_edit else None
+            name_wrap = QWidget()
+            name_wrap.setStyleSheet('background:transparent;')
+            name_wrap.setMinimumWidth(0)
+            name_wrap.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+            name_wrap.setToolTip(raw_name if raw_name else name)
+            name_lay = QHBoxLayout(name_wrap)
+            name_lay.setContentsMargins(4, 0, 8, 0)
+            name_lay.setSpacing(8)
+            name_lay.addWidget(tile)
+            name_label = _ElideLabel(name)
+            name_label.setStyleSheet(f"color:{C['text']}; background:transparent; font-size:13px;")
+            name_lay.addWidget(name_label, 1)
+            badge_codes = [code for code in self._cost_codes(p) if code != 'complete']
+            if badge_codes:
+                health = p.get('cost_health') or {}
+                label = ''
+                tone = 'warn'
+                for item in health.get('badges') or []:
+                    if item.get('code') == badge_codes[0]:
+                        label = item.get('label') or badge_codes[0]
+                        tone = item.get('tone') or 'warn'
+                        break
+                colour = {'err': C.get('err', '#b42318'), 'ok': C.get('ok', '#067647')}.get(
+                    tone, C.get('warn', '#b54708'),
+                )
+                badge = _ElideLabel(label, cap=120)
+                badge.setStyleSheet(
+                    f"color:{colour}; background:transparent; font-size:11px; font-weight:700;"
+                )
+                name_lay.addWidget(badge)
+                name_item.setToolTip(label)
+            self._tbl.setCellWidget(i, 0, name_wrap)
+        except Exception:
+            _log.exception('Product photo tile failed')
 
         sku_item = tbl_item(sku if sku else '—', tone='text2' if not sku else 'text')
         sku_item.setToolTip(sku or 'No SKU')
         self._tbl.setItem(i, 1, sku_item)
 
-        # Always a real category label — prefer inferred; soft "General" over Uncategorized spam
-        if not cat_label or cat_label in ('—', '-', 'N/A', 'Uncategorized'):
-            cat_label = 'General'
-        cat_tone = 'text'
+        cat_tone = 'text2' if cat_label == 'Uncategorised' else 'text'
         cat_item = tbl_item(cat_label, tone=cat_tone)
         cat_item.setToolTip(cat_tip or cat_label)
         self._tbl.setItem(i, 2, cat_item)
@@ -376,7 +857,11 @@ class InventoryTab(QWidget):
             price_item.setToolTip(price_s)
         self._tbl.setItem(i, 3, price_item)
 
-        if _safe_float(p.get('cost_price')) <= 0.009:
+        see_cost = has_permission(self.user, 'inventory.view_cost')
+        if not see_cost:
+            cost_item = tbl_right('—', tone='muted')
+            cost_item.setToolTip('Cost is visible to a manager or administrator')
+        elif _safe_float(p.get('cost_price')) <= 0.009:
             cost_item = tbl_right('—', tone='muted')
             cost_item.setToolTip('No cost set')
         else:
@@ -385,56 +870,74 @@ class InventoryTab(QWidget):
         self._tbl.setItem(i, 4, cost_item)
 
         stk_s = _fmt_stock(stock, unit)
-        stk_item = QTableWidgetItem('')
-        stk_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-        stk_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         if is_zero:
-            stk_item.setData(Qt.UserRole + 40, 'out_of_stock')
             tip = f'Out of stock · {stk_s} {unit}'
-            stk_item.setToolTip(tip)
-            self._tbl.setItem(i, 5, stk_item)
-            self._tbl.setCellWidget(i, 5, _stock_pill(i, 'OUT', 'err', tip))
+            stk_item = _stock_item('OUT', 'err', tip)
         elif is_low:
             tip = f'{stk_s} {unit} · low stock'
-            stk_item.setToolTip(tip)
-            self._tbl.setItem(i, 5, stk_item)
-            # Short label — color carries "low"; full text in tooltip
-            self._tbl.setCellWidget(i, 5, _stock_pill(i, stk_s, 'warn', tip))
+            stk_item = _stock_item(stk_s, 'warn', tip)
         else:
             tip = f'{stk_s} {unit}'
-            stk_item.setToolTip(tip)
-            self._tbl.setItem(i, 5, stk_item)
-            self._tbl.setCellWidget(i, 5, _stock_pill(i, stk_s, 'ok', tip))
+            stk_item = _stock_item(stk_s, 'ok', tip)
+        self._tbl.setItem(i, 5, stk_item)
 
         unit_item = tbl_center(unit, tone='text2')
         unit_item.setToolTip(unit)
         self._tbl.setItem(i, 6, unit_item)
 
-        # Neutral zebra for actions cell — OUT signal is the stock-column badge only
-        row_bg = table_row_bg_hex(i)
-        cell = QWidget()
-        cell.setAutoFillBackground(True)
-        cell.setStyleSheet(f'background: {row_bg}; border: none;')
-        cl   = QHBoxLayout(cell)
-        cl.setContentsMargins(8, 4, 10, 4)
-        cl.setSpacing(0)
-
-        # Single overflow control — avoids Edit/Hist/Del clipping in dense rows
-        more = QToolButton()
-        more.setText('⋮')
-        more.setPopupMode(QToolButton.InstantPopup)
-        more.setCursor(Qt.PointingHandCursor)
-        more.setFixedSize(36, 30)
-        more.setToolTip('Product actions')
-        more.setStyleSheet(
-            f"QToolButton {{ background:{C['input']}; color:{C['text']}; "
-            f"border:1px solid {C['border2']}; border-radius:7px; "
-            f"font-size:16px; font-weight:700; padding:0; }}"
-            f"QToolButton:hover {{ color:{C['gold']}; border-color:{C['gold']}; "
-            f"background:{C['hover']}; }}"
-            f"QToolButton::menu-indicator {{ image:none; width:0; }}"
+        action = tbl_center('', tone='text')
+        action.setData(Qt.UserRole, p.get('id'))
+        action.setData(Qt.UserRole + 1, bool(can_edit))
+        action.setData(Qt.UserRole + 2, bool(can_delete))
+        self._tbl.setItem(i, 7, action)
+        actions = QWidget()
+        actions.setStyleSheet('background:transparent;')
+        actions.setMinimumWidth(0)
+        actions.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        actions_row = QHBoxLayout(actions)
+        actions_row.setContentsMargins(6, 0, 6, 0)
+        actions_row.setSpacing(8)
+        actions_row.setAlignment(Qt.AlignCenter)
+        pair = (
+            f"min-width:92px;max-width:92px;min-height:34px;max-height:34px;"
+            f"padding:0;font-size:13px;font-weight:700;border-radius:8px;"
         )
-        menu = QMenu(more)
+        if can_delete:
+            delete = DangerBtn('Remove', 34)
+            delete.setFixedSize(92, 34)
+            delete.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            delete.setToolTip('Remove this product')
+            delete.setStyleSheet(
+                f"QPushButton{{background:{C['err']};color:#ffffff;border:none;{pair}}}"
+                f"QPushButton:hover{{background:{C['err']};}}"
+            )
+            delete.clicked.connect(lambda _=False, pid=p.get('id'): self._delete(pid))
+            actions_row.addWidget(delete, 0, Qt.AlignCenter)
+        more = QPushButton('More')
+        more.setCursor(Qt.PointingHandCursor)
+        more.setFixedSize(92, 34)
+        more.setAccessibleName('More')
+        more.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        more.setToolTip('Edit product and history')
+        more.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{C['text']};"
+            f"border:1px solid {C['border2']};{pair}}}"
+            f"QPushButton:hover{{background:{C['hover']};border-color:{C['gold']};}}"
+        )
+        more.clicked.connect(
+            lambda _=False, pid=p.get('id'), ce=bool(can_edit), cd=bool(can_delete), anchor=more:
+            self._open_row_menu(pid, ce, cd, anchor)
+        )
+        actions_row.addWidget(more, 0, Qt.AlignCenter)
+        self._tbl.setCellWidget(i, 7, actions)
+        apply_table_row_backgrounds(self._tbl, row=i)
+        if is_zero:
+            self._apply_zero_stock_row(i)
+
+    def _open_row_menu(self, pid, can_edit, can_delete, anchor):
+        if not pid:
+            return
+        menu = QMenu(self)
         menu.setStyleSheet(
             f"QMenu {{ background:{C['card']}; color:{C['text']}; "
             f"border:1px solid {C['border']}; padding:4px; }}"
@@ -442,29 +945,273 @@ class InventoryTab(QWidget):
             f"QMenu::item:selected {{ background:{C['hover']}; color:{C['gold']}; }}"
         )
         if can_edit:
-            act_edit = menu.addAction('Edit product')
-            act_edit.triggered.connect(lambda _=False, pid=p['id']: self._edit(pid))
-        act_hist = menu.addAction('History')
-        act_hist.triggered.connect(lambda _=False, pid=p['id']: self._show_history(pid))
+            menu.addAction('Edit product', lambda pid=pid: self._edit(pid))
+        menu.addAction('History', lambda pid=pid: self._show_history(pid))
+        from desktop.dialogs.restock_dialog import can_open_restock
+        if can_open_restock(self.user):
+            menu.addAction('Add to Restock List', lambda pid=pid: self._add_to_restock(pid))
         if can_delete:
             menu.addSeparator()
-            act_del = menu.addAction('Delete')
-            act_del.triggered.connect(lambda _=False, pid=p['id']: self._delete(pid))
-        more.setMenu(menu)
-        cl.addStretch()
-        cl.addWidget(more)
-        self._tbl.setCellWidget(i, 7, cell)
-        apply_table_row_backgrounds(self._tbl, row=i)
-        if is_zero:
-            self._apply_zero_stock_row(i)
+            menu.addAction('Remove', lambda pid=pid: self._delete(pid))
+        menu.exec_(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _on_cell_clicked(self, row: int, col: int):
+        if col != 7 or self._tbl.cellWidget(row, col) is not None:
+            return
+        item = self._tbl.item(row, col)
+        if item is None:
+            return
+        self._open_row_menu(
+            item.data(Qt.UserRole),
+            bool(item.data(Qt.UserRole + 1)),
+            bool(item.data(Qt.UserRole + 2)),
+            self._tbl.viewport(),
+        )
 
     def _apply_zero_stock_row(self, row: int):
         """OUT is badge-only — keep zebra row background (no maroon full-row tint)."""
         return
-    def _receive_stock_dialog(self):
+    def _request_adjustment_dialog(self):
+        if self._role() == ROLE_SUPERADMIN or not has_permission(self.user, 'inventory.receive'):
+            QMessageBox.warning(self, 'Access Denied',
+                'Use Adjust Stock if you are the Super-Admin.'); return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Request a stock adjustment')
+        dlg.setMinimumWidth(460)
+        form = QFormLayout(dlg)
+        prod = QComboBox()
+        for p in (self.products or []):
+            prod.addItem(f"{p.get('name')}  (stock {p.get('stock')})", p.get('id'))
+        qty = QDoubleSpinBox()
+        qty.setRange(0, 999999)
+        qty.setDecimals(3)
+        qty.setSingleStep(0.01)
+        reason = QLineEdit()
+        reason.setPlaceholderText('Why should stock change?')
+        form.addRow('Product', prod)
+        form.addRow('Target quantity', qty)
+        form.addRow('Reason', reason)
+        buttons = QHBoxLayout()
+        cancel = SecondaryBtn('Cancel', 36)
+        cancel.clicked.connect(dlg.reject)
+        go = PrimaryBtn('Send request', 36)
+        buttons.addWidget(cancel)
+        buttons.addWidget(go)
+        form.addRow(buttons)
+
+        def send():
+            if not reason.text().strip():
+                QMessageBox.warning(dlg, 'Required', 'Enter a reason.'); return
+            result = self.api.request_stock_adjustment(
+                prod.currentData(), qty.value(), reason.text().strip(),
+            )
+            if result.get('error'):
+                QMessageBox.warning(dlg, 'Not sent', result['error']); return
+            QMessageBox.information(
+                dlg, 'Request sent',
+                f"{result.get('request_number')} is waiting for a Super-Admin. Stock was not changed.",
+            )
+            dlg.accept()
+
+        go.clicked.connect(send)
+        dlg.exec_()
+
+    def _review_adjustment_requests(self):
         if self._role() != ROLE_SUPERADMIN:
             QMessageBox.warning(self, 'Access Denied',
-                'Only Super-Admin can receive stock.'); return
+                'Only Super-Admin can decide stock adjustments.'); return
+        rows = self.api.list_stock_adjustment_requests('pending') or []
+        if not rows:
+            QMessageBox.information(self, 'Adjustment requests', 'No pending requests.'); return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Pending stock adjustments')
+        dlg.resize(640, 360)
+        lay = QVBoxLayout(dlg)
+        table = QTableWidget(len(rows), 5)
+        table.setHorizontalHeaderLabels(['Request', 'Product', 'Now', 'Target', 'Reason'])
+        for i, row in enumerate(rows):
+            table.setItem(i, 0, QTableWidgetItem(str(row.get('request_number') or '')))
+            table.setItem(i, 1, QTableWidgetItem(str(row.get('product_name') or '')))
+            table.setItem(i, 2, QTableWidgetItem(str(row.get('current_stock') or 0)))
+            table.setItem(i, 3, QTableWidgetItem(str(row.get('requested_qty') or 0)))
+            table.setItem(i, 4, QTableWidgetItem(str(row.get('reason') or '')))
+        table.resizeColumnsToContents()
+        lay.addWidget(table)
+        buttons = QHBoxLayout()
+        reject = SecondaryBtn('Reject selected', 36)
+        approve = PrimaryBtn('Approve selected', 36)
+        buttons.addStretch(1)
+        buttons.addWidget(reject)
+        buttons.addWidget(approve)
+        lay.addLayout(buttons)
+
+        def decide(decision):
+            idx = table.currentRow()
+            if idx < 0:
+                QMessageBox.warning(dlg, 'Select one', 'Select a request first.'); return
+            result = self.api.review_stock_adjustment(rows[idx]['id'], decision)
+            if result.get('error'):
+                QMessageBox.warning(dlg, 'Not applied', result['error']); return
+            QMessageBox.information(dlg, 'Saved', f"Request {result.get('status')}.")
+            dlg.accept()
+            self.refresh()
+
+        reject.clicked.connect(lambda: decide('rejected'))
+        approve.clicked.connect(lambda: decide('approved'))
+        dlg.exec_()
+
+    def _open_stocktake(self):
+        from desktop.utils.security import has_permission
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Stocktake')
+        dlg.setMinimumWidth(420)
+        apply_themed_dialog(dlg)
+        lay = QVBoxLayout(dlg)
+        name = QLineEdit()
+        name.setPlaceholderText('Count name, for example Monday morning')
+        product = QComboBox()
+        for prod in self.products or []:
+            product.addItem(prod.get('name') or '', prod.get('id'))
+        qty = QDoubleSpinBox()
+        qty.setRange(0, 1000000)
+        qty.setDecimals(2)
+        qty.setSingleStep(0.01)
+        status = QLabel('A count does not change stock until it is applied.')
+        status.setWordWrap(True)
+        history = QListWidget()
+        history.setMinimumHeight(120)
+        lay.addWidget(QLabel('Name'))
+        lay.addWidget(name)
+        lay.addWidget(QLabel('Product'))
+        lay.addWidget(product)
+        lay.addWidget(QLabel('Counted quantity'))
+        lay.addWidget(qty)
+        lay.addWidget(QLabel('Recent counts'))
+        lay.addWidget(history)
+        lay.addWidget(status)
+
+        def show_history():
+            history.clear()
+            listed = self.api.list_stocktakes()
+            for row in listed.get('stocktakes') or []:
+                item = QListWidgetItem(f"{row.get('name') or 'Count'} · {row.get('status') or ''}")
+                item.setData(Qt.UserRole, row.get('id'))
+                history.addItem(item)
+
+        def open_saved():
+            item = history.currentItem()
+            if item is None:
+                return
+            detail = self.api.get_stocktake(item.data(Qt.UserRole))
+            if detail.get('error'):
+                status.setText(detail['error'])
+                return
+            holder['id'] = detail.get('id')
+            name.setText(detail.get('name') or '')
+            lines = detail.get('lines') or []
+            if lines:
+                status.setText(
+                    f"{detail.get('name')} is {detail.get('status')}. "
+                    f"{lines[0].get('name')}: counted {lines[0].get('counted_qty')}, "
+                    f"snapshot {lines[0].get('snapshot_qty')}."
+                )
+            else:
+                status.setText(f"{detail.get('name')} is {detail.get('status')}. No lines yet.")
+
+        show_history()
+        history.itemClicked.connect(lambda _item: open_saved())
+        buttons = QHBoxLayout()
+        start = PrimaryBtn('Start and save count', 36)
+        apply_btn = SecondaryBtn('Apply count', 36)
+        apply_btn.setEnabled(has_permission(self.user, 'inventory.adjust_stock'))
+        close = GhostBtn('Close', 36)
+        buttons.addWidget(start)
+        buttons.addWidget(apply_btn)
+        buttons.addWidget(close)
+        lay.addLayout(buttons)
+        holder = {'id': None}
+
+        def save():
+            if holder['id'] is None:
+                opened = self.api.start_stocktake(name.text())
+                if not opened.get('success'):
+                    status.setText(opened.get('error') or 'Could not start the count')
+                    return
+                holder['id'] = opened.get('id')
+            pid = product.currentData()
+            from desktop.utils.quantities import QuantityError, parse_quantity
+            chosen = next((item for item in (self.products or []) if item.get('id') == pid), {})
+            try:
+                counted = parse_quantity(
+                    qty.value(), chosen.get('unit'), allow_zero=True,
+                    decimal_qty=chosen.get('allow_decimal_qty'),
+                )
+            except QuantityError as exc:
+                message = str(exc)
+                if 'whole units' in message:
+                    message = f"'{chosen.get('name') or 'This product'}' is sold in whole units."
+                status.setText(message)
+                return
+            saved = self.api.record_stocktake_count(holder['id'], pid, counted)
+            status.setText(
+                'Count saved. Stock is unchanged.' if saved.get('success')
+                else (saved.get('error') or 'Could not save the count')
+            )
+            if saved.get('success'):
+                show_history()
+
+        def apply_count():
+            if holder['id'] is None:
+                status.setText('Save a count first.')
+                return
+            result = self.api.apply_stocktake(holder['id'])
+            if result.get('success'):
+                status.setText('Count applied. Stock now includes sales made during the count.')
+                show_history()
+                self.refresh()
+            else:
+                status.setText(result.get('error') or 'Could not apply the count')
+
+        start.clicked.connect(save)
+        apply_btn.clicked.connect(apply_count)
+        close.clicked.connect(dlg.reject)
+        dlg.exec_()
+
+    def _open_restock(self):
+        from desktop.dialogs.restock_dialog import open_restock_dialog
+        open_restock_dialog(self, self.api, self.user)
+
+    def _add_to_restock(self, product_id):
+        from desktop.dialogs.restock_dialog import RestockDialog, _run
+        from backend import restock_requests as restock
+        dialog = RestockDialog(self.api, self.user, self)
+        lists = _run(dialog.actor, restock.list_requests, {})
+        drafts = [row for row in (lists.get('requests') or []) if row.get('status') == 'draft']
+        if not drafts:
+            created = _run(dialog.actor, restock.create_request, {'name': 'Shop restock'})
+            if created.get('error'):
+                QMessageBox.warning(self, 'Restock list', created['error'])
+                return
+            target = created['request']
+        else:
+            target = drafts[0]
+            full = _run(dialog.actor, restock.get_request, target['id'])
+            target = full.get('request') or target
+        added = _run(dialog.actor, restock.add_line, target['id'], {
+            'version': target['version'], 'product_id': product_id, 'quantity': 1, 'merge': True,
+        })
+        if added.get('error'):
+            QMessageBox.warning(self, 'Restock list', added['error'])
+            return
+        QMessageBox.information(
+            self, 'Restock list',
+            f"Added to {added['request']['name']}. The open sale was not changed.",
+        )
+
+    def _receive_stock_dialog(self):
+        if not has_permission(self.user, 'inventory.receive'):
+            QMessageBox.warning(self, 'Access Denied',
+                'Your role cannot receive supplier stock.'); return
         from desktop.dialogs.receive_stock_dialog import ReceiveStockDialog
         dlg = ReceiveStockDialog(self.api, self, products=self.products)
         if dlg.exec_():
@@ -514,6 +1261,7 @@ class InventoryTab(QWidget):
             qty = QDoubleSpinBox()
             qty.setRange(0, 999999)
             qty.setDecimals(4)
+            qty.setSingleStep(0.01)
             qty.setMinimumHeight(40)
             qty.setEnabled(False)
             selected = {'pid': None, 'stock': None}
@@ -601,13 +1349,15 @@ class InventoryTab(QWidget):
                 return
             new_qty = round(float(qty.value()), 4)
 
-            if not ask_superadmin_pin(self.api, self,
-                    reason="Adjust '%s' stock" % prod['name']):
+            pin = collect_superadmin_pin(
+                self.api, self, reason="Adjust '%s' stock" % prod['name'])
+            if not pin:
                 return
 
             res = self.api.adjust_stock(
                 prod['id'], new_qty, reason.value(),
                 expected_stock=selected['stock'],
+                pin=pin,
             )
             if res and res.get('success'):
                 old_s = _safe_float(res.get('old_stock'))
@@ -643,11 +1393,21 @@ class InventoryTab(QWidget):
         if not require_permission(self.user, 'inventory.create', self):
             return
         try:
-            dlg = _ProdDlg(self, role=self._role(), config_getter=self.config_getter)
+            dlg = _ProdDlg(self, role=self._role(), user=self.user, config_getter=self.config_getter)
             if dlg.exec_() != QDialog.Accepted:
                 return
             res = self.api.create_product(dlg.data())
             if res and res.get('success'):
+                if res.get('pending_approval'):
+                    QMessageBox.information(
+                        self, 'Waiting for approval',
+                        res.get('message') or 'The product was not published.')
+                elif dlg.photo_source() and res.get('id'):
+                    saved = self.api.save_product_image(res['id'], dlg.photo_source())
+                    if saved.get('error'):
+                        QMessageBox.warning(
+                            self, 'Photograph',
+                            saved['error'])
                 self.refresh()
             else:
                 QMessageBox.critical(
@@ -659,6 +1419,79 @@ class InventoryTab(QWidget):
                 self, 'Error',
                 f'Could not add product:\n\n{e}')
 
+    def _open_issues(self):
+        from desktop.utils.api_client import _db
+        from desktop.utils.business_issues import list_issues, scan, summary
+        db = _db()
+        try:
+            scan(db, str(self.user.get('username') or 'till'))
+            items = list_issues(db, self.user, 'open')
+            counts = summary(db, self.user)
+        finally:
+            db.close()
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Business issues')
+        dlg.setMinimumSize(1040, 480)
+        dlg.resize(1120, 520)
+        apply_themed_dialog(dlg)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(Caption(
+            f"Open {counts['open']}  ·  Important {counts['important']}  ·  "
+            f"Attention {counts['attention']}  ·  Critical {counts['critical']}"
+        ))
+        lay.addWidget(Caption('Opening a row does not resolve it. Saving the real correction does.'))
+        table = make_table(['Severity', 'Issue', 'Since'], stretch_col=1)
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        table.setColumnWidth(2, 188)
+        table.setTextElideMode(Qt.ElideRight)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.setRowCount(len(items))
+        for i, item in enumerate(items):
+            title = item.get('title') or ''
+            since_raw = item.get('first_detected') or ''
+            since = _issue_since_label(since_raw)
+            issue_item = tbl_item(title)
+            tip = title
+            explanation = (item.get('explanation') or '').strip()
+            if explanation and explanation not in title:
+                tip = f"{title}\n{explanation}"
+            issue_item.setToolTip(tip)
+            since_item = tbl_item(since)
+            since_item.setToolTip(since_raw or since)
+            table.setItem(i, 0, tbl_item(item['severity'].title()))
+            table.setItem(i, 1, issue_item)
+            table.setItem(i, 2, since_item)
+            table.item(i, 0).setData(Qt.UserRole, item)
+        lay.addWidget(table, 1)
+        buttons = QHBoxLayout()
+        open_btn = PrimaryBtn('Open record', 40)
+        close_btn = GhostBtn('Close', 40)
+
+        def _open():
+            row = table.currentRow()
+            if row < 0:
+                return
+            item = table.item(row, 0).data(Qt.UserRole) or {}
+            dest = item.get('destination') or {}
+            product_id = dest.get('product_id')
+            dlg.accept()
+            if product_id:
+                self.refresh()
+                self._edit(int(product_id))
+                self._open_issues()
+
+        open_btn.clicked.connect(_open)
+        close_btn.clicked.connect(dlg.reject)
+        buttons.addWidget(open_btn)
+        buttons.addStretch(1)
+        buttons.addWidget(close_btn)
+        lay.addLayout(buttons)
+        dlg.exec_()
+
     def _edit(self, pid):
         if not require_permission(self.user, 'inventory.edit_info', self):
             return
@@ -666,11 +1499,25 @@ class InventoryTab(QWidget):
         if not p:
             return
         try:
-            dlg = _ProdDlg(self, p, role=self._role())
+            dlg = _ProdDlg(self, p, role=self._role(), user=self.user)
             if dlg.exec_() != QDialog.Accepted:
                 return
             res = self.api.update_product(pid, dlg.data(), pin_verified=False)
             if res and res.get('success'):
+                if res.get('pending_approval'):
+                    QMessageBox.information(
+                        self, 'Waiting for approval',
+                        res.get('message') or 'The live product was not changed.')
+                    self.refresh()
+                    return
+                if dlg.photo_source():
+                    saved = self.api.save_product_image(pid, dlg.photo_source())
+                    if saved.get('error'):
+                        QMessageBox.warning(self, 'Photograph', saved['error'])
+                elif dlg.photo_cleared():
+                    saved = self.api.clear_product_image(pid)
+                    if saved.get('error'):
+                        QMessageBox.warning(self, 'Photograph', saved['error'])
                 self.refresh()
             else:
                 QMessageBox.critical(
@@ -683,14 +1530,19 @@ class InventoryTab(QWidget):
                 f'Could not update product:\n\n{e}')
 
     def _delete(self, pid):
-        if not require_permission(self.user, 'inventory.create', self): return
+        if not require_permission(self.user, 'inventory.delete', self): return
         p = next((x for x in self.products if x['id'] == pid), None)
         name = p.get('name', '') if p else ''
-        if QMessageBox.question(self, 'Confirm Delete',
-                f"Delete '{name}'?\n\nThis cannot be undone.",
+        if QMessageBox.question(self, 'Remove product',
+                f"Remove '{name}'?\n\nIf it has stock, a receipt, or a stock movement, it leaves the selling list and old receipts keep it. If it has no history, it is deleted.",
                 QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
-            if self.api.delete_product(pid):
+            removed = self.api.delete_product(pid)
+            if removed and removed.get('success'):
                 self.refresh()
+            else:
+                QMessageBox.warning(
+                    self, 'Could Not Delete Product',
+                    (removed or {}).get('error', 'This product was not removed.'))
 
     def _show_history(self, pid):
         p = next((x for x in self.products if x['id'] == pid), None)
@@ -705,19 +1557,62 @@ class InventoryTab(QWidget):
                 self, 'Product History',
                 f'Could not open history:\n\n{e}')
 
+    def _open_batches(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Batches')
+        dlg.resize(980, 640)
+        apply_themed_dialog(dlg)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 16, 16, 16)
+        search = QLineEdit()
+        search.setPlaceholderText('Search product, batch, or supplier')
+        search.setMinimumHeight(40)
+        table = make_table(
+            ['Batch', 'Product', 'Supplier', 'Received', 'Reference', 'In', 'Left', 'Selling', 'Price', 'Status'],
+            stretch_col=1, row_height=36,
+        )
+        lay.addWidget(search)
+        lay.addWidget(table, 1)
+
+        def load():
+            data = self.api.list_batches(search.text()) or {}
+            rows = data.get('batches') or []
+            table.setRowCount(0)
+            for i, batch in enumerate(rows):
+                table.insertRow(i)
+                table.setItem(i, 0, tbl_item(str(batch.get('batch_ref') or '')))
+                table.setItem(i, 1, tbl_item(str(batch.get('product_name') or '')))
+                table.setItem(i, 2, tbl_item(str(batch.get('supplier_name') or '')))
+                table.setItem(i, 3, tbl_item(str(batch.get('created_at') or '')))
+                table.setItem(i, 4, tbl_item(str(batch.get('reference_note') or '')))
+                table.setItem(i, 5, tbl_center(str(batch.get('original_qty') or 0)))
+                table.setItem(i, 6, tbl_center(str(batch.get('remaining_qty') or 0)))
+                table.setItem(i, 7, tbl_right(f"{float(batch.get('effective_sell_price') or 0):,.2f}"))
+                table.setItem(i, 8, tbl_item('Custom' if batch.get('price_mode') == 'custom' else 'Normal'))
+                table.setItem(i, 9, tbl_item(str(batch.get('status') or '')))
+
+        search.textChanged.connect(lambda _text: load())
+        load()
+        dlg.exec_()
+
 
 # â”€â”€ Product Dialog â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class _ProdDlg(QDialog):
-    def __init__(self, parent, prod=None, role='cashier', config_getter=None):
+    def __init__(self, parent, prod=None, role='cashier', config_getter=None, user=None):
         super().__init__(parent)
         self.setWindowTitle('Add New Product' if not prod else 'Edit Product')
         self.setMinimumWidth(500)
         apply_themed_dialog(self)
 
         self._is_new = prod is None
+        self._pid = None if not prod else prod.get('id')
         self._role   = role
         self._config_getter = config_getter
+        from desktop.utils.security import has_permission
+        actor = user or {'role': role}
+        self._can_remove = has_permission(actor, 'inventory.delete')
+        self._see_cost = has_permission(actor, 'inventory.view_cost')
 
         lay = QFormLayout(self)
         lay.setContentsMargins(28, 24, 28, 24)
@@ -731,23 +1626,34 @@ class _ProdDlg(QDialog):
 
         self.name  = QLineEdit(); self.name.setMinimumHeight(42); self.name.setPlaceholderText('Product name *')
         self.sku   = QLineEdit(); self.sku.setMinimumHeight(42);  self.sku.setPlaceholderText('e.g. UNG-2KG')
-        self.cat   = QLineEdit(); self.cat.setMinimumHeight(42);  self.cat.setPlaceholderText('e.g. Flour, Dairy')
-        self.cat.textChanged.connect(self._on_cat_preview)
+        self.barcode = QLineEdit(); self.barcode.setMinimumHeight(42); self.barcode.setPlaceholderText('Scan or type the barcode')
+        self.cat = QComboBox()
+        self.cat.setMinimumHeight(42)
+        self.cat.setAccessibleName('Category')
+        self._fill_categories((prod or {}).get('category') or '')
+        self.cat.currentIndexChanged.connect(lambda _i: self._on_cat_preview())
         self.price = QDoubleSpinBox(); self.price.setRange(0, 9999999); self.price.setDecimals(2); self.price.setMinimumHeight(42)
         self.cost  = QDoubleSpinBox(); self.cost.setRange(0, 9999999);  self.cost.setDecimals(2); self.cost.setMinimumHeight(42)
         self.mins  = QSpinBox();       self.mins.setRange(0, 999999);   self.mins.setValue(5);    self.mins.setMinimumHeight(42)
         self.unit  = QLineEdit();      self.unit.setMinimumHeight(42);  self.unit.setText('pcs')
+        self.decimals = QComboBox(); self.decimals.setMinimumHeight(42)
+        self.decimals.addItem('Follow the unit', None)
+        self.decimals.addItem('Allow decimal quantities', 1)
+        self.decimals.addItem('Whole quantities only', 0)
         self.status = Select(items=list(PRODUCT_STATUSES))
         self.status.setMinimumHeight(42)
 
         if prod:
             self.name.setText(prod.get('name') or '')
             self.sku.setText(prod.get('sku') or '')
-            self.cat.setText(prod.get('category') or '')
+            self.barcode.setText(prod.get('barcode') or '')
             self.price.setValue(_safe_float(prod.get('price')))
             self.cost.setValue(_safe_float(prod.get('cost_price')))
             self.mins.setValue(_safe_int(prod.get('min_stock'), 5))
             self.unit.setText(prod.get('unit') or 'pcs')
+            flag = prod.get('allow_decimal_qty')
+            flag_index = {None: 0, '': 0, 1: 1, '1': 1, True: 1, 0: 2, '0': 2, False: 2}.get(flag, 0)
+            self.decimals.setCurrentIndex(flag_index)
             st = prod.get('product_status') or (
                 'Active' if int(prod.get('is_active', 1) or 0) == 1 else 'Inactive')
             self.status.set_value(st)
@@ -768,12 +1674,19 @@ class _ProdDlg(QDialog):
 
         lay.addRow(lbl('Name *'),           self.name)
         lay.addRow(lbl('SKU / Code'),        self.sku)
+        lay.addRow(lbl('Barcode'),           self.barcode)
         # Category + live visual preview (icon from offline library)
         cat_wrap = QWidget()
         cat_hl = QHBoxLayout(cat_wrap)
         cat_hl.setContentsMargins(0, 0, 0, 0)
         cat_hl.setSpacing(8)
         cat_hl.addWidget(self.cat, 1)
+        self._add_cat_btn = SecondaryBtn('Add new category', 42)
+        self._add_cat_btn.setToolTip('Create a category and select it without leaving this product')
+        self._add_cat_btn.clicked.connect(self._add_category)
+        if not has_permission(actor, 'categories.create'):
+            self._add_cat_btn.setVisible(False)
+        cat_hl.addWidget(self._add_cat_btn)
         try:
             from desktop.utils.category_visuals import CategoryVisual
             self._cat_vis = CategoryVisual(size=40, show_label=False)
@@ -781,12 +1694,38 @@ class _ProdDlg(QDialog):
         except Exception:
             self._cat_vis = None
         lay.addRow(lbl('Category'),          cat_wrap)
-        self._on_cat_preview(self.cat.text())
+        self._on_cat_preview()
         lay.addRow(lbl('Selling Price'),     self.price)
-        lay.addRow(lbl('Cost Price'),        self.cost)
+        self._enter_cost = self._see_cost or prod is None
+        if self._enter_cost:
+            lay.addRow(lbl('Cost Price' if self._see_cost else 'Buying price'), self.cost)
         lay.addRow(lbl('Min Stock Alert'),   self.mins)
         lay.addRow(lbl('Unit'),              self.unit)
-        lay.addRow(lbl('Status'),            self.status)
+        lay.addRow(lbl('Decimal quantities'), self.decimals)
+        if self._can_remove:
+            lay.addRow(lbl('Status'),        self.status)
+
+        from desktop.utils.product_photo import ProductPhotoTile
+        self._photo = ProductPhotoTile((prod or {}).get('image_path') or '', size=88)
+        photo_side = QVBoxLayout()
+        photo_side.setContentsMargins(0, 0, 0, 0)
+        photo_side.setSpacing(6)
+        photo_hint = QLabel('Click the camera to add or change the photograph.')
+        photo_hint.setWordWrap(True)
+        photo_hint.setStyleSheet(f"color:{C['muted']}; font-size:12px; background:transparent;")
+        photo_clear = GhostBtn('Remove photograph', 32)
+        photo_clear.setToolTip('Remove the photograph and show the empty camera tile')
+        photo_clear.clicked.connect(self._photo.clear_photo)
+        photo_side.addWidget(photo_hint)
+        photo_side.addWidget(photo_clear, 0, Qt.AlignLeft)
+        photo_side.addStretch()
+        photo_wrap = QWidget()
+        photo_lay = QHBoxLayout(photo_wrap)
+        photo_lay.setContentsMargins(0, 0, 0, 0)
+        photo_lay.setSpacing(10)
+        photo_lay.addWidget(self._photo)
+        photo_lay.addLayout(photo_side, 1)
+        lay.addRow(lbl('Photograph'), photo_wrap)
 
         # Stock field â€” only when adding a NEW product
         if self._is_new:
@@ -802,6 +1741,7 @@ class _ProdDlg(QDialog):
                 f"<span style='color:{C['muted']};font-size:12px;'>"
                 f"(Use the Adjust Stock button to change stock quantity)</span>")
             stk_info.setTextFormat(Qt.RichText)
+            stk_info.setWordWrap(True)
             stk_info.setStyleSheet(f"color:{C['text']}; font-size:14px; background:transparent;")
             lay.addRow(lbl('Current Stock'), stk_info)
 
@@ -818,10 +1758,16 @@ class _ProdDlg(QDialog):
         save = PrimaryBtn('Save Product', 44)
         save.clicked.connect(self._val)
         btn_row.addWidget(cancel, 1)
+        if (not self._is_new) and self._can_remove and self._pid:
+            delete = DangerBtn('Remove product', 44)
+            delete.clicked.connect(self._request_delete)
+            btn_row.addWidget(delete, 1)
         btn_row.addWidget(save, 1)
         btn_wrap = QWidget()
         btn_wrap.setLayout(btn_row)
         lay.addRow(btn_wrap)
+        from desktop.utils.dialog_keys import wire_dialog_keys
+        wire_dialog_keys(self, primary=save, cancel=cancel)
 
         from desktop.utils.state_reset import StateResetManager
         if self._is_new:
@@ -830,10 +1776,106 @@ class _ProdDlg(QDialog):
         else:
             StateResetManager.clear_modal_on_close(self)
 
+    def _category_value(self) -> str:
+        data = self.cat.currentData()
+        if data is None:
+            return (self.cat.currentText() or '').strip()
+        return str(data or '').strip()
+
+    def _fill_categories(self, current: str = ''):
+        current = (current or '').strip()
+        self.cat.blockSignals(True)
+        self.cat.clear()
+        self.cat.addItem('Uncategorised', '')
+        names = []
+        try:
+            parent = self.parent()
+            api = getattr(parent, 'api', None)
+            for row in (api.get_categories() if api else []) or []:
+                name = (row.get('name') or '').strip()
+                if name:
+                    names.append(name)
+        except Exception:
+            names = []
+        seen = set()
+        for name in names:
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            self.cat.addItem(name, name)
+        if current and current.casefold() not in seen:
+            self.cat.addItem(current, current)
+        index = 0
+        for i in range(self.cat.count()):
+            if str(self.cat.itemData(i) or '').casefold() == current.casefold():
+                index = i
+                break
+        self.cat.setCurrentIndex(index)
+        self.cat.blockSignals(False)
+
+    def _add_category(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('New Category')
+        dlg.setMinimumWidth(420)
+        form = QFormLayout(dlg)
+        form.setContentsMargins(16, 16, 16, 16)
+        name = QLineEdit()
+        name.setMinimumHeight(40)
+        name.setAccessibleName('New category name')
+        name.setPlaceholderText('Category name')
+        desc = QLineEdit()
+        desc.setMinimumHeight(40)
+        desc.setAccessibleName('New category description')
+        desc.setPlaceholderText('Optional description')
+        form.addRow('Name', name)
+        form.addRow('Description', desc)
+        buttons = QHBoxLayout()
+        cancel = SecondaryBtn('Cancel', 40)
+        create = PrimaryBtn('Create category', 40)
+        cancel.clicked.connect(dlg.reject)
+        buttons.addWidget(cancel)
+        buttons.addWidget(create)
+        wrap = QWidget()
+        wrap.setLayout(buttons)
+        form.addRow(wrap)
+
+        def _save():
+            parent = self.parent()
+            api = getattr(parent, 'api', None)
+            if api is None:
+                QMessageBox.warning(dlg, 'Category', 'Categories are not available.')
+                return
+            result = api.create_category({
+                'name': name.text(),
+                'description': desc.text(),
+            })
+            if result.get('error'):
+                existing = api.get_category_by_name(name.text()) if 'already exists' in (result.get('error') or '').lower() else {}
+                if existing.get('name'):
+                    self._fill_categories(existing['name'])
+                    self._on_cat_preview()
+                    dlg.accept()
+                    return
+                QMessageBox.warning(dlg, 'Category', result.get('error') or 'The category was not created.')
+                return
+            self._fill_categories(result.get('name') or name.text())
+            self._on_cat_preview()
+            dlg.accept()
+
+        create.clicked.connect(_save)
+        dlg.exec_()
+
     def _on_cat_preview(self, text=''):
         if not getattr(self, '_cat_vis', None):
             return
-        name = (text or self.cat.text() or '').strip() or 'General'
+        name = (text or self._category_value() or '').strip()
+        if not name:
+            try:
+                self._cat_vis.set_category({'name': 'Uncategorised', 'visual_type': 'icon'})
+            except Exception:
+                pass
+            return
         meta = {}
         try:
             parent = self.parent()
@@ -855,6 +1897,21 @@ class _ProdDlg(QDialog):
                 name=name,
             )
 
+    def photo_source(self) -> str:
+        tile = getattr(self, '_photo', None)
+        return tile.photo_source() if tile else ''
+
+    def photo_cleared(self) -> bool:
+        tile = getattr(self, '_photo', None)
+        return bool(tile and tile.photo_cleared())
+
+    def _request_delete(self):
+        pid = self._pid
+        parent = self.parent()
+        self.reject()
+        if parent is not None and hasattr(parent, '_delete'):
+            parent._delete(pid)
+
     def _val(self):
         if not self.name.text().strip():
             QMessageBox.warning(self, 'Required', 'Product name is required.')
@@ -862,18 +1919,22 @@ class _ProdDlg(QDialog):
         self.accept()
 
     def data(self):
-        status = self.status.current_label() or 'Active'
         d = {
             'name':       self.name.text().strip(),
             'sku':        self.sku.text().strip() or None,
-            'category':   self.cat.text().strip() or None,
+            'barcode':    self.barcode.text().strip() or None,
+            'category':   self._category_value(),
             'price':      self.price.value(),
-            'cost_price': self.cost.value(),
             'min_stock':  self.mins.value(),
             'unit':       self.unit.text().strip() or 'pcs',
-            'is_active':  1 if status == 'Active' else 0,
-            'product_status': status,
+            'allow_decimal_qty': self.decimals.currentData(),
         }
+        if self._enter_cost:
+            d['cost_price'] = self.cost.value()
+        if self._can_remove:
+            status = self.status.current_label() or 'Active'
+            d['is_active'] = 1 if status == 'Active' else 0
+            d['product_status'] = status
         if self._is_new:
             d['stock'] = self.stock.value()
         return d
@@ -913,6 +1974,23 @@ class _ProductHistoryDlg(QDialog):
 
         tabs = QTabWidget()
         root.addWidget(tabs, 1)
+
+        batches_w = QWidget()
+        bw = QVBoxLayout(batches_w)
+        bw.setContentsMargins(0, 8, 0, 0)
+        self._batch_meta = Caption('')
+        self._batch_meta.setWordWrap(True)
+        bw.addWidget(self._batch_meta)
+        self._batch_tbl = make_table(
+            ['Batch', 'Supplier', 'Received', 'Reference', 'In', 'Used', 'Left',
+             'Buy', 'Extra', 'Landed', 'Left value', 'Selling', 'Price', 'Status'],
+            stretch_col=1, row_height=40)
+        bw.addWidget(self._batch_tbl)
+        self._price_btn = SecondaryBtn('Set batch selling price', 36)
+        self._price_btn.clicked.connect(self._set_selling_price)
+        self._price_btn.setVisible(False)
+        bw.addWidget(self._price_btn)
+        tabs.addTab(batches_w, 'Batches')
 
         # Sales tab
         sales_w = QWidget()
@@ -981,10 +2059,59 @@ class _ProductHistoryDlg(QDialog):
         stock = _fmt_stock(prod.get('stock'))
         unit = prod.get('unit') or 'pcs'
         price = _safe_float(prod.get('price'))
+        self._product_price = price
+        self._price_btn.setVisible(bool(data.get('can_set_batch_price')))
         self._meta.setText(
             f"Entered inventory: {entered}  ·  SKU: {sku}  ·  Category: {cat}\n"
             f"Current stock: {stock} {unit}  ·  Price: {cur} {price:,.2f}"
         )
+
+        batches = data.get('batches') or []
+        self._batches = batches
+        summary = data.get('batch_summary') or {}
+        see_cost = bool(data.get('see_cost'))
+        bits = [
+            f"Batches on hand: {summary.get('active_batches') or 0}",
+            f"Oldest batch: {summary.get('oldest_batch_id') or '-'}",
+        ]
+        if see_cost:
+            bits.append(f"Stock value: {cur} {_safe_float(summary.get('inventory_value')):,.2f}")
+            bits.append(f"Average cost: {cur} {_safe_float(summary.get('average_cost')):,.2f}")
+            latest = summary.get('latest_purchase_price')
+            bits.append(
+                f"Latest buy: {cur} {_safe_float(latest):,.2f}" if latest is not None else 'Latest buy: -'
+            )
+        self._batch_meta.setText('  ·  '.join(bits))
+        self._batch_tbl.setRowCount(0)
+        for i, batch in enumerate(batches):
+            self._batch_tbl.insertRow(i)
+            self._batch_tbl.setItem(i, 0, tbl_item(str(batch.get('batch_ref') or batch.get('id') or '')))
+            supplier = batch.get('supplier_name') or ('Opening stock' if batch.get('legacy') else '-')
+            self._batch_tbl.setItem(i, 1, tbl_item(str(supplier)))
+            self._batch_tbl.setItem(i, 2, tbl_item(_fmt_dt(batch.get('created_at'))))
+            self._batch_tbl.setItem(i, 3, tbl_item(str(batch.get('reference_note') or batch.get('source_id') or '')))
+            self._batch_tbl.setItem(i, 4, tbl_center(_fmt_stock(batch.get('original_qty'))))
+            self._batch_tbl.setItem(i, 5, tbl_center(_fmt_stock(batch.get('consumed_qty'))))
+            self._batch_tbl.setItem(i, 6, tbl_center(_fmt_stock(batch.get('remaining_qty'))))
+            if see_cost:
+                self._batch_tbl.setItem(i, 7, tbl_right(f"{_safe_float(batch.get('purchase_unit_cost')):,.2f}"))
+                self._batch_tbl.setItem(i, 8, tbl_right(f"{_safe_float(batch.get('extra_unit_cost')):,.2f}"))
+                self._batch_tbl.setItem(i, 9, tbl_right(f"{_safe_float(batch.get('unit_cost')):,.2f}"))
+                self._batch_tbl.setItem(i, 10, tbl_right(f"{_safe_float(batch.get('remaining_value')):,.2f}", C['gold']))
+            else:
+                for col in (7, 8, 9, 10):
+                    self._batch_tbl.setItem(i, col, tbl_right('—', C['muted']))
+            selling = batch.get('effective_sell_price')
+            self._batch_tbl.setItem(
+                i, 11,
+                tbl_right('—' if selling is None else f"{_safe_float(selling):,.2f}"),
+            )
+            self._batch_tbl.setItem(i, 12, tbl_center('Custom' if batch.get('price_mode') == 'custom' else 'Normal'))
+            origin = 'inherited' if batch.get('cost_origin') == 'inherited' else ''
+            status = str(batch.get('status') or '')
+            if origin:
+                status = f"{status} · {origin}"
+            self._batch_tbl.setItem(i, 13, tbl_center(status))
 
         sales = data.get('sales') or []
         self._sales_tbl.setRowCount(0)
@@ -1033,3 +2160,52 @@ class _ProductHistoryDlg(QDialog):
             reason_item.setToolTip(str(reason))
             self._stock_tbl.setItem(i, 5, reason_item)
             self._stock_tbl.setItem(i, 6, tbl_item(str(m.get('username') or '-')))
+
+    def _set_selling_price(self):
+        batches = getattr(self, '_batches', []) or []
+        row = self._batch_tbl.currentRow()
+        if row < 0 or row >= len(batches):
+            QMessageBox.information(self, 'Batch price', 'Select a batch first.')
+            return
+        batch = batches[row]
+        if batch.get('status') == 'exhausted' or float(batch.get('remaining_qty') or 0) <= 0:
+            QMessageBox.information(
+                self, 'Batch price',
+                'That batch is finished. Its history stays, and it cannot be sold.',
+            )
+            return
+        current = batch.get('sell_price')
+        text, ok = QInputDialog.getText(
+            self, 'Batch selling price',
+            'Selling price for this batch. Leave blank to use the normal product price.',
+            text='' if current in (None, '') else str(current),
+        )
+        if not ok:
+            return
+        raw = str(text).strip()
+        price = None if raw == '' else raw
+        if price is not None:
+            try:
+                number = round(float(price), 4)
+            except ValueError:
+                QMessageBox.warning(self, 'Batch price', 'Enter a valid selling price.')
+                return
+            if number < 0:
+                QMessageBox.warning(self, 'Batch price', 'Selling price cannot be negative.')
+                return
+            normal = float(getattr(self, '_product_price', 0) or 0)
+            if number > normal + 0.001:
+                answer = QMessageBox.question(
+                    self, 'Above the normal price',
+                    f'This batch price is above the normal product price of {normal:,.2f}. Save it?',
+                )
+                if answer != QMessageBox.Yes:
+                    return
+            price = number
+        result = self.api.set_batch_selling_price(batch.get('id'), price) or {}
+        if result.get('error'):
+            QMessageBox.warning(self, 'Batch price', result['error'])
+            return
+        if result.get('warning'):
+            QMessageBox.information(self, 'Batch price', result['warning'])
+        self._load()

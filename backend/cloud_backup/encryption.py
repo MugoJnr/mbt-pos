@@ -17,6 +17,8 @@ from typing import Optional
 logger = logging.getLogger('cloud_backup.encryption')
 
 MAGIC = b'MBTB1'  # versioned envelope
+MAGIC2 = b'MBTB2'  # random business key, header bound as AES-GCM AAD (MBT-010)
+MAX_HEADER = 1024
 PBKDF2_ITERS = 200_000
 SALT_LEN = 16
 NONCE_LEN = 12
@@ -125,6 +127,37 @@ def derive_candidate_keys(identity: dict, password: str = '') -> list[bytes]:
     return candidates
 
 
+def derive_candidate_key_groups(identity: dict, password: str = '') -> tuple[list[bytes], list[bytes]]:
+    """(password_keys, account_keys) for old-format (MBTB1) backups.
+
+    account_keys come only from business_id/user_id, which are not secret,
+    so a backup that opens with one of them may have been made by anyone
+    who knows those ids (MBT-010).
+    """
+    biz = identity.get('business_id') or 'local'
+    uid = identity.get('user_id') or ''
+    stored = identity.get('encryption_salt') or ''
+    pw_keys: list[bytes] = []
+    acct_keys: list[bytes] = []
+
+    def _add(out: list, passphrase: str, salt: str) -> None:
+        if not salt:
+            return
+        try:
+            key = derive_key(passphrase, salt)
+        except EncryptionError:
+            return
+        if key not in out:
+            out.append(key)
+
+    if password:
+        _add(pw_keys, password.strip(), stored)
+        _add(pw_keys, password.strip(), _deterministic_salt(biz, uid))
+    _add(acct_keys, _business_passphrase(biz, uid), _deterministic_salt(biz, uid))
+    _add(acct_keys, _business_passphrase(biz, uid), stored)
+    return pw_keys, acct_keys
+
+
 def encrypt_bytes(plaintext: bytes, key: bytes) -> bytes:
     if len(key) != KEY_LEN:
         raise EncryptionError('Key must be 32 bytes')
@@ -146,6 +179,62 @@ def decrypt_bytes(blob: bytes, key: bytes) -> bytes:
     off += TAG_LEN
     ciphertext = blob[off:]
     return _aes_gcm_decrypt(key, nonce, ciphertext, tag)
+
+
+def encrypt_bytes_v2(plaintext: bytes, key: bytes, header: dict) -> bytes:
+    """MAGIC2 | u16 len | header JSON | nonce | tag | ciphertext.
+
+    The header (business_id, key_id, created_at) is authenticated, so a
+    backup cannot be moved to another business or relabelled.
+    """
+    import json
+    if len(key) != KEY_LEN:
+        raise EncryptionError('Key must be 32 bytes')
+    hdr = json.dumps(header, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    if len(hdr) > MAX_HEADER:
+        raise EncryptionError('Backup header too large')
+    nonce = secrets.token_bytes(NONCE_LEN)
+    aad = MAGIC2 + hdr
+    ciphertext, tag = _aes_gcm_encrypt(key, nonce, plaintext, aad)
+    return MAGIC2 + struct.pack('>H', len(hdr)) + hdr + nonce + tag + ciphertext
+
+
+def read_v2_header(blob: bytes) -> dict:
+    """Unauthenticated header of a v2 envelope; checked again by decrypt."""
+    import json
+    if not blob.startswith(MAGIC2):
+        raise EncryptionError('Not a v2 backup envelope')
+    off = len(MAGIC2)
+    (n,) = struct.unpack('>H', blob[off:off + 2])
+    if n > MAX_HEADER:
+        raise EncryptionError('Backup header too large')
+    try:
+        hdr = json.loads(blob[off + 2:off + 2 + n].decode('utf-8'))
+    except Exception as exc:
+        raise EncryptionError('Backup header unreadable') from exc
+    if not isinstance(hdr, dict):
+        raise EncryptionError('Backup header unreadable')
+    return hdr
+
+
+def decrypt_bytes_v2(blob: bytes, key: bytes) -> bytes:
+    if len(key) != KEY_LEN:
+        raise EncryptionError('Key must be 32 bytes')
+    read_v2_header(blob)
+    off = len(MAGIC2)
+    (n,) = struct.unpack('>H', blob[off:off + 2])
+    hdr = blob[off + 2:off + 2 + n]
+    off = off + 2 + n
+    nonce = blob[off:off + NONCE_LEN]
+    off += NONCE_LEN
+    tag = blob[off:off + TAG_LEN]
+    off += TAG_LEN
+    try:
+        return _aes_gcm_decrypt(key, nonce, blob[off:], tag, MAGIC2 + hdr)
+    except EncryptionError:
+        raise
+    except Exception as exc:
+        raise EncryptionError('Backup failed authentication (wrong key or tampered)') from exc
 
 
 def encrypt_file(src_path: str, dst_path: str, key: bytes) -> int:
@@ -174,23 +263,31 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def _aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes) -> tuple[bytes, bytes]:
+def _aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes,
+                     aad: bytes | None = None) -> tuple[bytes, bytes]:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        aes = AESGCM(key)
-        out = aes.encrypt(nonce, plaintext, None)
-        return out[:-TAG_LEN], out[-TAG_LEN:]
     except ImportError:
+        if aad:
+            raise EncryptionError('Install cryptography for v2 backups')
         return _win_aes_gcm_encrypt(key, nonce, plaintext)
+    out = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return out[:-TAG_LEN], out[-TAG_LEN:]
 
 
-def _aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes) -> bytes:
+def _aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes,
+                     aad: bytes | None = None) -> bytes:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        aes = AESGCM(key)
-        return aes.decrypt(nonce, ciphertext + tag, None)
     except ImportError:
+        if aad:
+            raise EncryptionError('Install cryptography for v2 backups')
         return _win_aes_gcm_decrypt(key, nonce, ciphertext, tag)
+    from cryptography.exceptions import InvalidTag
+    try:
+        return AESGCM(key).decrypt(nonce, ciphertext + tag, aad)
+    except InvalidTag as exc:
+        raise EncryptionError('Decrypt failed (wrong key or tampered backup)') from exc
 
 
 # ── Windows CNG (bcrypt.dll) fallback ─────────────────────────────────────────
