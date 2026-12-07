@@ -136,10 +136,16 @@ class ReceiptsCentreTests(unittest.TestCase):
     def test_exact_receipt_is_found_after_a_thousand_newer_sales(self):
         from backend.receipts_centre import list_receipts, receipt_detail
         db = self.ac._db()
-        db.execute(
-            "UPDATE sales SET receipt_number=?, sale_date=?, created_at=? WHERE id=1",
-            ("RCP-OLD-MONTHS", "2026-01-15", "2026-01-15 08:00:00"),
-        )
+        # Receipt numbers are immutable once written (db_guards trigger), so
+        # the old sale is inserted with its number instead of renamed.
+        old_id = db.execute(
+            """INSERT INTO sales
+               (receipt_number, created_at, sale_date, cashier_name, total, status,
+                payment_method, subtotal, amount_paid)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            ("RCP-OLD-MONTHS", "2026-01-15 08:00:00", "2026-01-15", "qa",
+             1, "completed", "Cash", 1, 1),
+        ).lastrowid
         db.executemany(
             """INSERT INTO sales
                (receipt_number, created_at, sale_date, cashier_name, subtotal, total,
@@ -154,7 +160,8 @@ class ReceiptsCentreTests(unittest.TestCase):
         db.execute(
             """INSERT INTO sale_edits
                (sale_id, edit_type, field_name, old_value, new_value, reason, edited_by_name)
-               VALUES (1, 'NOTE', 'customer', 'Ada', 'Ada Buyer', 'Name corrected', 'QA Cashier')"""
+               VALUES (?, 'NOTE', 'customer', 'Ada', 'Ada Buyer', 'Name corrected', 'QA Cashier')""",
+            (old_id,),
         )
         db.commit()
         listed = list_receipts(
@@ -166,7 +173,7 @@ class ReceiptsCentreTests(unittest.TestCase):
             [row["reference"] for row in listed["receipts"] if row["kind"] == "sale"],
             ["RCP-OLD-MONTHS"],
         )
-        detail = receipt_detail(db, "sale", 1, show_cost=False)
+        detail = receipt_detail(db, "sale", old_id, show_cost=False)
         db.close()
         self.assertTrue(any(
             item.get("edited_by_name") == "QA Cashier" and item.get("old_value") == "Ada"
@@ -222,13 +229,17 @@ class ReceiptsCentreTests(unittest.TestCase):
         self.assertNotIn("unit_cost", opened["lines"][0])
         self.assertIn("unit_cost", owner["lines"][0])
 
-    def test_exact_receipt_is_found_after_a_thousand_newer_sales(self):
+    def test_exact_old_receipt_opens_with_its_reference(self):
         from backend.receipts_centre import list_receipts, receipt_detail
         db = self.ac._db()
-        db.execute(
-            "UPDATE sales SET receipt_number=?, sale_date=?, created_at=? WHERE id=1",
-            ("RCP-OLD-MONTHS", "2026-01-15", "2026-01-15 08:00:00"),
-        )
+        old_id = db.execute(
+            """INSERT INTO sales
+               (receipt_number, created_at, sale_date, cashier_name, total, status,
+                payment_method, subtotal, amount_paid)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            ("RCP-OLD-MONTHS", "2026-01-15 08:00:00", "2026-01-15", "qa",
+             1, "completed", "Cash", 1, 1),
+        ).lastrowid
         db.executemany(
             """INSERT INTO sales
                (receipt_number, created_at, sale_date, cashier_name, total, status,
@@ -243,7 +254,8 @@ class ReceiptsCentreTests(unittest.TestCase):
         db.execute(
             """INSERT INTO sale_edits
                (sale_id, edit_type, field_name, old_value, new_value, reason, edited_by_name)
-               VALUES (1, 'NOTE', 'customer', 'Walk-in', 'Ada Buyer', 'Name added', 'QA Cashier')"""
+               VALUES (?, 'NOTE', 'customer', 'Walk-in', 'Ada Buyer', 'Name added', 'QA Cashier')""",
+            (old_id,),
         )
         db.commit()
         listed = list_receipts(
@@ -255,7 +267,7 @@ class ReceiptsCentreTests(unittest.TestCase):
             [row["reference"] for row in listed["receipts"] if row["kind"] == "sale"],
             ["RCP-OLD-MONTHS"],
         )
-        detail = receipt_detail(db, "sale", 1, show_cost=False)
+        detail = receipt_detail(db, "sale", old_id, show_cost=False)
         db.close()
         self.assertEqual(detail["reference"], "RCP-OLD-MONTHS")
         self.assertTrue(any(item.get("edit_type") == "NOTE" for item in detail["history"]))

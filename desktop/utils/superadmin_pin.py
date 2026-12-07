@@ -99,7 +99,7 @@ def _unnamed_shop_pin(db, pin: str) -> dict:
 def _shop_pin_fallback(db, pin: str, row) -> dict:
     """Accept the legacy shop PIN only until this Super Admin sets their own."""
     try:
-        from desktop.utils.security import _pin_hash
+        from desktop.utils.security import _pin_verify
         stored = db.execute(
             "SELECT value FROM system_settings WHERE key='superadmin_pin_hash'"
         ).fetchone()
@@ -108,7 +108,8 @@ def _shop_pin_fallback(db, pin: str, row) -> dict:
     value = ""
     if stored is not None:
         value = stored["value"] if hasattr(stored, "keys") else stored[0]
-    if value and _pin_hash(str(pin or "")) == str(value):
+    # The shop PIN hash is salted (MBT-018), so compare with _pin_verify, never ==.
+    if value and _pin_verify(str(pin or ""), str(value)):
         return {
             "success": True,
             "authoriser_id": int(row[0]),

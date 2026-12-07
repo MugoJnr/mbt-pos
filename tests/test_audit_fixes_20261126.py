@@ -111,7 +111,7 @@ class ActivationSeatTests(unittest.TestCase):
             def _activation_device_ids(self, device_id, aliases):
                 return [device_id, "MBT-PC-THIS"]
 
-            def _expand_device_aliases(self, ids):
+            def _expand_device_aliases(self, ids, org_id=''):
                 return list(ids)
 
             def _find_active_activation(self, *args, **kwargs):
