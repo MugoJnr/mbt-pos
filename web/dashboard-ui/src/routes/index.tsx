@@ -295,8 +295,10 @@ function Dashboard() {
       .filter((p: any) => names.includes(String(p.payment_method || "").toLowerCase().replace(/\s+/g, "")))
       .reduce((sum: number, p: any) => sum + Number(p.total || 0), 0);
   const hasTenderRollup = s.cash_collected != null || s.mpesa_collected != null;
-  const cash = hasTenderRollup ? Number(s.cash_collected || 0) : payOf(["cash"]);
-  const mpesa = hasTenderRollup ? Number(s.mpesa_collected || 0) : payOf(["mpesa", "m-pesa"]);
+  const cashCollected = hasTenderRollup ? Number(s.cash_collected || 0) : payOf(["cash"]);
+  const mpesaCollected = hasTenderRollup ? Number(s.mpesa_collected || 0) : payOf(["mpesa", "m-pesa"]);
+  const cash = finance.cash_on_hand != null ? Number(finance.cash_on_hand) : cashCollected;
+  const mpesa = finance.mpesa_on_hand != null ? Number(finance.mpesa_on_hand) : mpesaCollected;
   const bank = hasTenderRollup
     ? Number(s.card_collected || 0) + Number(s.bank_collected || 0)
     : payOf(["bank", "card", "bank/card"]);
@@ -308,7 +310,8 @@ function Dashboard() {
       : [];
   const topCategories = Array.isArray(cc.top_categories) ? cc.top_categories : [];
   const bak = liveQ.data?.backup || {};
-  const syncPending = Number(liveQ.data?.sync?.pending || 0);
+  const syncPending = Number(syncQ.data?.pending_upload ?? 0);
+  const syncFailed = Number(syncQ.data?.failed ?? 0);
   const liveOffline = liveQ.isError || (!liveQ.isLoading && !liveQ.data);
   const bakLabel = liveOffline
     ? "OFFLINE"
@@ -321,7 +324,7 @@ function Dashboard() {
         ? "err"
         : "warn";
 
-  const healthScore = Number(healthQ.data?.score ?? 0);
+  const healthScore = healthQ.data?.score != null ? Number(healthQ.data.score) : businessHealth;
   const healthOverall =
     healthQ.data?.overall ||
     (healthQ.isLoading
@@ -341,10 +344,10 @@ function Dashboard() {
     return list[0] || null;
   }, [liveQ.data]);
 
-  const hourly = useMemo(() => {
+  const hourly = useMemo((): { hour: string; total: number }[] => {
     const raw = Array.isArray(wrap.hourly) ? wrap.hourly : [];
     if (raw.length) {
-      return raw.map((h: any) => ({
+      return raw.map((h: { hour?: string | number; label?: string; total?: number }) => ({
         hour: `${String(h.hour ?? h.label ?? "").padStart(2, "0")}:00`,
         total: Number(h.total || 0),
       }));
@@ -450,11 +453,6 @@ function Dashboard() {
           ) : null}
           <div className="text-sm text-text2 mt-0.5">
             Welcome back, {name} · Live Dashboard · refreshes every {prefs.refreshIntervalSec}s
-            {syncQ.data
-              ? ` · ${Number(syncQ.data.outbox_pending || 0) === 0
-                ? "nothing waiting to upload"
-                : `${Number(syncQ.data.outbox_pending || 0)} record${Number(syncQ.data.outbox_pending || 0) === 1 ? "" : "s"} waiting for the portal`}`
-              : ""}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -488,14 +486,14 @@ function Dashboard() {
           {prefs.widgets.health ? (
             <div className="flex items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2 shadow-card">
               <HealthRing
-                score={healthScore || businessHealth}
+                score={healthScore}
                 overall={healthOverall}
               />
               <div className="leading-tight">
                 <div className="text-eyebrow">System</div>
                 <div className="text-sm font-semibold text-text capitalize">{healthOverall}</div>
                 <div className="text-[11px] text-text2">
-                  Biz score <span className="text-gold font-semibold">{businessHealth}</span>
+                  Health score <span className="text-gold font-semibold">{healthScore}</span>
                 </div>
               </div>
             </div>
@@ -535,11 +533,15 @@ function Dashboard() {
             <Badge tone="ok">No open credit</Badge>
           )
         ) : null}
-        {syncPending > 0 ? (
-          <Badge tone="info">{syncPending} sync pending</Badge>
-        ) : (
-          <Badge tone="muted">Sync clear</Badge>
-        )}
+        {syncFailed > 0 ? (
+          <Link to="/diagnostics">
+            <Badge tone="err">{syncFailed} sync failed — open Diagnostics</Badge>
+          </Link>
+        ) : syncPending > 0 ? (
+          <Link to="/diagnostics">
+            <Badge tone="info">{syncPending} changes not sent</Badge>
+          </Link>
+        ) : null}
         <Badge tone={bakTone}>
           Backup {bakLabel}
         </Badge>
@@ -636,14 +638,14 @@ function Dashboard() {
             <KpiCard
               label="Cash"
               value={KES(cash)}
-              sub={rangeLabel}
+              sub="Ledger cash after supplier payments and expenses"
               accent="ok"
               icon={<Banknote className="h-5 w-5" />}
             />
             <KpiCard
               label="M-Pesa"
               value={KES(mpesa)}
-              sub={rangeLabel}
+              sub="Ledger M-Pesa after expenses paid from M-Pesa"
               accent="gold"
               icon={<Smartphone className="h-5 w-5" />}
             />

@@ -45,15 +45,37 @@ Do not commit the token.
 
 def _run(cmd: list[str], env: dict, check: bool = True) -> subprocess.CompletedProcess:
     printable = " ".join(cmd[:8])
-    print("Running:", printable, "...")
-    return subprocess.run(
+    print("Running:", printable, "...", flush=True)
+    result = subprocess.run(
         cmd,
         cwd=str(ROOT),
         env=env,
-        check=check,
+        check=False,
         capture_output=True,
         text=True,
     )
+    if check and result.returncode != 0:
+        # Show gh's own message; a bare CalledProcessError hid why runs failed.
+        print((result.stderr or result.stdout or "").strip()[:2000], file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(
+            result.returncode, cmd[:4], result.stdout, result.stderr)
+    return result
+
+
+def _run_retry(cmd: list[str], env: dict, attempts: int = 4, delay: float = 15.0):
+    """gh release edit/upload can fail while another publisher is still
+    uploading the same release (the local publish script and this workflow
+    race on every release). Retry before failing."""
+    import time
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _run(cmd, env)
+        except subprocess.CalledProcessError as exc:
+            last = exc
+            if attempt < attempts:
+                time.sleep(delay * attempt)
+    raise last
 
 
 def select_mirror_files(paths: list[Path]) -> list[Path]:
@@ -121,12 +143,66 @@ def load_release_meta(source_repo: str, tag: str, env: dict) -> dict:
     return data
 
 
+def public_release_state(tag: str, env: dict) -> dict:
+    """{'exists', 'draft', 'assets': {name: size}} for the public release."""
+    result = _run(
+        [
+            "gh", "release", "view", tag,
+            "--repo", PUBLIC_RELEASE_REPO,
+            "--json", "isDraft,assets",
+        ],
+        env,
+        check=False,
+    )
+    if result.returncode != 0:
+        return {"exists": False, "draft": False, "assets": {}}
+    try:
+        data = json.loads(result.stdout or "{}")
+    except ValueError:
+        data = {}
+    assets = {
+        str(a.get("name") or ""): int(a.get("size") or 0)
+        for a in (data.get("assets") or [])
+        if a.get("state", "uploaded") == "uploaded"
+    }
+    return {"exists": True, "draft": bool(data.get("isDraft")), "assets": assets}
+
+
+def already_mirrored(files: list[Path], state: dict) -> bool:
+    """True when the public release is published with every file at the same size
+    and the same checksum sidecar, so there is nothing to do."""
+    if not state.get("exists") or state.get("draft"):
+        return False
+    assets = state.get("assets") or {}
+    for path in files:
+        if assets.get(path.name) != path.stat().st_size:
+            return False
+    return True
+
+
+def wait_for_other_publisher(tag: str, env: dict, timeout: float = 900.0) -> dict:
+    """If the release is a draft (gh release create is still uploading from the
+    release machine), wait for it to be published instead of racing it."""
+    import time
+    deadline = time.time() + timeout
+    state = public_release_state(tag, env)
+    while state.get("exists") and state.get("draft") and time.time() < deadline:
+        print(f"{tag} on {PUBLIC_RELEASE_REPO} is still a draft; waiting", flush=True)
+        time.sleep(30)
+        state = public_release_state(tag, env)
+    return state
+
+
 def publish_assets(tag: str, files: list[Path], title: str, notes: str,
                    token: str, prerelease: bool) -> None:
     env = _env_for(token)
     file_args = [str(path) for path in files]
-    if _release_exists(PUBLIC_RELEASE_REPO, tag, env):
-        _run(
+    state = wait_for_other_publisher(tag, env)
+    if already_mirrored(files, state):
+        print(f"{tag} is already on {PUBLIC_RELEASE_REPO} with the same files; nothing to do")
+        return
+    if state.get("exists"):
+        _run_retry(
             [
                 "gh", "release", "upload", tag, *file_args,
                 "--repo", PUBLIC_RELEASE_REPO,
@@ -139,9 +215,10 @@ def publish_assets(tag: str, files: list[Path], title: str, notes: str,
             "--repo", PUBLIC_RELEASE_REPO,
             "--title", title,
             "--notes", notes,
+            "--draft=false",
         ]
         edit.append("--prerelease" if prerelease else "--latest")
-        _run(edit, env)
+        _run_retry(edit, env)
     else:
         # No --target: the public tag stays on that repo's README history.
         cmd = [

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -71,6 +72,78 @@ RULES = (
         "needs": "cost",
         "mode": "shadow",
         "description": "On-hand quantity and remaining cost layers differ. A stocktake can cause this, so it is not shown as confirmed.",
+        "disableable": True,
+    },
+    {
+        "code": "BATCH-NO-COST",
+        "category": "inventory",
+        "severity": "attention",
+        "needs": "cost",
+        "mode": "active",
+        "description": "One remaining stock batch has no buying price. Other batches of the same product are left alone.",
+        "disableable": True,
+    },
+    {
+        "code": "BATCH-EXPIRED",
+        "category": "inventory",
+        "severity": "attention",
+        "needs": "stock",
+        "mode": "active",
+        "description": "One batch is past its expiry date and still has stock. Other batches are not included.",
+        "disableable": True,
+    },
+    {
+        "code": "BATCH-NEAR-EXPIRY",
+        "category": "inventory",
+        "severity": "info",
+        "needs": "stock",
+        "mode": "active",
+        "description": "One batch expires within seven days. It is a warning, not an expired write-off.",
+        "disableable": True,
+    },
+    {
+        "code": "FIFO-SKIPPED",
+        "category": "inventory",
+        "severity": "attention",
+        "needs": "cost",
+        "mode": "active",
+        "description": "A sale used a newer batch while an older batch of the same product still had stock.",
+        "disableable": True,
+    },
+    {
+        "code": "RETURN-OVER",
+        "category": "sales",
+        "severity": "attention",
+        "needs": "sales",
+        "mode": "active",
+        "description": "A sale line says more was returned than was sold.",
+        "disableable": True,
+    },
+    {
+        "code": "RETURN-UNLINKED",
+        "category": "sales",
+        "severity": "attention",
+        "needs": "sales",
+        "mode": "active",
+        "description": "A return receipt is not linked to the original sale.",
+        "disableable": True,
+    },
+    {
+        "code": "PERM-DRIFT",
+        "category": "security",
+        "severity": "important",
+        "needs": "admin",
+        "mode": "active",
+        "description": "A user has a permission their role is not allowed to hold.",
+        "disableable": True,
+    },
+    {
+        "code": "BACKUP-UNVERIFIED",
+        "category": "backup",
+        "severity": "attention",
+        "needs": "admin",
+        "mode": "active",
+        "description": "A backup was recorded as successful but the file is missing or empty.",
         "disableable": True,
     },
     {
@@ -394,6 +467,38 @@ def _detect(db) -> tuple[list, set]:
             )
         if rule_mode(db, "INV-LAYER-GAP") != "disabled":
             ran.add("INV-LAYER-GAP")
+        layer_cols = _columns(db, "cost_layers")
+        if {"id", "product_id", "remaining_qty", "unit_cost"} <= layer_cols:
+            rows = db.execute(
+                """SELECT l.id, l.product_id, p.name, l.remaining_qty, l.unit_cost
+                   FROM cost_layers l
+                   JOIN products p ON p.id = l.product_id
+                   WHERE COALESCE(p.is_active,1)=1
+                     AND l.remaining_qty > 0.0001
+                     AND (l.unit_cost IS NULL OR l.unit_cost <= 0)"""
+            ).fetchall()
+            for row in rows:
+                layer_id = int(row["id"] if isinstance(row, sqlite3.Row) else row[0])
+                pid = int(row["product_id"] if isinstance(row, sqlite3.Row) else row[1])
+                name = row["name"] if isinstance(row, sqlite3.Row) else row[2]
+                remaining = float(row["remaining_qty"] if isinstance(row, sqlite3.Row) else row[3])
+                raw_cost = row["unit_cost"] if isinstance(row, sqlite3.Row) else row[4]
+                accept(
+                    "BATCH-NO-COST",
+                    title=f"{name} batch {layer_id} has no buying price",
+                    explanation="Only this remaining batch is missing a buying price. The product card and the other batches are not changed by this issue.",
+                    entity_type="cost_layer", entity_id=layer_id,
+                    evidence={
+                        "layer_id": layer_id,
+                        "product_id": pid,
+                        "name": name,
+                        "remaining_qty": remaining,
+                        "unit_cost": None if raw_cost is None else float(raw_cost),
+                    },
+                    destination={"web": "/inventory", "desktop": "inventory", "product_id": pid, "layer_id": layer_id},
+                )
+            if rule_mode(db, "BATCH-NO-COST") != "disabled":
+                ran.add("BATCH-NO-COST")
 
     if {"sales", "sale_items", "cost_layer_uses"} <= tables:
         rows = db.execute(
@@ -655,7 +760,220 @@ def _detect(db) -> tuple[list, set]:
         if rule_mode(db, "SYNC-WAITING") != "disabled":
             ran.add("SYNC-WAITING")
 
+    _detect_scoped(db, accept, ran)
     return found, ran
+
+
+def _detect_scoped(db, accept, ran) -> None:
+    """Batch, return, permission and backup checks. Missing tables are skipped."""
+    from datetime import date, timedelta
+
+    from desktop.utils.shop_time import shop_today
+
+    tables = _tables(db)
+    if "cost_layers" in tables:
+        cols = _columns(db, "cost_layers")
+        if "expiry_date" not in cols and {"id", "product_id", "remaining_qty"} <= cols:
+            db.execute("ALTER TABLE cost_layers ADD COLUMN expiry_date TEXT")
+            cols.add("expiry_date")
+        if "expiry_date" in cols:
+            today = shop_today()
+            soon = today + timedelta(days=7)
+            rows = db.execute(
+                """SELECT l.id, l.product_id, p.name, l.remaining_qty, l.expiry_date
+                   FROM cost_layers l
+                   JOIN products p ON p.id = l.product_id
+                   WHERE COALESCE(p.is_active,1)=1
+                     AND l.remaining_qty > 0.0001
+                     AND trim(COALESCE(l.expiry_date,'')) != ''"""
+            ).fetchall()
+            for row in rows:
+                raw = str(row["expiry_date"] or "")[:10]
+                try:
+                    expiry = date.fromisoformat(raw)
+                except ValueError:
+                    continue
+                layer_id = int(row["id"])
+                pid = int(row["product_id"])
+                remaining = float(row["remaining_qty"] or 0)
+                evidence = {
+                    "layer_id": layer_id, "product_id": pid, "name": row["name"],
+                    "remaining_qty": remaining, "expiry_date": raw,
+                }
+                destination = {"web": "/inventory", "desktop": "inventory", "product_id": pid, "layer_id": layer_id}
+                if expiry < today:
+                    accept(
+                        "BATCH-EXPIRED",
+                        title=f"{row['name']} batch {layer_id} expired on {raw}",
+                        explanation="Only this batch is expired and still in stock. Valid batches are not written off with it.",
+                        entity_type="cost_layer", entity_id=layer_id,
+                        evidence=evidence, destination=destination,
+                    )
+                elif expiry <= soon:
+                    accept(
+                        "BATCH-NEAR-EXPIRY",
+                        title=f"{row['name']} batch {layer_id} expires on {raw}",
+                        explanation="This batch is close to expiry. It is not treated as expired, and it is not written off from here.",
+                        entity_type="cost_layer", entity_id=layer_id,
+                        evidence=evidence, destination=destination,
+                    )
+            if rule_mode(db, "BATCH-EXPIRED") != "disabled":
+                ran.add("BATCH-EXPIRED")
+            if rule_mode(db, "BATCH-NEAR-EXPIRY") != "disabled":
+                ran.add("BATCH-NEAR-EXPIRY")
+        use_cols = _columns(db, "cost_layer_uses") if "cost_layer_uses" in tables else set()
+        if {"id", "layer_id", "product_id", "sale_id", "quantity", "unit_cost"} <= use_cols and "id" in cols:
+            layers = db.execute(
+                """SELECT id, product_id, remaining_qty, unit_cost, expiry_date
+                   FROM cost_layers ORDER BY id"""
+            ).fetchall()
+            by_product = {}
+            for layer in layers:
+                by_product.setdefault(int(layer["product_id"]), []).append(layer)
+            uses = db.execute(
+                """SELECT u.id, u.layer_id, u.product_id, u.sale_id, u.quantity, u.unit_cost,
+                          s.receipt_number
+                   FROM cost_layer_uses u
+                   JOIN sales s ON s.id = u.sale_id
+                   WHERE COALESCE(u.reversed,0)=0 AND u.quantity > 0"""
+            ).fetchall()
+            today = shop_today()
+            for use in uses:
+                product_layers = by_product.get(int(use["product_id"])) or []
+                older = None
+                for layer in product_layers:
+                    if int(layer["id"]) >= int(use["layer_id"]):
+                        break
+                    if float(layer["remaining_qty"] or 0) <= 0.0001:
+                        continue
+                    if float(layer["unit_cost"] or 0) <= 0:
+                        continue
+                    raw = str(layer["expiry_date"] or "")[:10]
+                    if raw:
+                        try:
+                            if date.fromisoformat(raw) < today:
+                                continue
+                        except ValueError:
+                            pass
+                    older = layer
+                    break
+                if older is None:
+                    continue
+                accept(
+                    "FIFO-SKIPPED",
+                    title=f"Receipt {use['receipt_number']} used a newer batch first",
+                    explanation="An older batch of this product still has stock. Today's product buying price is not used to replace the batch cost.",
+                    entity_type="cost_use", entity_id=int(use["id"]),
+                    evidence={
+                        "use_id": int(use["id"]),
+                        "sale_id": int(use["sale_id"]),
+                        "product_id": int(use["product_id"]),
+                        "layer_id": int(use["layer_id"]),
+                        "older_layer_id": int(older["id"]),
+                        "quantity": float(use["quantity"] or 0),
+                        "unit_cost": float(use["unit_cost"] or 0),
+                        "older_unit_cost": float(older["unit_cost"] or 0),
+                        "older_remaining": float(older["remaining_qty"] or 0),
+                    },
+                    destination={"web": "/receipts", "desktop": "sales", "sale_id": int(use["sale_id"])},
+                )
+            if rule_mode(db, "FIFO-SKIPPED") != "disabled":
+                ran.add("FIFO-SKIPPED")
+
+    if "sale_items" in tables and "returned_qty" in _columns(db, "sale_items"):
+        rows = db.execute(
+            """SELECT i.id, i.sale_id, i.product_name, i.quantity, i.returned_qty, s.receipt_number
+               FROM sale_items i
+               JOIN sales s ON s.id = i.sale_id
+               WHERE COALESCE(i.returned_qty,0) > i.quantity + 0.001"""
+        ).fetchall()
+        for row in rows:
+            accept(
+                "RETURN-OVER",
+                title=f"Receipt {row['receipt_number']} returned more than was sold",
+                explanation=f"{row['product_name']} sold {row['quantity']} and records {row['returned_qty']} returned. Stock is not changed until the quantity is corrected.",
+                entity_type="sale_item", entity_id=int(row["id"]),
+                evidence={
+                    "sale_item_id": int(row["id"]), "sale_id": int(row["sale_id"]),
+                    "quantity": float(row["quantity"] or 0),
+                    "returned_qty": float(row["returned_qty"] or 0),
+                },
+                destination={"web": "/receipts", "desktop": "sales", "sale_id": int(row["sale_id"])},
+            )
+        if rule_mode(db, "RETURN-OVER") != "disabled":
+            ran.add("RETURN-OVER")
+    if "sales" in tables and "original_sale_id" in _columns(db, "sales"):
+        rows = db.execute(
+            """SELECT id, receipt_number FROM sales
+               WHERE lower(COALESCE(status,''))='return'
+                 AND (original_sale_id IS NULL OR original_sale_id=0)"""
+        ).fetchall()
+        for row in rows:
+            accept(
+                "RETURN-UNLINKED",
+                title=f"Return {row['receipt_number']} is not linked to a sale",
+                explanation="The return stays a return. Linking it does not create a new sale.",
+                entity_type="sale", entity_id=int(row["id"]),
+                evidence={"sale_id": int(row["id"]), "receipt": row["receipt_number"]},
+                destination={"web": "/receipts", "desktop": "sales", "sale_id": int(row["id"])},
+            )
+        if rule_mode(db, "RETURN-UNLINKED") != "disabled":
+            ran.add("RETURN-UNLINKED")
+
+    if "users" in tables and "permission_grants" in _columns(db, "users"):
+        from desktop.utils.security import NOT_GRANTABLE, role_actions
+        rows = db.execute(
+            "SELECT id, username, role, permission_grants FROM users WHERE COALESCE(is_active,1)=1"
+        ).fetchall()
+        for row in rows:
+            role = str(row["role"] or "").lower()
+            try:
+                grants = json.loads(row["permission_grants"] or "[]")
+            except (TypeError, ValueError):
+                grants = []
+            if isinstance(grants, str):
+                grants = [part.strip() for part in grants.split(",") if part.strip()]
+            if not isinstance(grants, list):
+                continue
+            owned = role_actions(role)
+            for key in grants:
+                key = str(key)
+                if key in owned:
+                    continue
+                blocked = key in NOT_GRANTABLE
+                if not blocked:
+                    continue
+                accept(
+                    "PERM-DRIFT",
+                    title=f"{row['username']} has {key}",
+                    explanation="This permission is not part of that role. Removing it does not change anyone else.",
+                    entity_type="user_permission", entity_id=f"{int(row['id'])}:{key}",
+                    evidence={"user_id": int(row["id"]), "username": row["username"], "role": role, "permission": key},
+                    destination={"web": "/users", "desktop": "admin", "user_id": int(row["id"])},
+                )
+        if rule_mode(db, "PERM-DRIFT") != "disabled":
+            ran.add("PERM-DRIFT")
+
+    if "cc_backup_history" in tables:
+        rows = db.execute(
+            "SELECT id, path, size_bytes, status FROM cc_backup_history WHERE lower(COALESCE(status,'')) IN ('ok','success')"
+        ).fetchall()
+        for row in rows:
+            path = str(row["path"] or "")
+            size = int(row["size_bytes"] or 0)
+            missing = (not path) or (not os.path.isfile(path)) or size <= 0 or (path and os.path.isfile(path) and os.path.getsize(path) <= 0)
+            if not missing:
+                continue
+            accept(
+                "BACKUP-UNVERIFIED",
+                title=f"Backup {int(row['id'])} is recorded as successful but the file is not usable",
+                explanation="The history row is marked failed. Nothing is restored, and no other backup is changed.",
+                entity_type="backup", entity_id=int(row["id"]),
+                evidence={"backup_id": int(row["id"]), "path": path, "size_bytes": size},
+                destination={"web": "/backup", "desktop": "settings"},
+            )
+        if rule_mode(db, "BACKUP-UNVERIFIED") != "disabled":
+            ran.add("BACKUP-UNVERIFIED")
 
 
 def _event(db, issue_id: int, action: str, actor: str, note: str = "") -> None:

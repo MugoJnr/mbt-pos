@@ -39,6 +39,9 @@ def ensure_cost_layers(db) -> None:
         ("product_name", "TEXT"),
         ("username", "TEXT"),
         ("sell_price", "REAL"),
+        ("batch_code", "TEXT"),
+        ("manufactured_on", "TEXT"),
+        ("expires_on", "TEXT"),
     ):
         if name not in have:
             db.execute(f"ALTER TABLE cost_layers ADD COLUMN {name} {decl}")
@@ -94,6 +97,7 @@ def add_layer(db, product_id: int, qty: float, unit_cost: float,
     for key in (
         'supplier_id', 'supplier_name', 'reference_note', 'purchase_unit_cost',
         'extra_unit_cost', 'product_name', 'username', 'sell_price',
+        'batch_code', 'manufactured_on', 'expires_on',
     ):
         if key in meta and meta[key] is not None:
             fields.append(f"{key}=?")
@@ -597,20 +601,15 @@ def period_profit(db, start: str, end: str) -> dict:
     day = "COALESCE(NULLIF(s.sale_date,''), date(s.created_at))"
     rows = db.execute(
         f"""
-        SELECT si.product_id,
-               CASE
-                 WHEN COALESCE(si.quantity, 0) = 0 THEN 0
-                 ELSE si.total * (
-                   COALESCE(si.quantity, 0) - COALESCE(si.returned_qty, 0)
-                 ) / si.quantity
-               END AS total,
-               COALESCE(si.quantity, 0) - COALESCE(si.returned_qty, 0) AS net_qty,
+        SELECT s.id, s.total, si.product_id, COALESCE(si.total,0),
+               COALESCE(si.quantity,0),
+               COALESCE(si.quantity,0) - COALESCE(si.returned_qty,0),
                (SELECT COALESCE(SUM(u.quantity), 0) FROM cost_layer_uses u
                 WHERE u.sale_id=si.sale_id AND u.product_id=si.product_id
-                  AND COALESCE(u.reversed,0)=0) AS covered_qty,
+                  AND COALESCE(u.reversed,0)=0),
                (SELECT COALESCE(SUM(u.quantity * u.unit_cost), 0) FROM cost_layer_uses u
                 WHERE u.sale_id=si.sale_id AND u.product_id=si.product_id
-                  AND COALESCE(u.reversed,0)=0) AS cogs
+                  AND COALESCE(u.reversed,0)=0)
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
         WHERE {day} BETWEEN ? AND ?
@@ -618,28 +617,49 @@ def period_profit(db, start: str, end: str) -> dict:
         """,
         (str(start)[:10], str(end)[:10]),
     ).fetchall()
+    parsed = []
+    line_sums = {}
+    for sale_id, sale_total, product_id, line_total, quantity, net_qty, covered_qty, line_cogs in rows:
+        item = {
+            "sale_id": int(sale_id),
+            "sale_total": float(sale_total or 0),
+            "product_id": product_id,
+            "line_total": float(line_total or 0),
+            "quantity": float(quantity or 0),
+            "net_qty": float(net_qty or 0),
+            "covered_qty": float(covered_qty or 0),
+            "cogs": float(line_cogs or 0),
+        }
+        parsed.append(item)
+        line_sums[item["sale_id"]] = line_sums.get(item["sale_id"], 0.0) + item["line_total"]
     revenue = cogs = uncosted = 0.0
     uncosted_units = 0.0
     costed_lines = uncosted_lines = 0
     products = set()
-    for product_id, total, net_qty, covered_qty, line_cogs in rows:
-        net = float(net_qty or 0)
-        if net <= 0.0001:
+    seen_cost = set()
+    for item in parsed:
+        net = item["net_qty"]
+        if net <= 0.0001 or item["quantity"] <= 0.0001:
             continue
-        covered = min(float(covered_qty or 0), net)
+        lines_net = line_sums.get(item["sale_id"]) or 0.0
+        factor = (item["sale_total"] / lines_net) if lines_net > 0.009 else 1.0
+        amount = item["line_total"] * net / item["quantity"] * factor
+        covered = min(item["covered_qty"], net)
         gap = round(net - covered, 4)
-        amount = float(total or 0)
         if covered > 0.0001:
             revenue += amount * covered / net
-            cogs += float(line_cogs or 0)
+            key = (item["sale_id"], int(item["product_id"] or 0))
+            if key not in seen_cost:
+                seen_cost.add(key)
+                cogs += item["cogs"]
             if gap <= 0.0001:
                 costed_lines += 1
         if gap > 0.0001:
             uncosted += amount * gap / net
             uncosted_lines += 1
             uncosted_units += gap
-            if product_id:
-                products.add(int(product_id))
+            if item["product_id"]:
+                products.add(int(item["product_id"]))
     return {
         'profit': round(revenue - cogs, 2),
         'revenue_costed': round(revenue, 2),
@@ -806,11 +826,20 @@ def product_batch_view(db, product_id: int, see_cost: bool = False) -> dict:
             })
         batches.append(item)
     active = [batch for batch in batches if batch['remaining_qty'] > 0.0001]
+    next_id = active[0]['id'] if active else None
+    for batch in batches:
+        if batch['remaining_qty'] <= 0.0001:
+            batch['fifo'] = 'finished'
+        elif batch['id'] == next_id:
+            batch['fifo'] = 'next'
+        else:
+            batch['fifo'] = 'later'
     quantity = round(sum(batch['remaining_qty'] for batch in batches), 4)
     summary = {
         'quantity': quantity,
         'active_batches': len(active),
         'oldest_batch_id': active[0]['id'] if active else None,
+        'oldest_batch_ref': active[0]['batch_ref'] if active else None,
         'latest_received': batches[-1]['created_at'] if batches else None,
     }
     if see_cost:
@@ -1050,6 +1079,12 @@ def list_batches(db, search: str = '', see_cost: bool = False, limit: int = 400)
         "FROM cost_layers c LEFT JOIN products p ON p.id = c.product_id "
         "ORDER BY p.name, c.created_at, c.id"
     ).fetchall()
+    next_open = {}
+    for row in rows:
+        pid = int(_cost_value(row, 1, 'product_id') or 0)
+        remaining = round(float(_cost_value(row, 6, 'remaining_qty') or 0), 4)
+        if remaining > 0.0001 and pid not in next_open:
+            next_open[pid] = int(_cost_value(row, 0, 'id'))
     sequence = {}
     found = []
     for row in rows:
@@ -1082,6 +1117,11 @@ def list_batches(db, search: str = '', see_cost: bool = False, limit: int = 400)
             'sell_price': custom_price,
             'price_mode': 'custom' if custom_price is not None else 'normal',
             'effective_sell_price': custom_price if custom_price is not None else card_price,
+            'fifo': (
+                'finished' if remaining <= 0.0001
+                else 'next' if int(_cost_value(row, 0, 'id')) == next_open.get(pid)
+                else 'later'
+            ),
         }
         if see_cost:
             item['unit_cost'] = round(float(_cost_value(row, 7, 'unit_cost') or 0), 4)

@@ -32,6 +32,14 @@ def _safe_int(v, default=0):
         return default
 
 
+def _fifo_label(role):
+    if role == 'next':
+        return 'Sells next'
+    if role == 'later':
+        return 'Later'
+    return 'Finished'
+
+
 def _safe_float(v, default=0.0):
     if v is None:
         return default
@@ -370,7 +378,7 @@ class InventoryTab(QWidget):
         hdr.setFixedHeight(40)
         hdr.setStyleSheet(
             f"QHeaderView::section {{ background:{C['card2']}; color:{C['text2']}; "
-            f"font-size:11px; font-weight:700; letter-spacing:0.6px; "
+            f"font-size:11px; font-weight:700; letter-spacing:0px; "
             f"padding:10px 12px; border:none; border-bottom:2px solid {C['border2']}; }}")
         # Category shows retail category (not supplier tags); tooltips carry source.
         # Widths are applied in _fit_columns so Actions stays inside a 1920 till
@@ -385,8 +393,8 @@ class InventoryTab(QWidget):
         align_header_right(self._tbl, 3, 4, 5)
         self._tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._tbl.setWordWrap(False)
-        self._tbl.setTextElideMode(Qt.ElideRight)
+        self._tbl.setWordWrap(True)
+        self._tbl.setTextElideMode(Qt.ElideNone)
         self._tbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self._tbl.setMinimumWidth(0)
         # Keep Actions header fully painted (avoid right-edge clip into scrollbar)
@@ -830,7 +838,7 @@ class InventoryTab(QWidget):
                 colour = {'err': C.get('err', '#b42318'), 'ok': C.get('ok', '#067647')}.get(
                     tone, C.get('warn', '#b54708'),
                 )
-                badge = _ElideLabel(label, cap=120)
+                badge = _ElideLabel(label, cap=220)
                 badge.setStyleSheet(
                     f"color:{colour}; background:transparent; font-size:11px; font-weight:700;"
                 )
@@ -1469,7 +1477,84 @@ class InventoryTab(QWidget):
         lay.addWidget(table, 1)
         buttons = QHBoxLayout()
         open_btn = PrimaryBtn('Open record', 40)
+        fix_btn = SecondaryBtn('Correct this issue', 40)
         close_btn = GhostBtn('Close', 40)
+
+        def _correct():
+            row = table.currentRow()
+            if row < 0:
+                QMessageBox.information(dlg, 'Issues', 'Select an issue first.')
+                return
+            item = table.item(row, 0).data(Qt.UserRole) or {}
+            code = item.get('rule_code') or ''
+            from desktop.utils.issue_repairs import repair_issue
+            payload = {}
+            if code in ('INV-NO-BUYING-PRICE', 'INV-NEGATIVE-COST', 'BATCH-NO-COST'):
+                value, ok = QInputDialog.getDouble(dlg, 'Buying price', 'Buying price for this record only', 0, 0.01, 10000000, 2)
+                if not ok:
+                    return
+                payload['unit_cost' if code == 'BATCH-NO-COST' else 'cost_price'] = value
+            elif code == 'INV-SELL-BELOW-COST':
+                value, ok = QInputDialog.getDouble(dlg, 'Selling price', 'Selling price for this product', 0, 0, 10000000, 2)
+                if not ok:
+                    return
+                payload['price'] = value
+            elif code == 'INV-NEGATIVE-STOCK':
+                value, ok = QInputDialog.getDouble(dlg, 'Counted stock', 'Counted quantity', 0, 0, 10000000, 3)
+                if not ok:
+                    return
+                reason, ok = QInputDialog.getText(dlg, 'Reason', 'Why is the count different?')
+                if not ok:
+                    return
+                payload = {'counted_qty': value, 'reason': reason}
+            elif code == 'DEBT-BALANCE':
+                payload = {}
+            elif code == 'STOCKTAKE-LEFT-OPEN':
+                payload = {'action': 'cancel'}
+            elif code == 'BATCH-EXPIRED':
+                reason, ok = QInputDialog.getText(dlg, 'Expired batch', 'Reason for writing off this batch only')
+                if not ok:
+                    return
+                payload = {'action': 'write_off', 'reason': reason}
+            elif code in ('FIFO-SKIPPED', 'PERM-DRIFT', 'BACKUP-UNVERIFIED'):
+                payload = {'confirm': True}
+            elif code == 'RETURN-OVER':
+                value, ok = QInputDialog.getDouble(dlg, 'Returned quantity', 'Returned quantity', 0, 0, 10000000, 3)
+                if not ok:
+                    return
+                payload = {'returned_qty': value}
+            elif code == 'RETURN-UNLINKED':
+                value, ok = QInputDialog.getInt(dlg, 'Original sale', 'Original sale id', 0, 1, 100000000)
+                if not ok:
+                    return
+                payload = {'original_sale_id': value}
+            elif code == 'ACCT-UNBALANCED':
+                debit, ok = QInputDialog.getText(dlg, 'Adjusting journal', 'Debit account')
+                if not ok:
+                    return
+                credit, ok = QInputDialog.getText(dlg, 'Adjusting journal', 'Credit account')
+                if not ok:
+                    return
+                payload = {'debit_account': debit, 'credit_account': credit}
+            else:
+                QMessageBox.information(
+                    dlg, 'Issues',
+                    'Open the record and correct that one item. Dismissing the warning does not fix it.')
+                return
+            fix_db = _db()
+            try:
+                result = repair_issue(fix_db, self.user, int(item['id']), payload)
+            finally:
+                fix_db.close()
+            if result.get('error'):
+                QMessageBox.warning(dlg, 'Not corrected', result['error'])
+                return
+            QMessageBox.information(
+                dlg, 'Corrected' if result.get('resolved') else 'Saved',
+                result.get('note') or 'The issue was checked again.')
+            dlg.accept()
+            self.refresh()
+            self._open_issues()
 
         def _open():
             row = table.currentRow()
@@ -1485,8 +1570,10 @@ class InventoryTab(QWidget):
                 self._open_issues()
 
         open_btn.clicked.connect(_open)
+        fix_btn.clicked.connect(_correct)
         close_btn.clicked.connect(dlg.reject)
         buttons.addWidget(open_btn)
+        buttons.addWidget(fix_btn)
         buttons.addStretch(1)
         buttons.addWidget(close_btn)
         lay.addLayout(buttons)
@@ -1560,17 +1647,20 @@ class InventoryTab(QWidget):
     def _open_batches(self):
         dlg = QDialog(self)
         dlg.setWindowTitle('Batches')
-        dlg.resize(980, 640)
+        dlg.resize(1100, 640)
         apply_themed_dialog(dlg)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(16, 16, 16, 16)
+        note = Caption('Oldest open batch of each product sells first. Finished batches stay in this list.')
+        note.setWordWrap(True)
         search = QLineEdit()
         search.setPlaceholderText('Search product, batch, or supplier')
         search.setMinimumHeight(40)
         table = make_table(
-            ['Batch', 'Product', 'Supplier', 'Received', 'Reference', 'In', 'Left', 'Selling', 'Price', 'Status'],
+            ['Batch', 'Product', 'Supplier', 'Received', 'Reference', 'In', 'Left', 'Selling', 'Price', 'FIFO', 'Status'],
             stretch_col=1, row_height=36,
         )
+        lay.addWidget(note)
         lay.addWidget(search)
         lay.addWidget(table, 1)
 
@@ -1589,7 +1679,8 @@ class InventoryTab(QWidget):
                 table.setItem(i, 6, tbl_center(str(batch.get('remaining_qty') or 0)))
                 table.setItem(i, 7, tbl_right(f"{float(batch.get('effective_sell_price') or 0):,.2f}"))
                 table.setItem(i, 8, tbl_item('Custom' if batch.get('price_mode') == 'custom' else 'Normal'))
-                table.setItem(i, 9, tbl_item(str(batch.get('status') or '')))
+                table.setItem(i, 9, tbl_item(_fifo_label(batch.get('fifo'))))
+                table.setItem(i, 10, tbl_item(str(batch.get('status') or '')))
 
         search.textChanged.connect(lambda _text: load())
         load()
@@ -1983,7 +2074,7 @@ class _ProductHistoryDlg(QDialog):
         bw.addWidget(self._batch_meta)
         self._batch_tbl = make_table(
             ['Batch', 'Supplier', 'Received', 'Reference', 'In', 'Used', 'Left',
-             'Buy', 'Extra', 'Landed', 'Left value', 'Selling', 'Price', 'Status'],
+             'Buy', 'Extra', 'Landed', 'Left value', 'Selling', 'Price', 'FIFO', 'Status'],
             stretch_col=1, row_height=40)
         bw.addWidget(self._batch_tbl)
         self._price_btn = SecondaryBtn('Set batch selling price', 36)
@@ -2072,7 +2163,7 @@ class _ProductHistoryDlg(QDialog):
         see_cost = bool(data.get('see_cost'))
         bits = [
             f"Batches on hand: {summary.get('active_batches') or 0}",
-            f"Oldest batch: {summary.get('oldest_batch_id') or '-'}",
+            f"Sells next: {summary.get('oldest_batch_ref') or '-'}",
         ]
         if see_cost:
             bits.append(f"Stock value: {cur} {_safe_float(summary.get('inventory_value')):,.2f}")
@@ -2107,11 +2198,12 @@ class _ProductHistoryDlg(QDialog):
                 tbl_right('—' if selling is None else f"{_safe_float(selling):,.2f}"),
             )
             self._batch_tbl.setItem(i, 12, tbl_center('Custom' if batch.get('price_mode') == 'custom' else 'Normal'))
+            self._batch_tbl.setItem(i, 13, tbl_center(_fifo_label(batch.get('fifo'))))
             origin = 'inherited' if batch.get('cost_origin') == 'inherited' else ''
             status = str(batch.get('status') or '')
             if origin:
                 status = f"{status} · {origin}"
-            self._batch_tbl.setItem(i, 13, tbl_center(status))
+            self._batch_tbl.setItem(i, 14, tbl_center(status))
 
         sales = data.get('sales') or []
         self._sales_tbl.setRowCount(0)

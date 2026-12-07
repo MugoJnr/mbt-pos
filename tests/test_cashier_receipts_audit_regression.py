@@ -154,9 +154,9 @@ class CashierReceiptAuditRegressionTests(unittest.TestCase):
         db.commit()
         db.close()
         self.assertEqual(int(stored["cashier_id"]), int(self.alice_id))
-        self.assertEqual(stored["cashier_name"], "QA Cashier Alice")
+        self.assertEqual(stored["cashier_name"], "Incomplete identity · qa_alice")
         self.assertEqual(int(brian_row["cashier_id"]), int(self.brian_id))
-        self.assertEqual(brian_row["cashier_name"], "QA Cashier Brian")
+        self.assertEqual(brian_row["cashier_name"], "Incomplete identity · qa_brian")
 
         blocked = self.client.get(
             f"/api/receipts?start={today}&end={today}", headers=brian_headers,
@@ -369,7 +369,7 @@ class CashierReceiptAuditRegressionTests(unittest.TestCase):
         self.assertEqual(staff["Account"], event.get("username"))
         self.assertNotEqual(staff["Account"], "Cashier")
 
-        self.assertEqual(alice["full_name"], "QA Cashier Alice")
+        self.assertEqual(alice["full_name"], "Incomplete identity · qa_alice")
         self.assertEqual(brian["role"], "cashier")
         self.assertEqual(admin["role"], "admin")
         self.assertEqual(owner["role"], "superadmin")

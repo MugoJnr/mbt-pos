@@ -28,6 +28,7 @@ from backend.release_repos import (  # noqa: E402
 SETUP = ROOT / "dist" / "MBT_POS_Setup.exe"
 VERSION_JSON = ROOT / "version.json"
 SIDECAR = ROOT / "dist" / "MBT_POS_Setup.exe.sha256"
+SIGNATURE = ROOT / "dist" / "MBT_POS_Setup.exe.sig"
 _LEGACY_DOWNLOAD_HOST = "github.com/MugoJnr/mbt-pos/"
 _PUBLIC_DOWNLOAD_HOST = "github.com/MugoJnr/mbt-pos-releases/"
 
@@ -116,8 +117,41 @@ def _release_exists(repo: str, tag: str, env: dict) -> bool:
     return result.returncode == 0
 
 
+def verify_release_signature(vj: dict) -> None:
+    """Refuse to publish unless dist/MBT_POS_Setup.exe.sig verifies (MBT-009).
+
+    Tills from 3.1.101 install silently only a release signed with the
+    pinned key, so an unsigned or wrongly signed release would stall every
+    shop on the UAC prompt.
+    """
+    from backend.update_signing import verify_release
+
+    if not SIGNATURE.is_file():
+        raise SystemExit(
+            f"Missing {SIGNATURE.name}. Sign first: python scripts/publish_release_3.py "
+            "--sign --key <update_signing_private.pem> (passphrase in "
+            "MBT_UPDATE_KEY_PASSPHRASE)."
+        )
+    ok, detail = verify_release(
+        vj["version"], vj["checksum_sha256"], SIGNATURE.read_text(encoding="ascii")
+    )
+    if not ok:
+        raise SystemExit(f"Release signature does not verify: {detail}")
+    print(f"signature ok for v{vj['version']}")
+
+
+def sign_release(vj: dict, key_path: str) -> None:
+    """Write dist/MBT_POS_Setup.exe.sig with the offline release key."""
+    from scripts.sign_update_release import sign
+
+    if not key_path or not Path(key_path).is_file():
+        raise SystemExit("--key must point at the release signing private key")
+    sign(str(SETUP), vj["version"], key_path)
+    verify_release_signature(vj)
+
+
 def _release_asset_args() -> list[str]:
-    files = [SETUP, SIDECAR]
+    files = [SETUP, SIDECAR, SIGNATURE]
     for path in files:
         if not is_mirror_asset(path.name):
             raise SystemExit(f"Refusing to upload {path.name}")
@@ -236,6 +270,16 @@ def main() -> None:
         help="Publish the GitHub releases and do not write the portal app_updates row",
     )
     ap.add_argument("--install", action="store_true")
+    ap.add_argument(
+        "--sign",
+        action="store_true",
+        help="Sign dist/MBT_POS_Setup.exe (needs --key and MBT_UPDATE_KEY_PASSPHRASE)",
+    )
+    ap.add_argument(
+        "--key",
+        default=os.environ.get("MBT_UPDATE_SIGNING_KEY_FILE", ""),
+        help="Release signing private key (PEM). Never commit it.",
+    )
     ap.add_argument("--stamp-only", action="store_true")
     ap.add_argument(
         "--embed-before-nsis",
@@ -247,6 +291,8 @@ def main() -> None:
         embed_checksum_before_nsis()
         return
     vj = stamp_checksum()
+    if args.sign:
+        sign_release(vj, args.key)
     if args.stamp_only:
         return
     if args.install:
@@ -257,6 +303,7 @@ def main() -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from _live_guard import require_live_ok
         require_live_ok(__file__)
+        verify_release_signature(vj)
         source_published = False
         try:
             publish_source_release(vj)

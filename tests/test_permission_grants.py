@@ -59,10 +59,10 @@ class PermissionGrantTests(unittest.TestCase):
             {"role": "admin"},
             "cashier",
             ["reports.view_all", "inventory.adjust_stock", "users.delete"],
-            ["inventory.receive"],
+            ["sales.create"],
         )
         self.assertEqual(cleaned["permission_grants"], ["reports.view_all"])
-        self.assertEqual(cleaned["permission_denials"], ["inventory.receive"])
+        self.assertEqual(cleaned["permission_denials"], ["sales.create"])
 
     def test_admin_cannot_grant_a_permission_they_lack(self):
         cleaned = clean_permission_change(
@@ -95,6 +95,7 @@ class PermissionSaveTests(unittest.TestCase):
         ]
         for item in self._patches:
             item.start()
+        os.environ.pop("MBT_BOOTSTRAP_ADMIN_PASSWORD", None)
         import desktop.utils.api_client as ac
         ac._SCHEMA_READY = False
         self.ac = ac

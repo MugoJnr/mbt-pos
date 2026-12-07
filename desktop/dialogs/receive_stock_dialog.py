@@ -139,6 +139,10 @@ class _NewSupplierDialog(QDialog):
         self._name.setPlaceholderText('Supplier name')
         self._name.setMinimumHeight(40)
         lay.addWidget(self._name)
+        self._phone = QLineEdit()
+        self._phone.setPlaceholderText('Phone')
+        self._phone.setMinimumHeight(40)
+        lay.addWidget(self._phone)
         row = QHBoxLayout()
         cancel = SecondaryBtn('Cancel', 40)
         cancel.clicked.connect(self.reject)
@@ -162,6 +166,72 @@ class _NewSupplierDialog(QDialog):
     def supplier_name(self) -> str:
         return self._name.text().strip()
 
+    def supplier_phone(self) -> str:
+        return self._phone.text().strip()
+
+
+class NewDeliveryProductDialog(QDialog):
+    """Register a product that is on this delivery, without leaving the delivery."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('New product on this delivery')
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
+        lay.addWidget(H2('New product'))
+        lay.addWidget(Body(
+            'This product is saved only when the delivery is saved. A matching code is refused. A similar name is not merged.',
+            muted=True,
+        ))
+        form = QFormLayout()
+        self._name = QLineEdit()
+        self._name.setPlaceholderText('Product name')
+        self._name.setMinimumHeight(40)
+        self._sku = QLineEdit()
+        self._sku.setPlaceholderText('SKU or product code, optional')
+        self._sku.setMinimumHeight(40)
+        self._barcode = QLineEdit()
+        self._barcode.setPlaceholderText('Barcode, optional')
+        self._barcode.setMinimumHeight(40)
+        self._unit = QLineEdit()
+        self._unit.setPlaceholderText('pcs')
+        self._unit.setText('pcs')
+        self._unit.setMinimumHeight(40)
+        form.addRow('Name', self._name)
+        form.addRow('SKU', self._sku)
+        form.addRow('Barcode', self._barcode)
+        form.addRow('Unit', self._unit)
+        lay.addLayout(form)
+        row = QHBoxLayout()
+        cancel = SecondaryBtn('Cancel', 40)
+        cancel.clicked.connect(self.reject)
+        add = PrimaryBtn('Use on this delivery', 40)
+        add.clicked.connect(self._accept_product)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        row.addWidget(add)
+        lay.addLayout(row)
+        from desktop.utils.dialog_keys import wire_dialog_keys
+        wire_dialog_keys(self, primary=add, cancel=cancel)
+        apply_themed_dialog(self)
+        self._name.setFocus()
+
+    def _accept_product(self):
+        if not self._name.text().strip():
+            QMessageBox.warning(self, 'Product', 'Product name is required.')
+            return
+        self.accept()
+
+    def product_spec(self) -> dict:
+        return {
+            'name': self._name.text().strip(),
+            'sku': self._sku.text().strip(),
+            'barcode': self._barcode.text().strip(),
+            'unit': self._unit.text().strip() or 'pcs',
+        }
+
 
 class ReceiveStockDialog(QDialog):
     """One supplier, many products, no second PIN."""
@@ -176,6 +246,7 @@ class ReceiveStockDialog(QDialog):
         from desktop.utils.security import client_actor, has_permission
         actor = client_actor(self.api)
         self._see_cost = True
+        self._can_create = has_permission(actor, 'inventory.create')
         self._can_batch_price = has_permission(actor, 'inventory.batch_price')
         self._can_excess = has_permission(actor, 'restock.manage')
         self.setWindowTitle('Receive stock')
@@ -187,7 +258,7 @@ class ReceiveStockDialog(QDialog):
         lay.setSpacing(12)
         lay.addWidget(H2('Receive stock'))
         lay.addWidget(Body(
-            'One delivery can include several products. Search, set the quantity and cost, then save once.',
+            'One delivery can include several products. Search an existing product, or add a new one, then save once.',
             muted=True,
         ))
 
@@ -202,7 +273,11 @@ class ReceiveStockDialog(QDialog):
         sup_col = QVBoxLayout(sup_host)
         sup_col.setContentsMargins(0, 0, 0, 0)
         sup_col.setSpacing(6)
-        self._sup = SearchableSelect(placeholder='Search suppliers', items=supplier_items)
+        self._sup = SearchableSelect(
+            placeholder='No suppliers yet — create one' if not supplier_items else 'Search suppliers',
+            items=supplier_items,
+        )
+        self._sup.set_empty_label('Create a supplier')
         self._sup.setMinimumHeight(40)
         self._sup.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         new_sup = SecondaryBtn('New supplier', 36)
@@ -357,7 +432,12 @@ class ReceiveStockDialog(QDialog):
         self._excess.setVisible(self._can_excess)
         add_btn = SecondaryBtn('Add product', 40)
         add_btn.clicked.connect(self._add_line)
+        new_btn = SecondaryBtn('New product', 40)
+        new_btn.setToolTip('Register a product that is not in the shop yet. It is saved with this delivery.')
+        new_btn.clicked.connect(self._new_product)
+        new_btn.setVisible(self._can_create)
         add_row.addWidget(self._prod, 1)
+        add_row.addWidget(new_btn)
         add_row.addWidget(self._qty)
         add_row.addWidget(self._ordered)
         add_row.addWidget(self._rejected)
@@ -370,7 +450,22 @@ class ReceiveStockDialog(QDialog):
         add_row.addWidget(add_btn)
         if not self._see_cost:
             self._free.setVisible(False)
+        self._batch_code = QLineEdit()
+        self._batch_code.setPlaceholderText('Supplier batch number, optional')
+        self._batch_code.setMinimumHeight(40)
+        self._made = QLineEdit()
+        self._made.setPlaceholderText('Made YYYY-MM-DD')
+        self._made.setMinimumHeight(40)
+        self._expires = QLineEdit()
+        self._expires.setPlaceholderText('Expires YYYY-MM-DD')
+        self._expires.setMinimumHeight(40)
+        batch_row = QHBoxLayout()
+        batch_row.setSpacing(8)
+        batch_row.addWidget(self._batch_code, 2)
+        batch_row.addWidget(self._made, 1)
+        batch_row.addWidget(self._expires, 1)
         lines_lay.addLayout(add_row)
+        lines_lay.addLayout(batch_row)
 
         self._tbl = QTableWidget(0, 8)
         self._tbl.setHorizontalHeaderLabels([
@@ -444,7 +539,7 @@ class ReceiveStockDialog(QDialog):
             if label.strip().lower() == name.lower():
                 self._reload_suppliers(sid)
                 return
-        res = self.api.create_supplier({'name': name})
+        res = self.api.create_supplier({'name': name, 'phone': dlg.supplier_phone()})
         if not (res and res.get('success')):
             QMessageBox.warning(self, 'Supplier', (res or {}).get('error', 'Could not add the supplier.'))
             return
@@ -470,6 +565,110 @@ class ReceiveStockDialog(QDialog):
             self._cost.setValue(float(product.get('cost_price') or 0))
         else:
             self._cost.setValue(0)
+
+    def _new_product(self):
+        if not self._can_create:
+            QMessageBox.warning(
+                self, 'Product',
+                'You can receive stock, but you cannot register a new product.',
+            )
+            return
+        dlg = NewDeliveryProductDialog(self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        spec = dlg.product_spec()
+        name = spec['name']
+        sku = spec['sku']
+        barcode = spec['barcode']
+        for product in self.products:
+            existing_sku = str(product.get('sku') or '').strip()
+            existing_barcode = str(product.get('barcode') or '').strip()
+            if sku and existing_sku.lower() == sku.lower():
+                QMessageBox.warning(
+                    self, 'Product',
+                    f"SKU {sku} already belongs to {product.get('name')}. Select that product instead.",
+                )
+                return
+            if barcode and existing_barcode == barcode:
+                QMessageBox.warning(
+                    self, 'Product',
+                    f"Barcode {barcode} already belongs to {product.get('name')}. Select that product instead.",
+                )
+                return
+        for line in self._lines:
+            staged = line.get('new_product') or {}
+            if str(staged.get('name') or '').strip().lower() == name.lower():
+                QMessageBox.warning(self, 'Already added', f'{name} is already on this delivery.')
+                return
+            if sku and str(staged.get('sku') or '').strip().lower() == sku.lower():
+                QMessageBox.warning(self, 'Already added', f'SKU {sku} is already on this delivery.')
+                return
+        similar = []
+        for product in self.products:
+            existing = str(product.get('name') or '').strip()
+            if not existing:
+                continue
+            left = existing.lower()
+            right = name.lower()
+            if left == right or right in left or left in right:
+                similar.append(existing)
+        if similar:
+            answer = QMessageBox.question(
+                self, 'Possible match',
+                'These products look similar:\n\n'
+                + '\n'.join(similar[:8])
+                + '\n\nCreate a separate product anyway? Nothing is saved until you save the delivery.',
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        from desktop.utils.quantities import QuantityError, parse_quantity
+        try:
+            qty = parse_quantity(self._qty.value(), spec['unit'], allow_zero=True)
+        except QuantityError as exc:
+            QMessageBox.warning(self, 'Quantity', str(exc))
+            return
+        if qty <= 0:
+            QMessageBox.warning(self, 'Required', 'Enter a quantity greater than zero.')
+            return
+        explicit = bool(self._see_cost and self._free.isChecked())
+        cost = round(float(self._cost.value()), 4) if self._see_cost else None
+        if self._see_cost and not explicit and (cost is None or cost <= 0):
+            QMessageBox.warning(
+                self, 'Buying price',
+                'Enter a buying price, or tick Free stock. A blank price is not saved as zero.',
+            )
+            return
+        sell = round(float(self._sell.value()), 4) if self._can_batch_price else 0
+        if sell <= 0:
+            QMessageBox.warning(self, 'Selling price', f'Enter a selling price for {name}.')
+            return
+        line = {
+            'product_id': None,
+            'new_product': spec,
+            'name': name,
+            'sku': sku,
+            'unit': spec['unit'],
+            'quantity': qty,
+            'rejected_qty': 0,
+            'unit_cost': 0 if explicit else cost,
+            'explicit_zero': explicit,
+            'line_total': round(qty * (0 if explicit else float(cost or 0)), 2),
+            'sell_price': sell,
+        }
+        code = self._batch_code.text().strip()
+        expires = self._expires.text().strip()
+        if code:
+            line['batch_code'] = code[:40]
+        if expires:
+            line['expires_on'] = expires
+        self._lines.append(line)
+        self._batch_code.clear()
+        self._expires.clear()
+        self._free.setChecked(False)
+        self._sell.setValue(0)
+        self._refresh_table()
 
     def _add_line(self):
         pid = self._prod.current_value()
@@ -524,9 +723,25 @@ class ReceiveStockDialog(QDialog):
             line['ordered_qty'] = ordered
         if self._can_batch_price and float(self._sell.value()) > 0:
             line['sell_price'] = round(float(self._sell.value()), 4)
+        code = self._batch_code.text().strip()
+        made = self._made.text().strip()
+        expires = self._expires.text().strip()
+        for label, day in (('manufacturing date', made), ('expiry date', expires)):
+            if day and (len(day) != 10 or day[4] != '-' or day[7] != '-'):
+                QMessageBox.warning(self, 'Date', f'Enter the {label} as YYYY-MM-DD, or leave it blank.')
+                return
+        if code:
+            line['batch_code'] = code[:40]
+        if made:
+            line['manufactured_on'] = made
+        if expires:
+            line['expires_on'] = expires
         if self._excess.isChecked():
             line['allow_excess'] = True
         self._lines.append(line)
+        self._batch_code.clear()
+        self._made.clear()
+        self._expires.clear()
         self._rejected.setValue(0)
         self._ordered.setValue(0)
         self._free.setChecked(False)
@@ -588,6 +803,8 @@ class ReceiveStockDialog(QDialog):
             number.setTextAlignment(Qt.AlignCenter)
             self._tbl.setItem(i, 0, number)
             name = line['name']
+            if line.get('new_product'):
+                name = f"{name} · new"
             rejected = float(line.get('rejected_qty') or 0)
             ordered = line.get('ordered_qty')
             if rejected or ordered:
@@ -658,8 +875,12 @@ class ReceiveStockDialog(QDialog):
             table.setItem(i, 1, QTableWidgetItem(str(row.get('supplier_name') or '')))
             table.setItem(i, 2, QTableWidgetItem(_money(row.get('grand_total'))))
             table.setItem(i, 3, QTableWidgetItem(_money(row.get('amount_paid'))))
-            table.setItem(i, 4, QTableWidgetItem(_money(row.get('outstanding'))))
             status = row.get('payment_status') or row.get('status') or 'posted'
+            outstanding = row.get('outstanding')
+            if str(row.get('status') or '').lower() == 'reversed':
+                status = 'VOIDED'
+                outstanding = 0
+            table.setItem(i, 4, QTableWidgetItem(_money(outstanding)))
             table.setItem(i, 5, QTableWidgetItem(str(status)))
             table.item(i, 0).setData(Qt.UserRole, row.get('id'))
         table.cellDoubleClicked.connect(lambda *_: open_selected())
@@ -734,13 +955,16 @@ class DeliveryReceiptDialog(QDialog):
         self.api = api
         self.receipt = receipt or {}
         number = self.receipt.get('receipt_number') or 'Delivery'
-        self.setWindowTitle(f"Goods received note {number}")
+        self.setWindowTitle(f"Stock delivery receipt {number}")
         self.setMinimumSize(980, 640)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(10)
         status = (self.receipt.get('status') or 'posted').replace('_', ' ')
-        lay.addWidget(H2(f"Goods received note  {number}"))
+        lay.addWidget(H2(f"STOCK DELIVERY / GOODS RECEIVED RECEIPT  {number}"))
+        who = self.receipt.get('actor_display_name') or self.receipt.get('username') or ''
+        if who:
+            lay.addWidget(Body(f"Received by {who}", muted=True))
         supplier = self.receipt.get('supplier_name') or 'Supplier'
         reference = self.receipt.get('reference') or self.receipt.get('reference_note') or ''
         notes = self.receipt.get('notes') or ''
@@ -764,7 +988,17 @@ class DeliveryReceiptDialog(QDialog):
         table.setMinimumHeight(180)
         for i, line in enumerate(lines):
             table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
-            table.setItem(i, 1, QTableWidgetItem(str(line.get('product_name') or line.get('name') or '')))
+            product_label = str(line.get('product_name') or line.get('name') or '')
+            extras = []
+            if line.get('batch_code'):
+                extras.append(f"batch {line.get('batch_code')}")
+            if line.get('expires_on'):
+                extras.append(f"expires {line.get('expires_on')}")
+            if line.get('sell_price') not in (None, ''):
+                extras.append(f"sell {_money(line.get('sell_price'))}")
+            if extras:
+                product_label = f"{product_label} ({', '.join(extras)})"
+            table.setItem(i, 1, QTableWidgetItem(product_label))
             qty_text = _qty(line.get('quantity'))
             returned = float(line.get('returned_qty') or 0)
             rejected = float(line.get('rejected_qty') or 0)
@@ -782,9 +1016,10 @@ class DeliveryReceiptDialog(QDialog):
             after = line.get('new_stock')
             table.setItem(i, 5, QTableWidgetItem('—' if before is None else _qty(before)))
             table.setItem(i, 6, QTableWidgetItem('—' if after is None else _qty(after)))
+        reversed_delivery = str(self.receipt.get('status') or '').lower() == 'reversed'
         paid = _money(self.receipt.get('amount_paid'))
-        outstanding = _money(self.receipt.get('outstanding'))
-        pay_status = self.receipt.get('payment_status') or 'UNPAID'
+        outstanding = '0.00' if reversed_delivery else _money(self.receipt.get('outstanding'))
+        pay_status = 'VOIDED' if reversed_delivery else (self.receipt.get('payment_status') or 'UNPAID')
         total = QLabel(
             f"Invoice {_money(self.receipt.get('grand_total'))}    "
             f"Paid {paid}    Outstanding {outstanding}    {pay_status}"
@@ -862,7 +1097,7 @@ class DeliveryReceiptDialog(QDialog):
         except Exception:
             printed = False
         dialog = QDialog(self)
-        dialog.setWindowTitle("Goods received note")
+        dialog.setWindowTitle("Stock delivery receipt")
         dialog.resize(520, 680)
         layout = QVBoxLayout(dialog)
         note = QLabel("Sent to the printer." if printed else message)
@@ -886,16 +1121,28 @@ class DeliveryReceiptDialog(QDialog):
             self.accept()
 
     def _pay(self):
-        from PyQt5.QtWidgets import QInputDialog
-        amount, ok = QInputDialog.getDouble(
-            self, 'Supplier payment', 'Amount to pay on this invoice',
-            float(self.receipt.get('outstanding') or 0), 0, 99999999, 2,
-        )
-        if not ok or amount <= 0:
+        from desktop.dialogs.supplier_payment_dialog import prompt_supplier_payment
+        if str(self.receipt.get('status') or '').lower() == 'reversed':
+            QMessageBox.warning(self, 'Payment', 'A voided delivery cannot be paid.')
             return
+        chosen = prompt_supplier_payment(
+            self,
+            supplier_name=str(self.receipt.get('supplier_name') or 'Supplier'),
+            outstanding=float(self.receipt.get('outstanding') or 0),
+        )
+        if not chosen:
+            return
+        amount = chosen['amount']
+        receipt_id = self.receipt.get('id') or self.receipt.get('receipt_id')
+        if not receipt_id:
+            QMessageBox.warning(self, 'Payment', 'This delivery has no invoice to allocate the payment to.')
+            return
+        owed = float(self.receipt.get('outstanding') or self.receipt.get('grand_total') or 0)
         res = self.api.record_supplier_payment(
-            self.receipt.get('supplier_id'), amount, method='cash', mode='manual',
-            allocations=[{'receipt_id': self.receipt.get('id'), 'amount': amount}],
+            self.receipt.get('supplier_id'), amount,
+            method=chosen['method'], reference=chosen['reference'],
+            mode='manual', allow_overpay=bool(chosen.get('allow_overpay')),
+            allocations=[{'receipt_id': int(receipt_id), 'amount': min(amount, owed)}],
         )
         if not res or not res.get('success'):
             QMessageBox.warning(self, 'Payment', (res or {}).get('error', 'Could not record the payment.'))
@@ -931,15 +1178,23 @@ class DeliveryReceiptDialog(QDialog):
         self._reload()
 
     def _void(self):
-        from PyQt5.QtWidgets import QInputDialog, QLineEdit
+        from PyQt5.QtWidgets import QInputDialog, QLineEdit, QMessageBox
+        number = self.receipt.get('receipt_number') or 'this delivery'
+        confirm = QMessageBox.question(
+            self, 'Void this delivery?',
+            f'Void {number}? Stock, the supplier balance, and the journal entry are reversed.',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
         reason, ok = QInputDialog.getText(self, 'Void delivery', 'Reason')
         if not ok or not reason.strip():
             return
-        pin = ''
-        if (getattr(self.api, '_role', '') or '').lower() != 'superadmin':
-            pin, ok = QInputDialog.getText(self, 'Void delivery', 'Super-Admin PIN', QLineEdit.Password)
-            if not ok:
-                return
+        pin, ok = QInputDialog.getText(
+            self, 'Void delivery', 'Super Admin PIN', QLineEdit.Password,
+        )
+        if not ok or not str(pin or '').strip():
+            return
         res = self.api.reverse_stock_receipt(self.receipt.get('id'), reason=reason.strip(), pin=pin)
         if not res or not res.get('success'):
             QMessageBox.warning(self, 'Void', (res or {}).get('error', 'Could not void the delivery.'))

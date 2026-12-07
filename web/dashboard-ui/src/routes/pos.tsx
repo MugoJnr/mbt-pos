@@ -243,7 +243,10 @@ function POS() {
     if (mpesaProfile) return;
     const rows = mpesaProfilesQ.data?.profiles || [];
     const active = rows.filter((row) => row.status === "active");
-    const chosen = active.find((row) => row.is_default === true || row.is_default === "true" || row.is_default === "1") || active[0];
+    const chosen = active.find((row) => {
+      const flag = row.is_default;
+      return String(flag) === "true" || String(flag) === "1";
+    }) || active[0];
     if (chosen?.id) setMpesaProfile(String(chosen.id));
   }, [mpesaProfilesQ.data, mpesaProfile]);
   useEffect(() => {
@@ -271,8 +274,9 @@ function POS() {
     () => (customerId === "" ? null : customers.find((c) => c.id === customerId) || null),
     [customers, customerId],
   );
-  const showNewCustomer = payment === "Credit" || payment === "Part Pay"
+  const creditNeedsCustomer = payment === "Credit" || payment === "Part Pay"
     || (payment === "Split" && (remainderOnCredit || splitLines.some((row) => isCreditMethod(row.method))));
+  const showNewCustomer = creditNeedsCustomer && customerId === "";
 
   const categories = useMemo(() => {
     const names = new Set<string>();
@@ -1181,7 +1185,14 @@ function POS() {
             <div className="flex flex-wrap items-center gap-1.5">
               <Select
                 value={customerId === "" ? "" : String(customerId)}
-                onChange={(e) => setCustomerId(e.target.value ? Number(e.target.value) : "")}
+                onChange={(e) => {
+                  const next = e.target.value ? Number(e.target.value) : "";
+                  setCustomerId(next);
+                  if (next !== "") {
+                    setNewName("");
+                    setNewPhone("");
+                  }
+                }}
                 className="h-8 min-h-0 text-xs flex-1"
                 aria-label="Customer"
               >

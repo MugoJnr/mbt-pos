@@ -235,9 +235,10 @@ class SettingsTab(QWidget):
         # Hide stepper arrows — avoids clipped control next to "%" affix
         self.tax_rate.setButtonSymbols(QDoubleSpinBox.NoButtons)
         for lbl, w in [('Shop Name *', self.shop_name), ('Address', self.shop_address),
-                       ('Phone', self.shop_phone), ('Currency', self.currency),
-                       ('Tax Rate', self.tax_rate)]:
+                       ('Phone', self.shop_phone)]:
             FormRow(lbl, w, sf)
+        self.currency.hide()
+        self.tax_rate.hide()
         sf_body.addWidget(sf_w)
         lay.addWidget(sg)
 
@@ -621,11 +622,6 @@ class SettingsTab(QWidget):
             'Touchpad scrolling is left unchanged. Quantity steps stay in their own settings.')
         FormRow('Checkout Layout', self.pos_checkout_layout, wform)
         FormRow('Mouse Wheel Scroll Interval', self.wheel_scroll_interval, wform)
-        change_password = SecondaryBtn('Change my password')
-        change_password.setMinimumHeight(42)
-        change_password.setToolTip('Change the password for the signed-in account')
-        change_password.clicked.connect(self._open_my_password)
-        wform.addRow(change_password)
         FormRow('Default customer', self.after_sale_default_customer, wform)
         FormRow('Default payment', self.after_sale_default_payment, wform)
         FormRow('', self.after_sale_focus_barcode, wform)
@@ -640,6 +636,14 @@ class SettingsTab(QWidget):
         wform.addRow(wf_hint)
         wf_body.addWidget(wf_w)
         lay.addWidget(wg)
+
+        account_card, account_body = section_card('*', 'Account', 'Password for the person signed in now')
+        change_password = SecondaryBtn('Change my password')
+        change_password.setMinimumHeight(42)
+        change_password.setToolTip('Change the password for the signed-in account')
+        change_password.clicked.connect(self._open_my_password)
+        account_body.addWidget(change_password)
+        lay.addWidget(account_card)
 
         # ── Automatic reports ─────────────────────────────────────────────────
         rg, rf_body = section_card('*', 'Automatic Reports & Backups', 'Auto-schedule via MugoByte Platform notification center')
@@ -999,6 +1003,9 @@ class SettingsTab(QWidget):
     def refresh(self):
         self._suspend_dirty = True
         cfg = self.api.get_settings() or {}
+        self._loaded_settings = {
+            key: '' if value is None else str(value) for key, value in cfg.items()
+        }
         try:
             from config.deploy import load_deploy_config
             load_deploy_config()
@@ -1891,10 +1898,32 @@ class SettingsTab(QWidget):
         except Exception:
             pass
 
+    def _changed_settings(self, payload: dict) -> dict:
+        """Send keys the form actually changed. A missing costing value stays put."""
+        loaded = getattr(self, '_loaded_settings', None) or {}
+        changed = {
+            'config_version': payload.get('config_version', getattr(self, '_config_version', 0)),
+            'source': payload.get('source') or 'desktop',
+        }
+        for key, value in payload.items():
+            if key in ('config_version', 'source', 'device_id'):
+                continue
+            previous = loaded.get(key)
+            if previous is None and key == 'inventory_costing':
+                continue
+            if previous is not None and str(previous) == str(value):
+                continue
+            if previous is None:
+                continue
+            changed[key] = value
+        if 'inventory_costing' in changed:
+            changed['confirm_inventory_costing'] = '1'
+        return changed
+
     def _save(self):
         if not self.shop_name.text().strip():
             QMessageBox.warning(self, 'Required', 'Shop name is required.'); return
-        payload = self._common_payload()
+        payload = self._changed_settings(self._common_payload())
         payload['config_version'] = getattr(self, '_config_version', 0)
         payload['source'] = 'desktop'
         res = self.api.update_settings(payload)

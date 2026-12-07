@@ -1,8 +1,8 @@
 {
-    "version": "3.1.93",
-    "build": "RC-2026-11-25-v3.1.93",
-    "released": "2026-11-25",
-    "release_notes": "Inventory can be filtered by category, stock status, and search on the till and the web dashboard. The web inventory page has the same stock actions as the till, and a cashier without inventory access opens the sales screen.",
-    "checksum_sha256": "57e1dcad26a2ff4f04c62a32f0deef5feb5cca93a0351f8347f1f9012c4f87e9",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.93/MBT_POS_Setup.exe"
+    "version": "3.1.101",
+    "build": "RC-2026-12-07-v3.1.101",
+    "released": "2026-12-07",
+    "release_notes": "When a selling price is changed on the web dashboard, the open till screen shows the new price within a few seconds, and items already in the cart move to the new price unless the cashier typed a price by hand. This build also carries the security fixes made since 3.1.100 and signs future updates so they install without a Windows prompt.",
+    "checksum_sha256": "",
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.101/MBT_POS_Setup.exe"
 }

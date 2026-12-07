@@ -228,10 +228,18 @@ def restock_lines(detail: dict, width: int) -> list[str]:
 def goods_received_lines(receipt: dict, width: int = 48, *, show_cost: bool = True) -> list[str]:
     """Supplier goods-received note. This is not a customer sale receipt."""
     width = max(32, int(width or 48))
-    lines = ["=" * width, "GOODS RECEIVED NOTE".center(width)[:width]]
+    lines = ["=" * width, "STOCK DELIVERY / GOODS RECEIVED RECEIPT".center(width)[:width]]
     shop = str(receipt.get("shop_name") or "").strip()
     if shop:
         lines.extend(_wrap(shop, width))
+    contact = " · ".join(
+        part for part in (
+            str(receipt.get("shop_address") or "").strip(),
+            str(receipt.get("shop_phone") or "").strip(),
+        ) if part
+    )
+    if contact:
+        lines.extend(_wrap(contact, width))
     lines.extend(_wrap("Supplier delivery. Not a customer sale.", width))
     lines.append("=" * width)
     lines.extend(_wrap(f"GRN: {receipt.get('receipt_number') or ''}", width))
@@ -242,7 +250,7 @@ def goods_received_lines(receipt: dict, width: int = 48, *, show_cost: bool = Tr
     when = str(receipt.get("effective_date") or receipt.get("created_at") or "")[:19].replace("T", " ")
     if when:
         lines.extend(_wrap(f"Received: {when}", width))
-    who = receipt.get("username") or ""
+    who = receipt.get("actor_display_name") or receipt.get("username") or ""
     if who:
         lines.extend(_wrap(f"Received by: {who}", width))
     status = str(receipt.get("status") or "posted")
@@ -270,7 +278,15 @@ def goods_received_lines(receipt: dict, width: int = 48, *, show_cost: bool = Tr
             lines.extend(_wrap(f"Rejected: {qty_text(rejected)} {unit} (not added to stock)".strip(), width))
         if show_cost and line.get("unit_cost") is not None:
             lines.extend(_wrap(f"Buying price: {money(line.get('unit_cost'))}", width))
+            if line.get("sell_price") not in (None, ""):
+                lines.extend(_wrap(f"Selling price: {money(line.get('sell_price'))}", width))
             lines.extend(_wrap(f"Line total: {money(line.get('line_total'))}", width))
+        if str(line.get("batch_code") or "").strip():
+            lines.extend(_wrap(f"Batch number: {line.get('batch_code')}", width))
+        if str(line.get("manufactured_on") or "").strip():
+            lines.extend(_wrap(f"Made: {line.get('manufactured_on')}", width))
+        if str(line.get("expires_on") or "").strip():
+            lines.extend(_wrap(f"Expires: {line.get('expires_on')}", width))
         lines.append("-" * width)
     if show_cost:
         lines.extend(_wrap(f"Invoice total: {money(receipt.get('grand_total'))}", width))

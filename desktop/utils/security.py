@@ -43,7 +43,7 @@ _PERMISSIONS = {
         'restock.view',
     },
     ROLE_MANAGER: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price',
         'categories.create',
@@ -65,7 +65,7 @@ _PERMISSIONS = {
         'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
     ROLE_ADMIN: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price', 'inventory.direct_price',
         'inventory.sales.override_fifo',
@@ -92,7 +92,7 @@ _PERMISSIONS = {
         'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
     ROLE_SUPERADMIN: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.edit',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.edit',
         'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price', 'inventory.direct_price',
@@ -141,6 +141,7 @@ _ACTION_LABELS = {
     'sales.view_own': 'View own sales',
     'sales.view_all': 'View every sale',
     'sales.void': 'Void a sale',
+    'sales.refund': 'Refund a sale',
     'sales.request_void': 'Request a sale void',
     'sales.request_backdate': 'Request a backdated sale',
     'sales.business_day': 'Choose a business day',
@@ -356,6 +357,9 @@ def effective_actions(user: dict) -> set:
         return set()
     extra = {item for item in grants if item in known and item not in NOT_GRANTABLE}
     removed = {item for item in denials if item in known}
+    # A viewer stays read-only. A tab or a grant cannot add a write.
+    if role == ROLE_VIEWER:
+        return base - removed
     return (base - removed) | (extra - removed)
 
 
@@ -415,6 +419,80 @@ def permission_catalogue(role: str = '') -> list:
             'inherited': action in defaults,
         })
     return [{'group': name, 'items': items} for name, items in groups.items()]
+
+
+def user_permission_rows(role: str, grants, denials) -> list:
+    """Label each permission as inherited, individually on, individually off, or restricted."""
+    role = (role or '').strip().lower()
+    owned = role_actions(role)
+    grant_set = set(_parse_actions(grants))
+    denial_set = set(_parse_actions(denials))
+    allowed = effective_actions({
+        'role': role,
+        'permission_grants': sorted(grant_set),
+        'permission_denials': sorted(denial_set),
+    })
+    rows = []
+    for action in sorted(_known_actions()):
+        if action in NOT_GRANTABLE and action not in owned:
+            state, source = 'restricted', 'Restricted by system policy'
+        elif action in denial_set:
+            state, source = 'off', 'Off for this person'
+        elif action in grant_set and action not in owned:
+            state, source = 'on', 'On for this person'
+        elif action in owned:
+            state, source = 'inherited', 'On from the role'
+        else:
+            state, source = 'inherited', 'Off from the role'
+        rows.append({
+            'key': action,
+            'label': _ACTION_LABELS.get(action, action.replace('.', ' · ').replace('_', ' ')),
+            'group': action.split('.', 1)[0].replace('_', ' ').title(),
+            'state': state,
+            'source': source,
+            'effective': action in allowed,
+        })
+    return rows
+
+
+def apply_permission_override(actor: dict, target_role: str, grants, denials, action: str, state: str) -> dict:
+    """Change one permission for one person. Other people, and the role default, stay as they are."""
+    target_role = (target_role or '').strip().lower()
+    action = str(action or '').strip()
+    state = str(state or '').strip().lower()
+    if target_role == ROLE_SUPERADMIN:
+        return {'error': 'Super Admin access follows that role. It is not a set of checkboxes.', 'status': 400}
+    if target_role not in _PERMISSIONS:
+        return {'error': 'That role is not recognised.', 'status': 400}
+    actor_role = _resolved(actor)[0]
+    if actor_role not in (ROLE_ADMIN, ROLE_SUPERADMIN):
+        return {'error': 'Only an administrator can change individual permissions.', 'status': 403}
+    if action not in _known_actions():
+        return {'error': 'That permission is not recognised.', 'status': 400}
+    if state not in ('inherit', 'on', 'off'):
+        return {'error': 'Choose role default, on, or off.', 'status': 400}
+    owned = role_actions(target_role)
+    if state == 'on' and action in NOT_GRANTABLE and action not in owned:
+        return {'error': 'That permission cannot be added to this role.', 'status': 400}
+    if state == 'on' and target_role == ROLE_VIEWER and action not in owned:
+        return {'error': 'A viewer stays read-only.', 'status': 400}
+    if state == 'on' and actor_role != ROLE_SUPERADMIN and action not in effective_actions(actor):
+        return {'error': 'You cannot grant a permission you do not have.', 'status': 403}
+    grant_set = set(_parse_actions(grants))
+    denial_set = set(_parse_actions(denials))
+    if state == 'inherit':
+        grant_set.discard(action)
+        denial_set.discard(action)
+    elif state == 'on':
+        denial_set.discard(action)
+        if action in owned:
+            grant_set.discard(action)
+        else:
+            grant_set.add(action)
+    else:
+        grant_set.discard(action)
+        denial_set.add(action)
+    return {'permission_grants': sorted(grant_set), 'permission_denials': sorted(denial_set)}
 
 
 def clean_permission_change(actor: dict, target_role: str, grants, denials) -> dict:
@@ -524,10 +602,23 @@ def _pin_verify(pin: str, stored: str) -> bool:
 
 
 def set_superadmin_pin(pin: str, api) -> bool:
-    """Hash and store the super-admin PIN."""
+    """Hash and store the super-admin PIN where verification reads it."""
     try:
         h = _pin_hash(pin)
         api.update_settings({'superadmin_pin_hash': h})
+        user_id = getattr(api, '_user_id', None)
+        if user_id and (getattr(api, '_role', '') or '').lower() == 'superadmin':
+            from desktop.utils.api_client import _db
+            from desktop.utils.superadmin_pin import set_superadmin_user_pin
+            db = _db()
+            try:
+                saved = set_superadmin_user_pin(db, int(user_id), pin)
+                if saved.get('error'):
+                    logger.error('set_superadmin_pin: %s', saved.get('error'))
+                    return False
+                db.commit()
+            finally:
+                db.close()
         return True
     except Exception as e:
         logger.error(f"set_superadmin_pin: {e}")
@@ -545,6 +636,8 @@ def verify_superadmin_pin(pin: str, api, parent_widget=None,
         from desktop.utils.api_client import _audit, _db
         from desktop.utils.superadmin_pin import verify_superadmin_user_pin
         name = username or getattr(api, '_authoriser_username', '') or ''
+        if not name and (getattr(api, '_role', '') or '').lower() == 'superadmin':
+            name = getattr(api, '_username', '') or ''
         db = _db()
         try:
             result = verify_superadmin_user_pin(db, name, pin)

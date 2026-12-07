@@ -261,10 +261,10 @@ function Security() {
                 <td className="px-4 py-2.5 text-xs text-text2 tabular-nums whitespace-nowrap">
                   {(l.created_at || "").toString().slice(0, 19)}
                 </td>
-                <td className="px-4 py-2.5 text-text">{l.username || "Not recorded"}</td>
+                <td className="px-4 py-2.5 text-text">{l.actor_display_name || l.username || "Not recorded"}{l.role_at_event ? ` · ${l.role_at_event}` : ""}</td>
                 <td className="px-4 py-2.5 font-mono text-xs text-gold">{l.action}</td>
                 <td className="px-4 py-2.5 text-text2">{l.module || "—"}</td>
-                <td className="px-4 py-2.5 text-text2 text-xs max-w-[280px] truncate">
+                <td className="mbt-wrap px-4 py-2.5 text-text2 text-xs max-w-[22rem]">
                   {l.details || "—"}
                 </td>
               </tr>
@@ -310,7 +310,7 @@ function AuditDetail({
             <Fact label="Action" value={event.action} />
             <Fact label="Area" value={event.module} />
             <Fact label="Outcome" value={event.outcome} />
-            <Fact label="User" value={event.username} />
+            <Fact label="User" value={event.actor_display_name || event.username} />
             <Fact label="User ID" value={event.user_id ?? "Not recorded"} />
             <Fact label="Role at the time" value={event.role_at_event} />
             <Fact label="Source" value={event.source} />
@@ -374,7 +374,7 @@ function AuditDetail({
                 {event.related.map((item: any) => (
                   <li key={item.id}>
                     <button type="button" className="text-left text-gold hover:underline" onClick={() => onOpen(item.id)}>
-                      #{item.id} {item.action} · {item.username} · {String(item.created_at || "").slice(0, 19)}
+                      #{item.id} {item.action} · {item.actor_display_name || item.username} · {String(item.created_at || "").slice(0, 19)}
                     </button>
                   </li>
                 ))}
