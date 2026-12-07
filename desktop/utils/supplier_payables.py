@@ -891,7 +891,11 @@ def return_receipt_line(api, receipt_id, product_id, quantity, *, reason="", pin
             "SELECT id, name, stock, unit FROM products WHERE id=?", (int(product_id),)
         ).fetchone()
         try:
-            qty = parse_quantity(qty, unit=(prod["unit"] if prod and "unit" in prod.keys() else ""), allow_zero=False)
+            from desktop.utils.quantities import product_decimal_flag
+            qty = parse_quantity(
+                qty, unit=(prod["unit"] if prod and "unit" in prod.keys() else ""), allow_zero=False,
+                decimal_qty=product_decimal_flag(db, product_id),
+            )
         except QuantityError as exc:
             db.rollback()
             return {"error": str(exc), "status": 400}

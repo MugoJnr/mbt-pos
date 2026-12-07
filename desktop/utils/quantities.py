@@ -61,6 +61,29 @@ def allows_fraction(unit, decimal_qty=None) -> bool:
     return unit_key(unit) not in PIECE_UNITS
 
 
+def product_decimal_flag(conn, product_id, row=None):
+    """The product's own decimal choice, or None when it follows the unit.
+
+    Uses the row when it already carries allow_decimal_qty, else reads it.
+    Older databases without the column follow the unit.
+    """
+    if row is not None and hasattr(row, 'keys') and 'allow_decimal_qty' in row.keys():
+        return row['allow_decimal_qty']
+    if isinstance(row, dict) and 'allow_decimal_qty' in row:
+        return row.get('allow_decimal_qty')
+    if conn is None or product_id in (None, ''):
+        return None
+    try:
+        found = conn.execute(
+            "SELECT allow_decimal_qty FROM products WHERE id=?", (int(product_id),)
+        ).fetchone()
+    except Exception:
+        return None
+    if not found:
+        return None
+    return found[0]
+
+
 def qty_step(unit, fallback=None, decimal_qty=None) -> float:
     if not allows_fraction(unit, decimal_qty):
         return 1.0

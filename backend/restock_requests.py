@@ -10,7 +10,7 @@ import json
 import sqlite3
 from datetime import datetime
 
-from desktop.utils.quantities import QuantityError, format_quantity, parse_quantity
+from desktop.utils.quantities import QuantityError, format_quantity, parse_quantity, product_decimal_flag
 from desktop.utils.security import has_permission
 
 PRIORITIES = ("normal", "urgent")
@@ -799,7 +799,8 @@ def add_line(conn, actor, request_id: int, payload: dict) -> dict:
     if int(product["is_active"] or 0) != 1:
         return _fail(f"{product['name']} is no longer sold. It was not added.")
     try:
-        quantity = parse_quantity(payload.get("quantity"), product["unit"])
+        quantity = parse_quantity(payload.get("quantity"), product["unit"],
+                                  decimal_qty=product_decimal_flag(conn, product_id))
     except QuantityError as exc:
         message = str(exc)
         if "whole units" in message:
@@ -820,7 +821,8 @@ def add_line(conn, actor, request_id: int, payload: dict) -> dict:
             )
         new_qty = float(existing["quantity"] or 0) + quantity
         try:
-            new_qty = parse_quantity(new_qty, product["unit"])
+            new_qty = parse_quantity(new_qty, product["unit"],
+                                     decimal_qty=product_decimal_flag(conn, product_id))
         except QuantityError as exc:
             return _fail(str(exc))
         conn.execute(
@@ -870,7 +872,8 @@ def update_line(conn, actor, request_id: int, line_id: int, payload: dict) -> di
     product = _product(conn, line["product_id"])
     unit = (product["unit"] if product else line["unit"]) or ""
     try:
-        quantity = parse_quantity(payload.get("quantity", line["quantity"]), unit)
+        quantity = parse_quantity(payload.get("quantity", line["quantity"]), unit,
+                                  decimal_qty=product_decimal_flag(conn, line["product_id"]))
     except QuantityError as exc:
         return _fail(str(exc))
     notes = line["notes"] or ""
@@ -929,7 +932,8 @@ def _validate_for_submit(conn, row) -> dict | None:
             missing.append(line["product_name"])
         else:
             try:
-                parse_quantity(line["quantity"], product["unit"])
+                parse_quantity(line["quantity"], product["unit"],
+                               decimal_qty=product_decimal_flag(conn, line["product_id"]))
             except QuantityError as exc:
                 return _fail(f"{line['product_name']}: {exc}")
     if missing:
@@ -1094,12 +1098,15 @@ def record_purchase(conn, actor, request_id: int, payload: dict) -> dict:
         if not line:
             return _fail("That product is not on the sent list.")
         try:
-            purchased = parse_quantity(item.get("purchased_qty", 0), line["unit"], allow_zero=True)
+            flag = product_decimal_flag(conn, line["product_id"])
+            purchased = parse_quantity(item.get("purchased_qty", 0), line["unit"], allow_zero=True,
+                                       decimal_qty=flag)
         except QuantityError as exc:
             return _fail(f"{line['product_name']}: {exc}")
         unavailable_raw = item.get("unavailable_qty", 0)
         try:
-            unavailable = parse_quantity(unavailable_raw or 0, line["unit"], allow_zero=True)
+            unavailable = parse_quantity(unavailable_raw or 0, line["unit"], allow_zero=True,
+                                         decimal_qty=flag)
         except QuantityError as exc:
             return _fail(f"{line['product_name']}: {exc}")
         requested = float(line["quantity"] or 0)
@@ -1190,8 +1197,11 @@ def link_receipt(conn, actor, request_id: int, payload: dict) -> dict:
     if not line:
         return _fail("That product is not on this list.")
     try:
-        accepted = parse_quantity(payload.get("qty_accepted"), line["unit"], allow_zero=True)
-        rejected = parse_quantity(payload.get("qty_rejected") or 0, line["unit"], allow_zero=True)
+        flag = product_decimal_flag(conn, line["product_id"])
+        accepted = parse_quantity(payload.get("qty_accepted"), line["unit"], allow_zero=True,
+                                  decimal_qty=flag)
+        rejected = parse_quantity(payload.get("qty_rejected") or 0, line["unit"], allow_zero=True,
+                                  decimal_qty=flag)
     except QuantityError as exc:
         return _fail(str(exc))
     receipt = conn.execute("SELECT * FROM stock_receipts WHERE id=?", (receipt_id,)).fetchone()
