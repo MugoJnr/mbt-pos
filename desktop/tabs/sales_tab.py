@@ -536,6 +536,7 @@ class SalesTab(QWidget):
 
     def on_show(self):
         """Show path: paint first; reuse cached catalog when fresh."""
+        self._start_price_watch()
         try:
             self._ensure_business_day_current()
         except Exception:
@@ -557,6 +558,10 @@ class SalesTab(QWidget):
         # First open or stale: load after this event so shell paints first
         QTimer.singleShot(0, lambda: self.refresh(defer_grid=True))
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._start_price_watch()
+
     def hideEvent(self, event):
         """Drop the catalog cache when the till is left.
 
@@ -565,7 +570,148 @@ class SalesTab(QWidget):
         instead of waiting out the short cache.
         """
         super().hideEvent(event)
+        self._stop_price_watch()
         self.invalidate_catalog()
+
+    # A price changed on the web dashboard (or another till screen) lands in
+    # the database while this screen stays open. Without this check the cards
+    # keep the old price until the cashier leaves and returns.
+    _PRICE_WATCH_MS = 5000
+
+    def _start_price_watch(self):
+        timer = getattr(self, '_price_watch_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(self._PRICE_WATCH_MS)
+            timer.timeout.connect(self._check_catalog_changes)
+            self._price_watch_timer = timer
+        if not timer.isActive():
+            timer.start()
+
+    def _stop_price_watch(self):
+        timer = getattr(self, '_price_watch_timer', None)
+        if timer is not None:
+            timer.stop()
+
+    @staticmethod
+    def _listing_differs(products, snapshot) -> bool:
+        """True when the cards on screen no longer match the database."""
+        shown = {}
+        for p in products or []:
+            try:
+                shown[int(p.get('id'))] = p
+            except (TypeError, ValueError):
+                continue
+        live = {pid: row for pid, row in (snapshot or {}).items() if row.get('active')}
+        if set(shown) != set(live):
+            return True
+        for pid, row in live.items():
+            try:
+                shown_price = round(float(shown[pid].get('price') or 0), 4)
+            except (TypeError, ValueError):
+                shown_price = 0.0
+            if abs(shown_price - float(row.get('price') or 0)) > 0.00005:
+                return True
+            if (shown[pid].get('name') or '') != (row.get('name') or ''):
+                return True
+        return False
+
+    def _check_catalog_changes(self):
+        """Cheap poll: reload the cards only when a price, name or listing moved."""
+        if not self.isVisible() or getattr(self, '_processing_sale', False):
+            return
+        if not getattr(self, '_catalog_loaded', False):
+            return
+        try:
+            snapshot = self.api.product_price_snapshot()
+        except Exception:
+            return
+        if not self._listing_differs(self.products, snapshot):
+            return
+        self._reload_changed_catalog(snapshot)
+
+    def _reload_changed_catalog(self, snapshot=None):
+        """Repaint the cards from the database and fix cart lines left at an old price."""
+        old_prices = {}
+        for p in self.products or []:
+            try:
+                old_prices[int(p.get('id'))] = round(float(p.get('price') or 0), 4)
+            except (TypeError, ValueError):
+                continue
+        try:
+            self.products = self.api.get_products() or []
+        except Exception:
+            return
+        try:
+            self._catalog_mono = time.monotonic()
+        except Exception:
+            pass
+        # Keep the search text, category and cart. Only the cards are repainted.
+        self._apply_product_filter(False)
+        new_prices = {}
+        for p in self.products:
+            try:
+                new_prices[int(p.get('id'))] = round(float(p.get('price') or 0), 4)
+            except (TypeError, ValueError):
+                continue
+        changed = {
+            pid: (old_prices[pid], new_prices[pid])
+            for pid in new_prices
+            if pid in old_prices and abs(old_prices[pid] - new_prices[pid]) > 0.00005
+        }
+        if changed:
+            self._reprice_cart_after_change(changed)
+
+    def _reprice_cart_after_change(self, changed):
+        """Move untouched cart lines to the new selling price.
+
+        A line the cashier priced by hand, a batch line, or a line whose
+        batches carry their own price is left alone and named in the message.
+        """
+        fixed, left = [], []
+        for item in self.cart:
+            try:
+                pid = int(item.get('product_id') or 0)
+            except (TypeError, ValueError):
+                continue
+            if pid not in changed:
+                continue
+            old_price, new_price = changed[pid]
+            name = item.get('base_name') or item.get('product_name') or 'Product'
+            if abs(float(item.get('unit_price') or 0) - old_price) > 0.005:
+                continue  # cashier set this price or a batch price applies
+            if item.get('fifo_override') or item.get('batch_priced') or item.get('layer_id'):
+                left.append(name)
+                continue
+            try:
+                quote = self.api.quote_product_sale(pid, item.get('quantity') or 0) or {}
+            except Exception:
+                quote = {}
+            lines = quote.get('lines') or []
+            if len(lines) == 1 and not lines[0].get('split'):
+                price = float(lines[0].get('unit_price') or 0)
+            elif not lines and not quote.get('error'):
+                price = new_price
+            else:
+                left.append(name)
+                continue
+            item['unit_price'] = price
+            self._apply_line_total(item)
+            fixed.append(f"{name} now {self._currency} {price:,.2f}")
+        if fixed or left:
+            self._refresh_cart()
+        notes = []
+        if fixed:
+            notes.append('Price changed: ' + '; '.join(fixed[:3]) + '. Cart updated.')
+        if left:
+            notes.append(
+                'Price changed for ' + ', '.join(sorted(set(left))[:3])
+                + '. Remove it and add it again.')
+        if notes:
+            try:
+                info_toast(self, ' '.join(notes), tone='warn', ms=7000)
+            except Exception:
+                pass
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
