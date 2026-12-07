@@ -39,219 +39,6 @@ export const SECTION_ORDER = [
   "Platform",
 ] as const;
 
-/** Fallback product catalog — must stay aligned with /api/platform/applications */
-const FALLBACK_APPS: PlatformApp[] = [
-  {
-    id: "mbt-pos",
-    name: "MBT POS",
-    company: "MugoByte Technologies",
-    description: "Cloud licenses, devices, backups and reports. Live ops on your shop tunnel.",
-    icon: "pos",
-    status: "active",
-    launch_url: "/pos",
-    permission: "mbt_pos",
-    category: "Retail",
-    section: "Point of Sale",
-    version: "2.4.x",
-    download_url:
-      "https://github.com/MugoJnr/mbt-pos-releases/releases/latest/download/MBT_POS_Setup.exe",
-  },
-  {
-    id: "pulse",
-    name: "Pulse",
-    company: "MugoByte Technologies",
-    description:
-      "Desktop command center for CPU, GPU, memory and system health — same MugoByte Account as POS.",
-    icon: "pulse",
-    status: "active",
-    launch_url: "/downloads#pulse",
-    permission: "pulse",
-    category: "System tools",
-    section: "Desktop utilities",
-    version: "1.0.x",
-  },
-  {
-    id: "exam-hub",
-    name: "Exam Hub",
-    company: "MugoByte Technologies",
-    description: "Students, teachers, exams and results for educational institutions.",
-    icon: "exam",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "exam_hub",
-    category: "Education",
-    section: "Education",
-  },
-  {
-    id: "erp",
-    name: "ERP",
-    company: "MugoByte Technologies",
-    description: "Enterprise resource planning for growing businesses.",
-    icon: "erp",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "erp",
-    category: "Operations",
-    section: "Business operations",
-  },
-  {
-    id: "crm",
-    name: "CRM",
-    company: "MugoByte Technologies",
-    description: "Customer relationships, pipelines and follow-ups.",
-    icon: "crm",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "crm",
-    category: "Sales",
-    section: "Business operations",
-  },
-  {
-    id: "hr",
-    name: "HR",
-    company: "MugoByte Technologies",
-    description: "People, attendance and payroll preparation.",
-    icon: "hr",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "hr",
-    category: "People",
-    section: "Business operations",
-  },
-  {
-    id: "inventory",
-    name: "Inventory Cloud",
-    company: "MugoByte Technologies",
-    description: "Multi-branch stock visibility and replenishment.",
-    icon: "inventory",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "inventory",
-    category: "Operations",
-    section: "Business operations",
-  },
-  {
-    id: "accounting",
-    name: "Accounting",
-    company: "MugoByte Technologies",
-    description: "Cloud ledgers and financial statements.",
-    icon: "accounting",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "accounting",
-    category: "Finance",
-    section: "Finance",
-  },
-  {
-    id: "payroll",
-    name: "Payroll",
-    company: "MugoByte Technologies",
-    description: "Salaries and payslips.",
-    icon: "payroll",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "payroll",
-    category: "Finance",
-    section: "Finance",
-  },
-  {
-    id: "school",
-    name: "School",
-    company: "MugoByte Technologies",
-    description: "Admissions, fees and school administration.",
-    icon: "school",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "school",
-    category: "Education",
-    section: "Education",
-  },
-  {
-    id: "hospital",
-    name: "Hospital",
-    company: "MugoByte Technologies",
-    description: "Clinics, patient records and billing.",
-    icon: "hospital",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "hospital",
-    category: "Health",
-    section: "Industry",
-  },
-  {
-    id: "farm",
-    name: "Farm Management",
-    company: "MugoByte Technologies",
-    description: "Farms, harvests, inventory and cooperative trading.",
-    icon: "agriculture",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "agriculture",
-    category: "Agriculture",
-    section: "Industry",
-  },
-  {
-    id: "trading",
-    name: "Trading Platform",
-    company: "MugoByte Technologies",
-    description: "Wholesale trading, pricing and partner networks.",
-    icon: "trading",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "trading",
-    category: "Commerce",
-    section: "Industry",
-  },
-  {
-    id: "media",
-    name: "MB Media",
-    company: "MugoByte Technologies",
-    description: "Brand assets, campaigns and content for your businesses.",
-    icon: "media",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "media",
-    category: "Marketing",
-    section: "Marketing & insights",
-  },
-  {
-    id: "ai",
-    name: "AI Hub",
-    company: "MugoByte Technologies",
-    description: "Insights, forecasting and assistants across products.",
-    icon: "ai",
-    status: "active",
-    launch_url: "/ai",
-    permission: "ai",
-    category: "Insights",
-    section: "Marketing & insights",
-    version: "Beta",
-  },
-  {
-    id: "marketplace",
-    name: "Marketplace",
-    company: "MugoByte Technologies",
-    description: "Discover and install additional MugoByte products.",
-    icon: "marketplace",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "marketplace",
-    category: "Platform",
-    section: "Platform",
-  },
-  {
-    id: "developer",
-    name: "Developer Console",
-    company: "MugoByte Technologies",
-    description: "API keys, webhooks and integration tooling.",
-    icon: "developer",
-    status: "coming_soon",
-    launch_url: "#",
-    permission: "developer",
-    category: "Platform",
-    section: "Platform",
-  },
-];
 
 const SECTION_FALLBACK: Record<string, string> = {
   "mbt-pos": "Point of Sale",
@@ -302,30 +89,33 @@ export function groupAppsBySection(apps: PlatformApp[]): AppSectionGroup[] {
 }
 
 export async function fetchOrganizations(): Promise<Organization[]> {
-  const res = await GET<{ organizations?: Organization[] }>("/platform/organizations");
-  if (res?.organizations?.length) return res.organizations;
-  return [{ id: "default", name: "My Business", slug: "default", role: "owner", is_primary: true }];
+  const res = await GET<{ organizations?: Organization[]; error?: string }>("/platform/organizations");
+  if (res?.error && !res.organizations) {
+    throw new Error(res.error);
+  }
+  return res?.organizations ?? [];
 }
 
 export async function fetchApplications(orgId?: string): Promise<PlatformApp[]> {
-  const res = await GET<{ applications?: PlatformApp[] }>(
+  const res = await GET<{ applications?: PlatformApp[]; error?: string }>(
     "/platform/applications",
     orgId ? { org_id: orgId } : undefined,
   );
-  if (res?.applications?.length) return res.applications;
-  return FALLBACK_APPS;
+  if (res?.error && !res.applications) {
+    throw new Error(res.error);
+  }
+  return res?.applications ?? [];
 }
 
 export async function fetchMarketplace(orgId?: string): Promise<MarketplaceEntry[]> {
-  const res = await GET<{ marketplace?: MarketplaceEntry[] }>(
+  const res = await GET<{ marketplace?: MarketplaceEntry[]; error?: string }>(
     "/platform/marketplace",
     orgId ? { org_id: orgId } : undefined,
   );
-  if (res?.marketplace?.length) return res.marketplace;
-  return FALLBACK_APPS.map((a) => ({
-    ...a,
-    installed: a.id === "mbt-pos" || a.id === "pulse",
-  }));
+  if (res?.error && !res.marketplace) {
+    throw new Error(res.error);
+  }
+  return res?.marketplace ?? [];
 }
 
 export function canLaunch(app: PlatformApp): boolean {
@@ -335,6 +125,7 @@ export function canLaunch(app: PlatformApp): boolean {
 /** Product ids that can be issued from Admin → Licenses. */
 export const LICENSE_PRODUCTS = [
   { id: "mbt-pos", name: "MBT POS", section: "Point of Sale" },
-  { id: "pulse", name: "Pulse", section: "Desktop utilities" },
-  { id: "exam-hub", name: "Exam Hub", section: "Education" },
+  { id: "pulse", name: "MBT Pulse", section: "Desktop utilities" },
+  { id: "exam-hub", name: "ExamHub Kenya", section: "Education" },
+  { id: "trading", name: "MBT Trading", section: "Trading" },
 ] as const;

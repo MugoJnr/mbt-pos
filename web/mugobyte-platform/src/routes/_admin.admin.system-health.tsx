@@ -33,7 +33,7 @@ type HealthData = {
 function SystemHealthPage() {
   const healthQ = useQuery({
     queryKey: ["system-health"],
-    queryFn: () => GET<HealthData>("/health/detail"),
+    queryFn: () => GET<HealthData & { error?: string }>("/cloud/admin/health"),
     refetchInterval: 30_000,
   });
 
@@ -52,7 +52,7 @@ function SystemHealthPage() {
       <PageHeader
         eyebrow="Admin"
         title="System Health"
-        description="Live status of every MBT POS subsystem — API, database, storage, backups, sync and security."
+        description="Portal process, cloud configuration and whether admin lists can run. This is not a shop database check."
         actions={
           <Button variant="outline" onClick={() => healthQ.refetch()} disabled={healthQ.isFetching}>
             <RefreshCw className={`mr-1.5 h-4 w-4 ${healthQ.isFetching ? "animate-spin" : ""}`} />
@@ -63,7 +63,7 @@ function SystemHealthPage() {
 
       {healthQ.isLoading ? (
         <Card><CardContent className="p-8 text-center text-sm text-muted-foreground">Running health checks…</CardContent></Card>
-      ) : healthQ.error || !data ? (
+      ) : healthQ.error || !data || (data as { error?: string }).error ? (
         <Card><CardContent className="p-6 text-sm text-destructive">Failed to load system health. Check your network or backend server.</CardContent></Card>
       ) : (
         <>

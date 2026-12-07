@@ -11,7 +11,7 @@ import { getUser, isPlatformAdmin } from "@/lib/api";
 
 export const Route = createFileRoute("/_auth/login")({
   component: LoginPage,
-  validateSearch: (search: Record<string, unknown>) => ({
+  validateSearch: (search: Record<string, unknown>): { redirect?: string; next?: string } => ({
     redirect: typeof search.redirect === "string" ? search.redirect : undefined,
     next: typeof search.next === "string" ? search.next : undefined,
   }),

@@ -1,21 +1,34 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { LifeBuoy } from "lucide-react";
-import { ModulePage } from "@/components/layout/ModulePage";
+import { PageShell, PageHeader } from "@/components/layout/PageShell";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { BRAND } from "@/lib/brand";
 
 export const Route = createFileRoute("/_app/support")({
   component: Page,
-  head: () => ({ meta: [{ title: "Platform Administration | MugoByte" }] }),
+  head: () => ({ meta: [{ title: "Support | MugoByte" }] }),
 });
 
 function Page() {
   return (
-    <ModulePage
-      eyebrow="Business"
-      title="Support"
-      description="Knowledge base, tickets, feedback and contact."
-      icon={LifeBuoy}
-      tabs={["Knowledge Base","Tickets","Contact","Feedback"]}
-      primaryAction="New Ticket"
-    />
+    <PageShell>
+      <PageHeader
+        eyebrow="Account"
+        title="Support"
+        description="The portal does not have a ticket inbox yet. Use the docs, or write to MugoByte from the address on your licence."
+      />
+      <Card>
+        <CardHeader>
+          <CardTitle className="font-display text-base">Documentation</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <Button asChild>
+            <a href={BRAND.docsUrl} target="_blank" rel="noreferrer">
+              Open docs.mugobyte.com
+            </a>
+          </Button>
+        </CardContent>
+      </Card>
+    </PageShell>
   );
 }

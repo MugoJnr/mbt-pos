@@ -212,6 +212,33 @@
   outline: 2px solid var(--color-ring);
   outline-offset: 2px;
 }
+/* Admin console — steel accent so it is not the customer gold workspace. */
+.portal-console-admin {
+  --primary: oklch(0.62 0.12 230);
+  --primary-foreground: oklch(0.98 0.01 250);
+  --ring: oklch(0.62 0.12 230);
+  --accent: oklch(0.94 0.03 230);
+  --accent-foreground: oklch(0.25 0.05 240);
+  --sidebar-primary: oklch(0.62 0.12 230);
+  --sidebar-primary-foreground: oklch(0.98 0.01 250);
+  --sidebar-ring: oklch(0.62 0.12 230);
+}
+.dark .portal-console-admin {
+  --primary: oklch(0.78 0.1 210);
+  --primary-foreground: oklch(0.14 0.04 250);
+  --ring: oklch(0.78 0.1 210);
+  --accent: oklch(0.28 0.05 220);
+  --accent-foreground: oklch(0.94 0.02 210);
+  --sidebar: oklch(0.13 0.04 230);
+  --sidebar-primary: oklch(0.78 0.1 210);
+  --sidebar-primary-foreground: oklch(0.14 0.04 250);
+  --sidebar-accent: oklch(0.24 0.04 230);
+  --sidebar-ring: oklch(0.78 0.1 210);
+}
+.portal-console-admin header {
+  box-shadow: inset 0 3px 0 var(--primary);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .brand-interactive,
   .brand-interactive:hover {

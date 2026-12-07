@@ -6,8 +6,7 @@ export async function downloadApi(pathWithQuery: string, fallbackName: string): 
   if (token) headers.Authorization = `Bearer ${token}`;
   const r = await fetch("/api" + pathWithQuery, { headers });
   if (r.status === 401) {
-    window.location.href = "/login";
-    throw new Error("Unauthorized");
+    throw new Error("This export needs a valid sign-in. You are still on this page.");
   }
   if (!r.ok) {
     const err = await r.json().catch(() => ({}));

@@ -31,7 +31,7 @@ export function InventoryPanel({ orgId, start, end, filters, record }: { orgId: 
   const detailQ = useQuery({
     queryKey: ["cloud-product", detailPath, orgId],
     queryFn: () => GET<AnalyticsResponse>(detailPath, { org_id: orgId }),
-    enabled: Boolean(detailPath && value(selected, "device_id") && value(selected, "source_id")),
+    enabled: Boolean(detailPath && selected && value(selected, "device_id") && value(selected, "source_id")),
   });
   const detail = (detailQ.data?.product || selected || {}) as AnalyticsRow;
   useEffect(() => setPage(1), [stock, search, category, start, end]);

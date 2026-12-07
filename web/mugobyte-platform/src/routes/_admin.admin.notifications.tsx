@@ -1,21 +1,17 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Bell } from "lucide-react";
-import { ModulePage } from "@/components/layout/ModulePage";
+import { Unavailable } from "@/components/portal/Unavailable";
 
 export const Route = createFileRoute("/_admin/admin/notifications")({
   component: Page,
-  head: () => ({ meta: [{ title: "Platform Administration | MugoByte" }] }),
+  head: () => ({ meta: [{ title: "Notifications | MugoByte" }] }),
 });
 
 function Page() {
   return (
-    <ModulePage
-      eyebrow="Admin"
-      title="Notifications"
-      description="Announcements, incidents and platform-wide messages."
-      icon={Bell}
-      tabs={["All","Announcements","Incidents","Maintenance"]}
-      primaryAction="New Notice"
+    <Unavailable
+      eyebrow="Admin console"
+      title="Platform notifications"
+      detail="There is no platform-wide announcement feed. Account notifications stay on My account."
     />
   );
 }

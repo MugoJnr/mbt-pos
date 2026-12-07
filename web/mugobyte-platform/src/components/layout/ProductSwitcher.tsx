@@ -1,5 +1,4 @@
 import { Link } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
 import { Boxes, ArrowUpRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -11,18 +10,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useAuth } from "@/lib/auth";
-import { canLaunch, fetchApplications, groupAppsBySection } from "@/lib/platform";
+import { useEntitlements } from "@/lib/entitlements";
 
-/** Product switcher — launches apps inside the authenticated Workspace (sectioned). */
+/** Switch among products this account actually has. */
 export function ProductSwitcher() {
-  const { orgId } = useAuth();
-  const appsQ = useQuery({
-    queryKey: ["platform-apps", orgId || "default"],
-    queryFn: () => fetchApplications(orgId),
-  });
-  const apps = appsQ.data || [];
-  const sections = groupAppsBySection(apps);
+  const { products, isLoading, error } = useEntitlements();
+  const owned = products.filter((product) => product.entitled);
 
   return (
     <DropdownMenu>
@@ -30,56 +23,42 @@ export function ProductSwitcher() {
         <Button
           variant="outline"
           size="icon"
-          aria-label="My Products"
-          className="brand-interactive hidden h-9 w-9 sm:inline-flex"
+          aria-label="Switch product"
+          className="brand-interactive h-9 w-9"
         >
           <Boxes className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-h-[70vh] w-80 overflow-y-auto">
-        <DropdownMenuLabel>My Products</DropdownMenuLabel>
-        {sections.map((group, idx) => (
-          <div key={group.section}>
-            {idx > 0 ? <DropdownMenuSeparator /> : <DropdownMenuSeparator />}
-            <DropdownMenuLabel className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-              {group.section}
-            </DropdownMenuLabel>
-            {group.apps.map((app) => {
-              const launchable = canLaunch(app);
-              const url = (app.launch_url || "/pos").startsWith("/")
-                ? app.launch_url || "/pos"
-                : "/dashboard";
-              return (
-                <DropdownMenuItem key={app.id} asChild disabled={!launchable}>
-                  {launchable ? (
-                    <Link
-                      to={url as "/pos"}
-                      className="flex cursor-pointer items-center justify-between gap-2"
-                    >
-                      <span className="truncate font-medium">{app.name}</span>
-                      <span className="flex items-center gap-1">
-                        <Badge variant="secondary" className="text-[10px] capitalize">
-                          {app.status.replace(/_/g, " ")}
-                        </Badge>
-                        <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" />
-                      </span>
-                    </Link>
-                  ) : (
-                    <div className="flex w-full items-center justify-between gap-2 opacity-70">
-                      <span className="truncate">{app.name}</span>
-                      <Badge variant="outline" className="text-[10px]">
-                        Soon
-                      </Badge>
-                    </div>
-                  )}
-                </DropdownMenuItem>
-              );
-            })}
-          </div>
-        ))}
+      <DropdownMenuContent align="end" className="max-h-[70vh] w-72 overflow-y-auto">
+        <DropdownMenuLabel>Your products</DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        {isLoading ? (
+          <DropdownMenuItem disabled>Loading…</DropdownMenuItem>
+        ) : error ? (
+          <DropdownMenuItem disabled>{error}</DropdownMenuItem>
+        ) : owned.length === 0 ? (
+          <DropdownMenuItem disabled>No products on this account yet</DropdownMenuItem>
+        ) : (
+          owned.map((product) => (
+            <DropdownMenuItem key={product.id} asChild>
+              <Link to={product.portal_path as "/dashboard"} className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium">{product.name}</span>
+                <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
+              </Link>
+            </DropdownMenuItem>
+          ))
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem asChild>
-          <Link to="/dashboard">View all in Workspace</Link>
+          <Link to="/dashboard">Overview</Link>
+        </DropdownMenuItem>
+        <DropdownMenuItem asChild>
+          <Link to="/explore" className="flex items-center justify-between">
+            Explore products
+            <Badge variant="outline" className="text-[10px]">
+              {products.filter((product) => !product.entitled).length || ""}
+            </Badge>
+          </Link>
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

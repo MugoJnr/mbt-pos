@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { GET, POST } from "@/lib/api";
+import { LICENSE_PRODUCTS } from "@/lib/platform";
+import { QueryNotice } from "@/components/portal/QueryNotice";
 
 export const Route = createFileRoute("/_admin/admin/updates")({
   component: Page,
@@ -26,16 +28,24 @@ type UpdateRow = {
 
 function Page() {
   const qc = useQueryClient();
+  const [product, setProduct] = useState("mbt-pos");
   const [version, setVersion] = useState("");
   const [url, setUrl] = useState("");
   const [notes, setNotes] = useState("");
   const [checksum, setChecksum] = useState("");
 
   const listQ = useQuery({
-    queryKey: ["admin-updates"],
-    queryFn: () => GET<{ updates?: UpdateRow[] }>("/cloud/updates"),
+    queryKey: ["admin-updates", product],
+    queryFn: () =>
+      GET<{ updates?: UpdateRow[]; error?: string; message?: string; release_feed?: boolean }>(
+        "/cloud/updates",
+        { product_id: product },
+      ),
+    retry: false,
   });
   const updates = listQ.data?.updates || [];
+  const feedMissing = listQ.data?.release_feed === false;
+  const listError = listQ.data?.error || "";
 
   const publishMut = useMutation({
     mutationFn: () =>
@@ -62,7 +72,7 @@ function Page() {
       <PageHeader
         eyebrow="Admin"
         title="Update Center"
-        description="Publish desktop POS versions. Devices check Portal, download, verify, install, and report status."
+        description="The release feed is MBT POS only. Pulse, ExamHub and Trading have no feed in the portal yet."
         actions={
           <Button variant="outline" onClick={() => listQ.refetch()}>
             <RefreshCw className="mr-1.5 h-4 w-4" />Refresh
@@ -70,13 +80,36 @@ function Page() {
         }
       />
 
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Product release feeds">
+        {LICENSE_PRODUCTS.map((item) => (
+          <Button
+            key={item.id}
+            variant={product === item.id ? "default" : "outline"}
+            size="sm"
+            role="tab"
+            aria-selected={product === item.id}
+            onClick={() => setProduct(item.id)}
+          >
+            {item.name}
+          </Button>
+        ))}
+      </div>
+      <QueryNotice loading={listQ.isLoading} error={listError} loadingLabel="Loading releases…" />
+      {feedMissing ? (
+        <Card>
+          <CardContent className="p-6 text-sm text-muted-foreground">
+            {listQ.data?.message || "This product has no release feed in the portal yet."}
+          </CardContent>
+        </Card>
+      ) : null}
+      {!feedMissing ? (
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 font-display">
               <Plus className="h-4 w-4" /> New release
             </CardTitle>
-            <CardDescription>Requires admin role. Checksum recommended (SHA-256).</CardDescription>
+            <CardDescription>Platform admin only. This publishes to the MBT POS feed.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             <Input placeholder="Version e.g. 2.4.1" value={version} onChange={(e) => setVersion(e.target.value)} />
@@ -117,6 +150,7 @@ function Page() {
           </CardContent>
         </Card>
       </div>
+      ) : null}
     </PageShell>
   );
 }

@@ -6,8 +6,8 @@ import { PageShell, PageHeader } from "@/components/layout/PageShell";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { issueCloudCommand, listCloudDevices, type CloudDevice } from "@/lib/api";
-import { useAuth } from "@/lib/auth";
+import { GET, issueCloudCommand, type CloudDevice } from "@/lib/api";
+import { QueryNotice } from "@/components/portal/QueryNotice";
 
 export const Route = createFileRoute("/_admin/admin/devices")({
   component: Page,
@@ -15,18 +15,19 @@ export const Route = createFileRoute("/_admin/admin/devices")({
 });
 
 function Page() {
-  const { orgId } = useAuth();
   const qc = useQueryClient();
   const devicesQ = useQuery({
-    queryKey: ["cloud-devices-admin", orgId],
-    queryFn: () => listCloudDevices(orgId),
+    queryKey: ["cloud-devices-admin"],
+    queryFn: () => GET<{ devices?: CloudDevice[]; error?: string }>("/cloud/admin/devices"),
+    retry: false,
   });
+  const deviceError = devicesQ.data?.error || "";
   const devices: CloudDevice[] = devicesQ.data?.devices || [];
   const online = devices.filter((d) => d.is_active !== false).length;
 
   const cmdMut = useMutation({
     mutationFn: ({ deviceId, command }: { deviceId: string; command: string }) =>
-      issueCloudCommand(deviceId, command, {}, orgId),
+      issueCloudCommand(deviceId, command, {}, devices.find((row) => (row.device_id || row.id) === deviceId)?.org_id),
     onSuccess: (res, vars) => {
       if (res?.error) {
         toast.error(res.error);
@@ -46,7 +47,7 @@ function Page() {
       <PageHeader
         eyebrow="Admin"
         title="Devices"
-        description="Registered POS hardware. Push force-validate or refresh-license commands to any device."
+        description="Tills across organizations. Hardware fingerprints are not included in this list."
         actions={
           <Button variant="outline" onClick={() => devicesQ.refetch()}>
             <RefreshCw className="mr-1.5 h-4 w-4" />Refresh
@@ -60,15 +61,14 @@ function Page() {
         <Card><CardContent className="p-5"><div className="text-xs uppercase text-muted-foreground">Inactive</div><div className="mt-1 font-display text-2xl font-semibold">{devices.length - online}</div></CardContent></Card>
       </div>
 
+      <QueryNotice loading={devicesQ.isLoading} error={deviceError} loadingLabel="Loading devices…" />
       <Card>
         <CardHeader>
           <CardTitle className="font-display">Device roster</CardTitle>
           <CardDescription>OS, version, last seen — remote commands poll every 30s on desktop.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          {devicesQ.isLoading ? (
-            <p className="text-sm text-muted-foreground">Loading…</p>
-          ) : devices.length === 0 ? (
+          {devicesQ.isLoading || deviceError ? null : devices.length === 0 ? (
             <p className="text-sm text-muted-foreground">No devices registered yet.</p>
           ) : devices.map((d) => (
             <div key={d.id || d.device_id} className="flex flex-wrap items-start gap-3 rounded-xl border border-border/70 p-4">

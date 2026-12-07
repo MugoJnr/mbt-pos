@@ -6,6 +6,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { routeTree } from "./routeTree.gen";
 import { ThemeProvider } from "./lib/theme";
 import { AuthProvider } from "./lib/auth";
+import { EntitlementsProvider } from "./lib/entitlements";
 import "./styles.css";
 
 const queryClient = new QueryClient({
@@ -27,15 +28,28 @@ declare module "@tanstack/react-router" {
   }
 }
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <AuthProvider>
-          <RouterProvider router={router} />
-          <Toaster position="top-right" richColors />
-        </AuthProvider>
-      </ThemeProvider>
-    </QueryClientProvider>
-  </React.StrictMode>,
-);
+function renderApp() {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <AuthProvider>
+            <EntitlementsProvider>
+              <RouterProvider router={router} />
+              <Toaster position="top-right" richColors />
+            </EntitlementsProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </QueryClientProvider>
+    </React.StrictMode>,
+  );
+}
+
+if (import.meta.env.DEV) {
+  void import("./preview/boot").then(({ bootPreview }) => {
+    bootPreview();
+    renderApp();
+  });
+} else {
+  renderApp();
+}
