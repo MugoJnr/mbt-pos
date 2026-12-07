@@ -16,10 +16,19 @@ class SettingsTab(QWidget):
         super().__init__()
         self.api = api; self.user = user
         self.db_path = db_path; self.config_getter = config_getter
+        self._config_version = 0
+        self._dirty = False
+        self._suspend_dirty = False
         self._polling = False
         self._cf_setup_running = False
         self._jump_scroll_lock = False
         self._build()
+
+    def _open_my_password(self):
+        win = self.window()
+        opener = getattr(win, '_change_my_password', None)
+        if opener is not None:
+            opener()
 
     def _jump_section(self, key: str):
         w = (getattr(self, '_section_anchors', {}) or {}).get(key)
@@ -164,6 +173,11 @@ class SettingsTab(QWidget):
             self._jump_btns['shop'].setChecked(True)
         self._paint_jump_nav()
         head_lay.addWidget(jump)
+        self._save_status = QLabel('Loading saved settings…')
+        self._save_status.setWordWrap(True)
+        self._save_status.setStyleSheet(
+            f"color:{C['text2']}; font-size:12px; background:transparent;")
+        head_lay.addWidget(self._save_status)
         outer.addWidget(head)
 
         self._scroll = QScrollArea()
@@ -232,12 +246,62 @@ class SettingsTab(QWidget):
         self._section_anchors['receipts'] = pg
         pf = make_form(); pf_w = QWidget(); pf_w.setLayout(pf)
         self.receipt_footer = Field('Thank you for shopping with us!')
-        self.auto_print = QCheckBox('Auto-print receipt after each sale')
+        self.auto_print = QCheckBox('Print automatically after each sale')
         self.auto_print.setMinimumHeight(36)
         self.printer_port = Field('USB, COM3, or /dev/usb/lp0')
-        for lbl, w in [('Receipt Footer', self.receipt_footer),
-                       ('', self.auto_print), ('Printer Port', self.printer_port)]:
+        self.printer_name = Field('Windows printer name, if one is installed')
+        self.printer_connection = QComboBox()
+        self.printer_connection.setMinimumHeight(40)
+        for label in ('USB', 'LAN', 'Windows'):
+            self.printer_connection.addItem(label, label)
+        self.printer_host = Field('LAN address, for example 192.168.1.50')
+        self.paper_size = QComboBox()
+        self.paper_size.setMinimumHeight(40)
+        self.paper_size.addItem('80mm', '80')
+        self.paper_size.addItem('58mm', '58')
+        self.printer_language = QComboBox()
+        self.printer_language.setMinimumHeight(40)
+        self.printer_language.addItem('ESC/POS thermal', 'escpos')
+        self.printer_language.addItem('Windows driver', 'driver')
+        self.document_policy = QComboBox()
+        self.document_policy.setMinimumHeight(40)
+        from printing.sale_documents import POLICY_CHOICES
+        for code, label, _text in POLICY_CHOICES:
+            self.document_policy.addItem(f'{code} · {label}', code)
+        self.document_policy.currentIndexChanged.connect(self._sync_policy_help)
+        self.document_policy_help = QLabel('')
+        self.document_policy_help.setWordWrap(True)
+        self.print_customer_copy = QCheckBox('Print a customer copy')
+        self.print_duplicate_copy = QCheckBox('Print a duplicate copy when this is turned on')
+        self.show_document_preview = QCheckBox('Show the document before printing')
+        self.allow_cashier_doc_override = QCheckBox('Allow an authorised cashier to change the document')
+        self.allow_reprint = QCheckBox('Allow later reprinting')
+        self.allow_reprint.setChecked(True)
+        self.allow_reprint.setEnabled(False)
+        for box in (
+            self.print_customer_copy, self.print_duplicate_copy,
+            self.show_document_preview, self.allow_cashier_doc_override, self.allow_reprint,
+        ):
+            box.setMinimumHeight(32)
+        for lbl, w in [
+            ('Receipt footer', self.receipt_footer),
+            ('Document', self.document_policy),
+            ('', self.document_policy_help),
+            ('Printer name', self.printer_name),
+            ('Connection', self.printer_connection),
+            ('LAN address', self.printer_host),
+            ('Paper', self.paper_size),
+            ('Printer language', self.printer_language),
+            ('Printer port', self.printer_port),
+            ('', self.auto_print),
+            ('', self.print_customer_copy),
+            ('', self.print_duplicate_copy),
+            ('', self.show_document_preview),
+            ('', self.allow_cashier_doc_override),
+            ('', self.allow_reprint),
+        ]:
             FormRow(lbl, w, pf)
+        self._sync_policy_help()
         test_btn = SecondaryBtn('Print Test Page', 40)
         test_btn.setFixedWidth(180); test_btn.clicked.connect(self._test_print)
         pf.addRow(QLabel(''), test_btn)
@@ -256,14 +320,33 @@ class SettingsTab(QWidget):
         self.mpesa_paybill = Field('e.g. 400200')
         self.mpesa_business = Field('Name shown on receipt')
         mpesa_hint = QLabel(
-            'Each shop uses its own Till or Paybill. Cashiers confirm payment on the customer\'s phone — '
-            'no buyer personal details are stored. STK Push is not available yet.')
+            'Manual M-Pesa stays available and is not checked with Safaricom. '
+            'A phone prompt is a separate step. It is not a payment until a status query '
+            'matches the amount and the receipt. Production stays locked until go-live is confirmed. '
+            'Do not type a customer PIN into this till.')
         mpesa_hint.setWordWrap(True)
         mpesa_hint.setStyleSheet(f"color:{C['text2']}; font-size:12px; background:transparent;")
         for lbl, w in [('Till Number', self.mpesa_till),
                        ('Paybill (optional)', self.mpesa_paybill), ('Business Name', self.mpesa_business)]:
             FormRow(lbl, w, mf)
         mf.addRow(mpesa_hint)
+        self.daraja_gateway_url = Field('http://127.0.0.1:8080')
+        self.daraja_env = QComboBox()
+        self.daraja_env.addItem('Sandbox (not connected to checkout)')
+        self.daraja_env.addItem('Production (disabled)')
+        self.daraja_env.model().item(1).setEnabled(False)
+        self.daraja_status = QLabel('')
+        self.daraja_status.setWordWrap(True)
+        self.daraja_status.setStyleSheet(f"color:{C['text2']}; font-size:12px; background:transparent;")
+        FormRow('Legacy gateway URL (leave empty)', self.daraja_gateway_url, mf)
+        FormRow('Environment', self.daraja_env, mf)
+        test_gateway = SecondaryBtn('Test gateway health', 40)
+        test_gateway.setFixedWidth(200)
+        test_gateway.clicked.connect(self._test_daraja_gateway)
+        mf.addRow(QLabel(''), test_gateway)
+        mf.addRow(self.daraja_status)
+        self.daraja_gateway_url.textChanged.connect(lambda _t: self._refresh_daraja_readiness())
+        self._refresh_daraja_readiness()
         mf_body.addWidget(mf_w)
         lay.addWidget(mg)
 
@@ -461,7 +544,7 @@ class SettingsTab(QWidget):
             ('Default placeholder', self.cv_placeholder),
         ]:
             FormRow(lbl, w, cvf)
-        manage_cats = SecondaryBtn('Manage Category Visuals…', 40)
+        manage_cats = SecondaryBtn('Shop categories', 40)
         manage_cats.clicked.connect(self._open_category_manager)
         cvf.addRow(QLabel(''), manage_cats)
         cv_hint = QLabel(
@@ -528,7 +611,21 @@ class SettingsTab(QWidget):
             'Checkout Layout changes apply immediately on Save — no restart required.')
         wf_hint.setWordWrap(True)
         wf_hint.setStyleSheet(f"color:{C['text2']}; font-size:12px; background:transparent;")
+        self.wheel_scroll_interval = QSpinBox()
+        self.wheel_scroll_interval.setRange(1, 10)
+        self.wheel_scroll_interval.setValue(3)
+        self.wheel_scroll_interval.setMinimumHeight(42)
+        self.wheel_scroll_interval.setToolTip(
+            'How far one mouse-wheel notch scrolls lists, tables, and pages. '
+            '1 is the smallest movement and 10 is the fastest. '
+            'Touchpad scrolling is left unchanged. Quantity steps stay in their own settings.')
         FormRow('Checkout Layout', self.pos_checkout_layout, wform)
+        FormRow('Mouse Wheel Scroll Interval', self.wheel_scroll_interval, wform)
+        change_password = SecondaryBtn('Change my password')
+        change_password.setMinimumHeight(42)
+        change_password.setToolTip('Change the password for the signed-in account')
+        change_password.clicked.connect(self._open_my_password)
+        wform.addRow(change_password)
         FormRow('Default customer', self.after_sale_default_customer, wform)
         FormRow('Default payment', self.after_sale_default_payment, wform)
         FormRow('', self.after_sale_focus_barcode, wform)
@@ -765,11 +862,11 @@ class SettingsTab(QWidget):
         role = self.user.get('user', {}).get('role', '')
         if role in ('admin', 'superadmin'):
             lay.addWidget(SecuritySettingsTab(self.api, self.user, self.config_getter))
-            vg, vg_body = section_card('X', 'Void Completed Sale', 'Cancel a sale by receipt number')
+            vg, vg_body = section_card('X', 'Request a void', 'Send a completed sale for approval')
             vinfo = QLabel(
-                'Cancel a completed sale by receipt number. Stock is restored automatically.\n'
-                'Pick a standardized void reason (Other requires specify). Requires Super-Admin PIN.\n'
-                'Also available from Point of Sale (Void Sale) and Dashboard → Recent Sales.')
+                'This does not void the sale. A manager approves it from Approvals '
+                'with the Super-Admin PIN, and stock is restored once.\n'
+                'Also available from Point of Sale and Dashboard → Recent Sales.')
             vinfo.setWordWrap(True)
             vinfo.setStyleSheet(
                 f"color:{C['text2']}; font-size:13px; background:transparent;")
@@ -777,7 +874,7 @@ class SettingsTab(QWidget):
             vrow = QHBoxLayout()
             self._void_receipt = Field('Receipt number  e.g. RCP-20260605-0089')
             self._void_receipt.setMinimumHeight(42)
-            void_btn = DangerBtn('Void Sale', 42)
+            void_btn = DangerBtn('Request Void', 42)
             void_btn.clicked.connect(self._void_sale)
             vrow.addWidget(self._void_receipt, 1)
             vrow.addWidget(void_btn)
@@ -787,6 +884,10 @@ class SettingsTab(QWidget):
         # ── Save ──────────────────────────────────────────────────────────────
         save = PrimaryBtn('Save All Settings', 50)
         save.clicked.connect(self._save); lay.addWidget(save)
+        history_btn = SecondaryBtn('Settings change history', 40)
+        history_btn.clicked.connect(self._show_history)
+        lay.addWidget(history_btn)
+        self._arm_dirty_watch()
 
         rst = QPushButton('Reset Setup Wizard')
         rst.setStyleSheet(
@@ -805,7 +906,98 @@ class SettingsTab(QWidget):
 
     def on_show(self): self.refresh()
 
+    def has_unsaved(self) -> bool:
+        return bool(getattr(self, '_dirty', False))
+
+    def _mark_dirty(self, *_args):
+        if getattr(self, '_suspend_dirty', False):
+            return
+        self._dirty = True
+        self._paint_save_status()
+
+    def _arm_dirty_watch(self):
+        if getattr(self, '_dirty_armed', False):
+            return
+        self._dirty_armed = True
+
+        def _independent(widget) -> bool:
+            parent = widget
+            while parent is not None:
+                name = parent.__class__.__name__
+                if name in ('SecuritySettingsTab', 'CloudBackupPanel', 'AudioSettingsPanel'):
+                    return True
+                parent = parent.parent()
+            return False
+
+        for widget in self.findChildren((QLineEdit, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QRadioButton)):
+            if _independent(widget):
+                continue
+            if isinstance(widget, QLineEdit):
+                widget.textChanged.connect(self._mark_dirty)
+            elif isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(self._mark_dirty)
+            elif isinstance(widget, (QCheckBox, QRadioButton)):
+                widget.toggled.connect(self._mark_dirty)
+            else:
+                widget.valueChanged.connect(self._mark_dirty)
+
+    def _paint_save_status(self, meta=None):
+        label = getattr(self, '_save_status', None)
+        if label is None:
+            return
+        meta = meta or {}
+        when = meta.get('updated_at') or 'not saved yet'
+        who = meta.get('updated_by') or ''
+        version = meta.get('config_version', getattr(self, '_config_version', 0))
+        dirty = 'Unsaved changes. ' if self.has_unsaved() else ''
+        who_bit = f' by {who}' if who else ''
+        label.setText(f'{dirty}Version {version}. Last saved {when}{who_bit}.')
+
+    def _show_history(self):
+        rows = []
+        try:
+            rows = self.api.get('/api/settings/history') or []
+        except Exception as exc:
+            QMessageBox.warning(self, 'History', str(exc))
+            return
+        if isinstance(rows, dict):
+            QMessageBox.warning(self, 'History', rows.get('error') or 'History is not available.')
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Settings change history')
+        dlg.resize(760, 420)
+        layout = QVBoxLayout(dlg)
+        table = QTableWidget(0, 6)
+        table.setHorizontalHeaderLabels(['When', 'Setting', 'From', 'To', 'User', 'Result'])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for item in rows:
+            row = table.rowCount()
+            table.insertRow(row)
+            values = [
+                str(item.get('created_at') or ''),
+                str(item.get('setting_key') or ''),
+                str(item.get('old_value') or ''),
+                str(item.get('new_value') or ''),
+                str(item.get('username') or ''),
+                str(item.get('result') or ''),
+            ]
+            for col, text in enumerate(values):
+                table.setItem(row, col, QTableWidgetItem(text))
+        layout.addWidget(table)
+        close = SecondaryBtn('Close', 36)
+        close.clicked.connect(dlg.accept)
+        layout.addWidget(close)
+        dlg.exec_()
+
+    def _sync_policy_help(self, *_args):
+        from printing.sale_documents import policy_text
+        code = self.document_policy.currentData() if hasattr(self, 'document_policy') else 'C'
+        if hasattr(self, 'document_policy_help'):
+            self.document_policy_help.setText(policy_text(code or 'C'))
+
     def refresh(self):
+        self._suspend_dirty = True
         cfg = self.api.get_settings() or {}
         try:
             from config.deploy import load_deploy_config
@@ -821,11 +1013,36 @@ class SettingsTab(QWidget):
         self.receipt_footer.setText(cfg.get('receipt_footer', 'Thank you for shopping with us!'))
         self.auto_print.setChecked(cfg.get('auto_print', '1') == '1')
         self.printer_port.setText(cfg.get('printer_port', ''))
+        self.printer_name.setText(cfg.get('printer_name', '') or '')
+        self.printer_host.setText(cfg.get('printer_host', '') or '')
+        connection = cfg.get('printer_connection') or 'USB'
+        found = self.printer_connection.findData(connection)
+        self.printer_connection.setCurrentIndex(found if found >= 0 else 0)
+        paper = str(cfg.get('paper_size') or '80')
+        paper_idx = self.paper_size.findData(paper)
+        self.paper_size.setCurrentIndex(paper_idx if paper_idx >= 0 else 0)
+        language = str(cfg.get('printer_language') or '')
+        if language not in ('escpos', 'driver'):
+            language = 'driver' if str(connection).lower() == 'windows' else 'escpos'
+        language_idx = self.printer_language.findData(language)
+        self.printer_language.setCurrentIndex(language_idx if language_idx >= 0 else 0)
+        policy = str(cfg.get('document_policy') or 'C').upper()[:1]
+        policy_idx = self.document_policy.findData(policy)
+        self.document_policy.setCurrentIndex(policy_idx if policy_idx >= 0 else 2)
+        self.print_customer_copy.setChecked(cfg.get('print_customer_copy', '1') == '1')
+        self.print_duplicate_copy.setChecked(cfg.get('print_duplicate_copy', '0') == '1')
+        self.show_document_preview.setChecked(cfg.get('show_document_preview', '0') == '1')
+        self.allow_cashier_doc_override.setChecked(cfg.get('allow_cashier_doc_override', '0') == '1')
+        self.allow_reprint.setChecked(True)
+        self._sync_policy_help()
         self.sync_interval.setValue(int(cfg.get('sync_interval', 30) or 30))
         self.mpesa_till.setText(cfg.get('mpesa_till', ''))
         self.mpesa_paybill.setText(cfg.get('mpesa_paybill', ''))
         self.mpesa_business.setText(cfg.get('mpesa_business_name', '') or cfg.get('shop_name', ''))
         self.mpesa_mode.setCurrentIndex(0)  # STK not available — always manual
+        if hasattr(self, 'daraja_gateway_url'):
+            self.daraja_gateway_url.setText(cfg.get('daraja_gateway_url', ''))
+            self._refresh_daraja_readiness()
         self.auto_report_daily.setChecked(cfg.get('auto_report_daily', '1') == '1')
         self.auto_report_weekly.setChecked(cfg.get('auto_report_weekly', '0') == '1')
         self.auto_db_backup.setChecked(cfg.get('auto_db_backup', '1') == '1')
@@ -921,10 +1138,53 @@ class SettingsTab(QWidget):
             lid = normalize_layout_id(cfg.get('pos_checkout_layout'))
             lidx = self.pos_checkout_layout.findData(lid)
             self.pos_checkout_layout.setCurrentIndex(lidx if lidx >= 0 else 1)
+        if hasattr(self, 'wheel_scroll_interval'):
+            try:
+                interval = int((self.api.read_wheel_scroll() or {}).get('wheel_scroll_interval') or 3)
+            except Exception:
+                interval = 3
+            self.wheel_scroll_interval.blockSignals(True)
+            self.wheel_scroll_interval.setValue(min(10, max(1, interval)))
+            self.wheel_scroll_interval.blockSignals(False)
+            try:
+                self.wheel_scroll_interval.valueChanged.disconnect(self._save_wheel_interval)
+            except Exception:
+                pass
+            self.wheel_scroll_interval.valueChanged.connect(self._save_wheel_interval)
+        if hasattr(self, 'cv_tile_size'):
+            try:
+                from backend.category_visual_store import load_prefs
+                prefs = load_prefs()
+                self.cv_tile_size.setValue(int(prefs.get('tile_size') or 48))
+                self.cv_corner.setValue(int(prefs.get('corner_radius') or 12))
+                fit = self.cv_fit.findData(prefs.get('image_fit') or 'cover')
+                if fit >= 0:
+                    self.cv_fit.setCurrentIndex(fit)
+                self.cv_show_labels.setChecked(bool(prefs.get('show_labels', True)))
+                self.cv_show_accent.setChecked(bool(prefs.get('show_accent', True)))
+                self.cv_compact.setChecked(bool(prefs.get('compact_mode', False)))
+                self.cv_placeholder.setText(prefs.get('default_placeholder') or 'generic/_placeholder.svg')
+            except Exception:
+                pass
         self._refresh_tg_status()
         self._refresh_report_health()
         self._refresh_cf_status()
         self._refresh_cf_health_panel()
+        try:
+            meta = self.api.get('/api/settings/meta') or {}
+        except Exception:
+            meta = {}
+        if isinstance(meta, dict):
+            try:
+                self._config_version = int(meta.get('config_version') or 0)
+            except (TypeError, ValueError):
+                self._config_version = 0
+        else:
+            meta = {}
+        self._dirty = False
+        self._suspend_dirty = False
+        self._paint_save_status(meta)
+        self._drain_print_commands()
         panel = getattr(self, '_cloud_panel', None)
         if panel is not None:
             try:
@@ -959,8 +1219,10 @@ class SettingsTab(QWidget):
         self._cf_status.setText('⏳ Repairing Cloudflare (DNS/ingress/HTTPS)…')
         self._cf_repair_btn.setEnabled(False)
 
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+
         def _cb(level, msg):
-            QTimer.singleShot(0, lambda l=level, m=msg: self._cf_log_append(l, m))
+            run_on_ui_thread(lambda l=level, m=msg: self._cf_log_append(l, m))
 
         def worker():
             try:
@@ -971,9 +1233,9 @@ class SettingsTab(QWidget):
                 rep = reconcile_cloudflare_state(
                     force_dns=True, verify_https=True, log=log)
                 process_cf_retry_queue(max_items=3)
-                QTimer.singleShot(0, lambda: self._on_cf_repair_done(rep))
+                run_on_ui_thread(lambda: self._on_cf_repair_done(rep))
             except Exception as e:
-                QTimer.singleShot(0, lambda: self._on_cf_repair_done(
+                run_on_ui_thread(lambda: self._on_cf_repair_done(
                     {'ok': False, 'errors': [str(e)], 'active': False}))
 
         threading.Thread(target=worker, daemon=True, name='CF-Repair').start()
@@ -1371,8 +1633,10 @@ class SettingsTab(QWidget):
         self._cf_status.setText('⏳ Setting up Cloudflare tunnel…')
         self._cf_log.clear()
 
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+
         def _cb(level, msg):
-            QTimer.singleShot(0, lambda l=level, m=msg: self._cf_log_append(l, m))
+            run_on_ui_thread(lambda l=level, m=msg: self._cf_log_append(l, m))
 
         def worker():
             try:
@@ -1381,9 +1645,9 @@ class SettingsTab(QWidget):
                     shop, subdomain=sub, log_callback=_cb,
                     force_relogin=force_relogin,
                 ).run()
-                QTimer.singleShot(0, lambda: self._on_cf_setup_done(result))
+                run_on_ui_thread(lambda: self._on_cf_setup_done(result))
             except Exception as e:
-                QTimer.singleShot(0, lambda: self._on_cf_setup_done({
+                run_on_ui_thread(lambda: self._on_cf_setup_done({
                     'ok': False, 'errors': [str(e)], 'log_path': '',
                 }))
 
@@ -1428,16 +1692,18 @@ class SettingsTab(QWidget):
         self._cf_status.setText('⏳ Running diagnostics…')
         self._cf_test_btn.setEnabled(False)
 
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+
         def _cb(level, msg):
-            QTimer.singleShot(0, lambda l=level, m=msg: self._cf_log_append(l, m))
+            run_on_ui_thread(lambda l=level, m=msg: self._cf_log_append(l, m))
 
         def worker():
             try:
                 from backend.cloudflare_setup import run_diagnostics
                 rep = run_diagnostics(_cb)
-                QTimer.singleShot(0, lambda: self._on_cf_test_done(rep))
+                run_on_ui_thread(lambda: self._on_cf_test_done(rep))
             except Exception as e:
-                QTimer.singleShot(0, lambda: self._on_cf_test_done(
+                run_on_ui_thread(lambda: self._on_cf_test_done(
                     {'ok': False, 'checks': [], 'error': str(e)}))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1459,6 +1725,36 @@ class SettingsTab(QWidget):
 
     # ── Save ──────────────────────────────────────────────────────────────────
 
+    def _refresh_daraja_readiness(self):
+        url = self.daraja_gateway_url.text().strip() if hasattr(self, 'daraja_gateway_url') else ''
+        lines = [
+            'Manual M-Pesa stays available. It is not checked with Safaricom.',
+            'Phone prompt calls Safaricom only after an admin saves a Daraja profile on this till.',
+            'Production stays locked until go-live is confirmed.',
+            'Consumer secrets and the passkey are not shown again after they are saved.',
+            'A saved URL or a health check is not a payment.',
+        ]
+        head = 'Gateway URL: configuration incomplete.' if not url else 'Gateway URL: saved. Not verified.'
+        self.daraja_status.setText(head + '\n' + '\n'.join(lines))
+
+    def _test_daraja_gateway(self):
+        from urllib.parse import urlparse
+        from urllib.request import urlopen
+        url = self.daraja_gateway_url.text().strip().rstrip('/')
+        parsed = urlparse(url)
+        host = (parsed.hostname or '').lower()
+        if parsed.scheme not in ('http', 'https') or not host or 'safaricom' in host:
+            self.daraja_status.setText(
+                'Enter the lab gateway URL. The till must not call Safaricom directly.')
+            return
+        try:
+            with urlopen(url + '/api/v1/health', timeout=3) as response:
+                code = getattr(response, 'status', 0)
+            self.daraja_status.setText(
+                f'Gateway health HTTP {code}. Checkout is still manual. Payment is not confirmed.')
+        except Exception as exc:
+            self.daraja_status.setText(f'Gateway unavailable: {exc.__class__.__name__}')
+
     def _common_payload(self):
         payload = {
             'shop_name':           self.shop_name.text().strip(),
@@ -1469,12 +1765,25 @@ class SettingsTab(QWidget):
             'receipt_footer':      self.receipt_footer.text().strip(),
             'auto_print':          '1' if self.auto_print.isChecked() else '0',
             'printer_port':        self.printer_port.text().strip(),
+            'printer_name':        self.printer_name.text().strip(),
+            'printer_connection':  self.printer_connection.currentData() or 'USB',
+            'printer_host':        self.printer_host.text().strip(),
+            'paper_size':          self.paper_size.currentData() or '80',
+            'printer_language':    self.printer_language.currentData() or 'escpos',
+            'document_policy':     self.document_policy.currentData() or 'C',
+            'print_customer_copy': '1' if self.print_customer_copy.isChecked() else '0',
+            'print_duplicate_copy': '1' if self.print_duplicate_copy.isChecked() else '0',
+            'show_document_preview': '1' if self.show_document_preview.isChecked() else '0',
+            'allow_cashier_doc_override': '1' if self.allow_cashier_doc_override.isChecked() else '0',
+            'allow_reprint':       '1',
             # sync_interval / STK / post-finalize refund are not wired — persist safe defaults only.
             'sync_interval':       '30',
             'mpesa_mode':          'manual',
             'mpesa_till':          self.mpesa_till.text().strip(),
             'mpesa_paybill':       self.mpesa_paybill.text().strip(),
             'mpesa_business_name': self.mpesa_business.text().strip(),
+            'daraja_gateway_url':  self.daraja_gateway_url.text().strip(),
+            'daraja_environment':  'sandbox',
             'auto_report_daily':   '1' if self.auto_report_daily.isChecked() else '0',
             'auto_report_weekly':  '1' if self.auto_report_weekly.isChecked() else '0',
             'auto_db_backup':      '1' if self.auto_db_backup.isChecked() else '0',
@@ -1570,16 +1879,48 @@ class SettingsTab(QWidget):
             self, 'Finance',
             'Open Finance from the sidebar to view Overview, Money, and reports.')
 
+    def _save_wheel_interval(self, value):
+        if getattr(self, '_suspend_dirty', False):
+            return
+        saved = self.api.save_wheel_scroll(value)
+        if not saved.get('success'):
+            return
+        try:
+            from desktop.utils.wheel_scroll import set_wheel_scroll_interval
+            set_wheel_scroll_interval(saved.get('wheel_scroll_interval') or value)
+        except Exception:
+            pass
+
     def _save(self):
         if not self.shop_name.text().strip():
             QMessageBox.warning(self, 'Required', 'Shop name is required.'); return
-        res = self.api.update_settings(self._common_payload())
+        payload = self._common_payload()
+        payload['config_version'] = getattr(self, '_config_version', 0)
+        payload['source'] = 'desktop'
+        res = self.api.update_settings(payload)
+        if res and res.get('conflict'):
+            QMessageBox.warning(
+                self, 'Settings changed elsewhere',
+                res.get('error') or 'Reload settings before saving again. Your entries are still on this form.')
+            return
         if res and res.get('success'):
+            try:
+                self._config_version = int(res.get('config_version') or self._config_version)
+            except (TypeError, ValueError):
+                pass
+            self._suspend_dirty = True
             self._save_web_remote_config()
             self._save_category_visual_prefs()
             self._save_audio_settings()
             self._refresh_cf_status()
             self._apply_checkout_layout_live()
+            self._suspend_dirty = False
+            self._dirty = False
+            self._paint_save_status({
+                'config_version': self._config_version,
+                'updated_at': 'just now',
+                'updated_by': (self.user.get('user') or {}).get('username') or '',
+            })
             try:
                 from desktop.utils.audio_manager import play as _audio_play
                 _audio_play('save')
@@ -1592,7 +1933,9 @@ class SettingsTab(QWidget):
                 _audio_play('error')
             except Exception:
                 pass
-            QMessageBox.critical(self, 'Error', 'Failed to save settings.')
+            QMessageBox.critical(
+                self, 'Error',
+                (res or {}).get('error') or 'Failed to save settings. Your entries are still on this form.')
 
     def _apply_checkout_layout_live(self):
         """Push Checkout Layout to Sales tab immediately (no restart)."""
@@ -1640,8 +1983,8 @@ class SettingsTab(QWidget):
 
     def _save_category_visual_prefs(self):
         try:
-            from desktop.utils.category_visuals import save_visual_prefs
-            save_visual_prefs({
+            from backend.category_visual_store import save_prefs
+            save_prefs({
                 'tile_size': int(self.cv_tile_size.value()),
                 'corner_radius': int(self.cv_corner.value()),
                 'image_fit': self.cv_fit.currentData() or 'cover',
@@ -1668,12 +2011,38 @@ class SettingsTab(QWidget):
 
     # ── Actions ───────────────────────────────────────────────────────────────
 
+    def _drain_print_commands(self):
+        """Run a dashboard test-page request on this till. Do not claim the paper printed."""
+        claim = getattr(self.api, 'claim_print_test', None)
+        finish = getattr(self.api, 'finish_print_test', None)
+        if claim is None or finish is None:
+            return
+        try:
+            job = claim()
+        except Exception:
+            return
+        if not job:
+            return
+        try:
+            from printing.printer_engine import print_document_bytes, text_to_escpos
+            cfg = self.api.get_settings() or {}
+            sample = "MBT POS\nTEST PRINT\nThis page does not create a sale."
+            outcome = print_document_bytes(cfg, text_to_escpos(sample, "TEST"), label="TEST", text=sample)
+            finish(job.get('id'), outcome.get('status') or 'failed', outcome.get('message') or '')
+        except Exception:
+            try:
+                finish(job.get('id'), 'failed', 'The till could not queue the test page.')
+            except Exception:
+                pass
+
     def _test_print(self):
         try:
             sys.path.insert(0, _PR)
-            from printing.printer_engine import PrinterManager
-            PrinterManager(lambda: self.api.get_settings() or {}).test_print()
-            QMessageBox.information(self, 'Test', 'Test page queued.')
+            from printing.printer_engine import print_document_bytes, text_to_escpos
+            cfg = self.api.get_settings() or {}
+            sample = "MBT POS\nTEST PRINT\nThis page does not create a sale."
+            outcome = print_document_bytes(cfg, text_to_escpos(sample, "TEST"), label="TEST", text=sample)
+            QMessageBox.information(self, 'Test', outcome.get('message') or 'Test page was not sent.')
         except Exception as e:
             QMessageBox.critical(self, 'Error', str(e))
 
@@ -1693,7 +2062,8 @@ class SettingsTab(QWidget):
                     QMessageBox.information(self, 'Report Sent', msg)
                 else:
                     QMessageBox.warning(self, 'Report', msg)
-            QTimer.singleShot(0, _ui)
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+            run_on_ui_thread(_ui)
         threading.Thread(target=_run, daemon=True).start()
 
     def _send_backup_now(self):
@@ -1709,7 +2079,8 @@ class SettingsTab(QWidget):
                     QMessageBox.information(self, 'Backup Sent', msg)
                 else:
                     QMessageBox.warning(self, 'Backup', msg)
-            QTimer.singleShot(0, _ui)
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+            run_on_ui_thread(_ui)
 
         send_db_backup_now(self.config_getter, api=self.api, on_done=on_done, reason='manual')
 

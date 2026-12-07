@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QStringListModel
+from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QStringListModel, QEvent, QDateTime
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QComboBox, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QAbstractItemView, QFrame, QPushButton,
-    QDialog, QDialogButtonBox, QSizePolicy, QMessageBox, QApplication,
+    QDialog, QDialogButtonBox, QSizePolicy, QApplication,
     QStyledItemDelegate,
 )
 
@@ -22,6 +22,15 @@ from desktop.utils.theme import apply_themed_dialog,  C, RADIUS, TOUCH_MIN, qss_
 
 CONTROL_HEIGHT = max(40, TOUCH_MIN - 4)
 OTHER_TOKEN = 'Other'
+
+
+def search_click_lists_everything(query: str, labels) -> bool:
+    """Clicking a search field browses every choice when it is empty or already
+    holds one chosen row. A half-typed query stays filtered."""
+    text = (query or '').strip()
+    if not text:
+        return True
+    return any((label or '').strip() == text for label in labels)
 
 
 def _popup_view_qss() -> str:
@@ -43,8 +52,349 @@ def _popup_view_qss() -> str:
     )
 
 
+_COMBO_POPUP_INSTALLED = False
+
+
+def install_combo_popup_fix() -> None:
+    """Replace combo and menu popups with readable button lists.
+
+    The global stylesheet sets ``QWidget { background: transparent }``. On the
+    Windows till, style-drawn combo rows and menu items do not paint. Button
+    text does. ``pressed`` is used because a Qt.Popup closes before ``clicked``.
+    """
+    global _COMBO_POPUP_INSTALLED
+    if _COMBO_POPUP_INSTALLED:
+        return
+    _COMBO_POPUP_INSTALLED = True
+    from PyQt5.QtCore import QEvent, QObject, QPoint, QTimer
+    from PyQt5.QtWidgets import (
+        QApplication, QFrame, QLabel, QMenu, QPushButton, QScrollArea,
+        QVBoxLayout, QWidget,
+    )
+
+    original_show = QComboBox.showPopup
+    original_hide = QComboBox.hidePopup
+    original_menu_popup = QMenu.popup
+    original_menu_exec = QMenu.exec_
+
+    def _hide_popup(self):
+        picked = getattr(self, "_mbt_picked_index", None)
+        self._mbt_picked_index = None
+        panel = getattr(self, "_mbt_row_popup", None)
+        self._mbt_row_popup = None
+        if panel is not None:
+            panel.close()
+        result = original_hide(self)
+        # The native hide puts the previous row back. Put the clicked row
+        # back afterwards, or a chosen reason never reaches OK.
+        if isinstance(picked, int) and 0 <= picked < self.count():
+            self.setCurrentIndex(picked)
+            def _keep(index=picked, combo=self):
+                try:
+                    if 0 <= index < combo.count() and combo.currentIndex() != index:
+                        combo.setCurrentIndex(index)
+                except Exception:
+                    pass
+            QTimer.singleShot(0, _keep)
+        return result
+
+    def _show_popup(self):
+        try:
+            old = getattr(self, "_mbt_row_popup", None)
+            if old is not None:
+                old.close()
+            popup = QFrame(None, Qt.Popup | Qt.FramelessWindowHint)
+            popup.setObjectName("mbtRowPopup")
+            popup.setAttribute(Qt.WA_StyledBackground, True)
+            popup.setStyleSheet(
+                "QFrame#mbtRowPopup{background-color:#F7F9FC;border:1px solid #C5D0DE;}"
+                "QScrollArea{background-color:#F7F9FC;border:none;}"
+                "QWidget#mbtRowHost{background-color:#F7F9FC;}"
+            )
+            outer = QVBoxLayout(popup)
+            outer.setContentsMargins(0, 0, 0, 0)
+            scroll = QScrollArea(popup)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            host = QWidget()
+            host.setObjectName("mbtRowHost")
+            lay = QVBoxLayout(host)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(0)
+            count = int(self.count() or 0)
+            current = self.currentIndex()
+            buttons = []
+            if count <= 0:
+                empty = QLabel("No options", host)
+                empty.setStyleSheet(
+                    "color:#6B7280;background-color:#F7F9FC;padding:8px 12px;"
+                )
+                lay.addWidget(empty)
+                shown = 1
+            else:
+                shown = min(count, 12)
+                for i in range(count):
+                    text = self.itemText(i) or "(blank)"
+                    enabled = True
+                    try:
+                        item = self.model().item(i)
+                        if item is not None:
+                            enabled = bool(item.isEnabled())
+                    except Exception:
+                        enabled = True
+                    btn = QPushButton(text, host)
+                    btn.setEnabled(enabled)
+                    bg = "#D6E4F5" if i == current else "#F7F9FC"
+                    fg = "#121820" if enabled else "#6B7280"
+                    btn.setStyleSheet(
+                        "QPushButton{background-color:%s;color:%s;border:none;"
+                        "text-align:left;padding:6px 12px;min-height:28px;font-size:13px;}"
+                        "QPushButton:hover{background-color:#E7EEF6;color:#121820;}"
+                        "QPushButton:disabled{color:#6B7280;background-color:#F7F9FC;}"
+                        % (bg, fg)
+                    )
+
+                    def _pick(idx=i, box=self, panel=popup):
+                        try:
+                            item = box.model().item(idx)
+                            allowed = item is None or item.isEnabled()
+                        except Exception:
+                            allowed = True
+                        if allowed:
+                            box._mbt_picked_index = idx
+                            box.setCurrentIndex(idx)
+                        panel.close()
+                        box.hidePopup()
+
+                    btn.pressed.connect(_pick)
+                    lay.addWidget(btn)
+                    buttons.append(btn)
+            scroll.setWidget(host)
+            outer.addWidget(scroll)
+            width = max(int(self.width()), 220)
+            height = min(320, shown * 34 + 8)
+            popup.resize(width, height)
+            origin = self.mapToGlobal(QPoint(0, self.height()))
+            screen = QApplication.desktop().availableGeometry(self)
+            x, y = origin.x(), origin.y()
+            if y + height > screen.bottom() - 8:
+                y = max(screen.top() + 8, origin.y() - self.height() - height)
+            if x + width > screen.right() - 8:
+                x = max(screen.left() + 8, screen.right() - width - 8)
+            popup.move(x, y)
+            self._mbt_row_popup = popup
+            popup._mbt_btns = buttons
+            popup._mbt_pos = current if 0 <= current < len(buttons) else 0
+
+            def _paint_row(active):
+                for n, b in enumerate(buttons):
+                    on = n == active and b.isEnabled()
+                    b.setStyleSheet(
+                        "QPushButton{background-color:%s;color:%s;border:none;"
+                        "text-align:left;padding:6px 12px;min-height:28px;font-size:13px;}"
+                        "QPushButton:hover{background-color:#E7EEF6;color:#121820;}"
+                        "QPushButton:disabled{color:#6B7280;background-color:#F7F9FC;}"
+                        % (
+                            "#D6E4F5" if on else "#F7F9FC",
+                            "#121820" if b.isEnabled() else "#6B7280",
+                        )
+                    )
+
+            class _RowKeys(QObject):
+                def eventFilter(_s, obj, event):
+                    if event.type() != QEvent.KeyPress or not buttons:
+                        return False
+                    key = event.key()
+                    if key == Qt.Key_Escape:
+                        popup.close()
+                        self.hidePopup()
+                        return True
+                    if key in (Qt.Key_Down, Qt.Key_Up):
+                        step = 1 if key == Qt.Key_Down else -1
+                        i = popup._mbt_pos
+                        for _n in range(len(buttons)):
+                            i = (i + step) % len(buttons)
+                            if buttons[i].isEnabled():
+                                break
+                        popup._mbt_pos = i
+                        _paint_row(i)
+                        return True
+                    if key in (Qt.Key_Return, Qt.Key_Enter):
+                        buttons[popup._mbt_pos].pressed.emit()
+                        return True
+                    return False
+
+            popup._mbt_keys = _RowKeys(popup)
+            popup.installEventFilter(popup._mbt_keys)
+            popup.setFocusPolicy(Qt.StrongFocus)
+            popup.show()
+            popup.raise_()
+            QTimer.singleShot(0, popup.setFocus)
+            return None
+        except Exception:
+            return original_show(self)
+
+    def _action_panel(menu, global_pos, result=None):
+        bg = C.get("card") or "#121C30"
+        fg = C.get("text") or "#F5F7FA"
+        hover = C.get("hover") or "#162A44"
+        border = C.get("border2") or C.get("border") or "#18283E"
+        gold = C.get("gold") or "#F2A800"
+        popup = QFrame(None, Qt.Popup | Qt.FramelessWindowHint)
+        popup.setObjectName("mbtMenuPopup")
+        popup.setAttribute(Qt.WA_StyledBackground, True)
+        popup.setStyleSheet(
+            f"QFrame#mbtMenuPopup{{background-color:{bg};border:1px solid {border};border-radius:8px;}}"
+            f"QWidget#mbtMenuHost{{background-color:{bg};}}"
+            f"QScrollArea{{background-color:{bg};border:none;}}"
+        )
+        outer = QVBoxLayout(popup)
+        outer.setContentsMargins(4, 4, 4, 4)
+        scroll = QScrollArea(popup)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        host = QWidget()
+        host.setObjectName("mbtMenuHost")
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        shown = 0
+        for act in menu.actions():
+            if act.isSeparator():
+                continue
+            label = (act.text() or "").replace("&", "") or "(item)"
+            btn = QPushButton(label, host)
+            btn.setEnabled(act.isEnabled())
+            btn.setStyleSheet(
+                f"QPushButton{{background-color:{bg};color:{fg};border:none;"
+                f"text-align:left;padding:8px 14px;min-height:32px;font-size:13px;font-weight:600;}}"
+                f"QPushButton:hover{{background-color:{hover};color:{gold};}}"
+                f"QPushButton:disabled{{color:{C.get('muted') or '#8B9BB0'};background-color:{bg};}}"
+            )
+
+            def _fire(a=act, panel=popup, parent_menu=menu):
+                if result is not None:
+                    result["action"] = a
+                panel.close()
+                try:
+                    parent_menu.close()
+                except Exception:
+                    pass
+                loop = None if result is None else result.get("loop")
+                if loop is not None:
+                    loop.quit()
+                sub = a.menu()
+                if sub is not None:
+                    _action_panel(sub, panel.pos())
+                    return
+                a.trigger()
+
+            btn.pressed.connect(_fire)
+            lay.addWidget(btn)
+            shown += 1
+        if shown == 0:
+            return None
+        scroll.setWidget(host)
+        outer.addWidget(scroll)
+        popup.resize(260, min(320, shown * 34 + 8))
+        popup.move(global_pos)
+
+        def _closed(event, panel=popup):
+            QFrame.closeEvent(panel, event)
+            loop = None if result is None else result.get("loop")
+            if loop is not None:
+                loop.quit()
+
+        popup.closeEvent = _closed
+        popup.show()
+        popup.raise_()
+        return popup
+
+    def _menu_popup(self, pos, action=None):
+        try:
+            return _action_panel(self, pos)
+        except Exception:
+            return original_menu_popup(self, pos)
+
+    def _menu_exec(self, *args, **kwargs):
+        try:
+            from PyQt5.QtCore import QEventLoop
+            pos = args[0] if args and hasattr(args[0], "x") else QPoint(0, 0)
+            result = {"action": None, "loop": QEventLoop()}
+            panel = _action_panel(self, pos, result)
+            if panel is None:
+                return None
+            result["loop"].exec_()
+            return result["action"]
+        except Exception:
+            return original_menu_exec(self, *args, **kwargs)
+
+    QComboBox.showPopup = _show_popup
+    QComboBox.hidePopup = _hide_popup
+    QMenu.popup = _menu_popup
+    QMenu.exec_ = _menu_exec
+
+
+# Dark item backgrounds do not paint glyphs while the global sheet sets
+# QWidget { background: transparent }. An opaque light list is what shows the rows.
+_POPUP_BG = "#F7F9FC"
+_POPUP_FG = "#121820"
+_POPUP_SEL = "#D6E4F5"
+_POPUP_HOVER = "#E7EEF6"
+_POPUP_BORDER = "#C5D0DE"
+_POPUP_MUTED = "#6B7280"
+
+
+def _combo_popup_qss() -> str:
+    return (
+        f"QAbstractItemView{{background-color:{_POPUP_BG};color:{_POPUP_FG};"
+        f"border:1px solid {_POPUP_BORDER};outline:0;"
+        f"selection-background-color:{_POPUP_SEL};selection-color:{_POPUP_FG};}}"
+        f"QAbstractItemView::item{{background-color:{_POPUP_BG};color:{_POPUP_FG};"
+        f"min-height:28px;padding:4px 10px;}}"
+        f"QAbstractItemView::item:selected{{background-color:{_POPUP_SEL};color:{_POPUP_FG};}}"
+        f"QAbstractItemView::item:hover{{background-color:{_POPUP_HOVER};color:{_POPUP_FG};}}"
+        f"QAbstractItemView::item:disabled{{color:{_POPUP_MUTED};background-color:{_POPUP_BG};}}"
+    )
+
+
+def _prepare_combo_popup(combo: QComboBox) -> None:
+    view = combo.view()
+    if view is None:
+        return
+    if combo.maxVisibleItems() > 16:
+        combo.setMaxVisibleItems(12)
+    view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    view.setStyleSheet(_combo_popup_qss())
+    viewport = view.viewport()
+    if viewport is not None:
+        viewport.setStyleSheet(
+            f"background-color:{_POPUP_BG};color:{_POPUP_FG};")
+
+
+def _finish_combo_popup(combo: QComboBox) -> None:
+    """Size the open list to its rows and keep the opaque paint."""
+    _prepare_combo_popup(combo)
+    view = combo.view()
+    if view is None:
+        return
+    try:
+        from desktop.utils.pos_light_theme import _fit_combo_popup
+        _fit_combo_popup(
+            combo, bg=_POPUP_BG, fg=_POPUP_FG,
+            border=_POPUP_BORDER, max_items=12)
+    except Exception:
+        count = max(1, min(int(combo.count() or 1), 12))
+        height = min(280, count * 32 + 8)
+        view.setMaximumHeight(height)
+    # _fit replaces the view sheet; put the opaque viewport back afterwards.
+    _prepare_combo_popup(combo)
+
+
 def _style_combo_popup(combo: QComboBox) -> None:
     """Force popup palette + QSS so dark mode never shows empty white sheets."""
+    install_combo_popup_fix()
     view = combo.view()
     if view is None:
         return
@@ -77,15 +427,17 @@ def _style_combo_popup(combo: QComboBox) -> None:
         pass
 
 
-def _select_qss(object_name: str = 'mbtSelect') -> str:
+def _select_qss(object_name: str = 'mbtSelect', editable: bool = False) -> str:
     r = RADIUS['md']
     bg = C['card']
     fg = C['text']
+    # Padding on an editable combo pushes its text box to a zero-size gap.
+    pad = '0px 4px' if editable else '4px 36px 4px 14px'
     return (
         f"QComboBox#{object_name}{{"
         f"background:{C['input']};color:{fg};"
         f"border:1px solid {C['border']};border-radius:{r}px;"
-        f"padding:4px 12px;font-size:13px;font-weight:600;"
+        f"padding:{pad};font-size:13px;font-weight:600;"
         f"min-height:{CONTROL_HEIGHT - 8}px;}}"
         f"QComboBox#{object_name}:hover{{border-color:{C['border2']};"
         f"background:{C['hover']};}}"
@@ -98,6 +450,13 @@ def _select_qss(object_name: str = 'mbtSelect') -> str:
         f"border-right:5px solid transparent;"
         f"border-top:6px solid {C['muted']};width:0;height:0;"
         f"margin-right:10px;}}"
+        # Style the editor here. A separate stylesheet on the line edit
+        # collapses an editable combo to an empty gap.
+        f"QComboBox#{object_name} QLineEdit{{"
+        f"background:{C['input']};color:{fg};border:none;"
+        f"padding:0 8px;font-size:13px;font-weight:600;"
+        f"selection-background-color:{qss_alpha(C['gold'], 0.28)};"
+        f"selection-color:{fg};}}"
         # No border-radius on popup — avoids black corner triangles / empty white sheet
         f"QComboBox#{object_name} QAbstractItemView{{"
         f"background:{bg};color:{fg};"
@@ -279,27 +638,35 @@ class Select(QComboBox):
 
     def showPopup(self):
         self.refresh_theme()
-        _style_combo_popup(self)
         super().showPopup()
-        # Fit outer QComboBoxPrivateContainer — kills tall white sheet
-        try:
-            from desktop.utils.pos_light_theme import _fit_combo_popup
-            bg, fg, bd = C['card'], C['text'], C['border']
-            _fit_combo_popup(self, bg=bg, fg=fg, border=bd, max_items=14)
-            QTimer.singleShot(
-                0, lambda: _fit_combo_popup(
-                    self, bg=C['card'], fg=C['text'], border=C['border'],
-                    max_items=14))
-        except Exception:
-            pass
 
     def refresh_theme(self):
-        self.setStyleSheet(_select_qss(self.objectName() or 'mbtSelect'))
+        self.setStyleSheet(_select_qss(
+            self.objectName() or 'mbtSelect', editable=self._searchable))
         _style_combo_popup(self)
         if self._searchable and self.lineEdit():
-            self.lineEdit().setStyleSheet(
-                f"QLineEdit{{background:transparent;color:{C['text']};"
-                f"border:none;padding:0;font-size:13px;font-weight:600;}}")
+            from PyQt5.QtGui import QColor, QPalette
+            editor = self.lineEdit()
+            palette = editor.palette()
+            palette.setColor(QPalette.Text, QColor(C['text']))
+            palette.setColor(QPalette.Base, QColor(C['input']))
+            palette.setColor(QPalette.PlaceholderText, QColor(C.get('muted', '#94A3B8')))
+            editor.setPalette(palette)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_editor()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_editor()
+
+    def _fit_editor(self):
+        """Keep the text box inside the painted field. Styled padding hides it."""
+        editor = self.lineEdit() if self._searchable else None
+        if editor is None or self.width() < 48 or self.height() < 24:
+            return
+        editor.setGeometry(8, 4, max(24, self.width() - 40), max(20, self.height() - 8))
 
 
 class SearchableSelect(Select):
@@ -311,16 +678,84 @@ class SearchableSelect(Select):
             parent, items=items, placeholder=placeholder,
             clearable=clearable, searchable=True, height=height,
             object_name='mbtSearchSelect')
+        self.setMinimumWidth(180)
         self._all_items: List[Tuple[str, object]] = []
         self._filtered_prev = None
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(80)
         self._filter_timer.timeout.connect(self._apply_filter)
+        # The stock completer pops a second list and, once a row is chosen,
+        # that list contains only the chosen text. Filtering lives in
+        # _apply_filter. A click opens the real list instead.
+        self.setCompleter(None)
+        self._suppress_browse_until = 0
         if self.lineEdit():
             self.lineEdit().textEdited.connect(self._on_edit)
+            self.lineEdit().installEventFilter(self)
         if items is not None:
             self.set_items(items)
+
+    def eventFilter(self, obj, event):
+        if (obj is self.lineEdit() and event.type() == QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton):
+            if self._popup_open():
+                self.hidePopup()
+                return True
+            QTimer.singleShot(0, self._browse_from_click)
+        return super().eventFilter(obj, event)
+
+    def _popup_open(self) -> bool:
+        panel = getattr(self, '_mbt_row_popup', None)
+        if panel is None:
+            return False
+        try:
+            return bool(panel.isVisible())
+        except RuntimeError:
+            return False
+
+    def _browse_from_click(self):
+        if QDateTime.currentMSecsSinceEpoch() < self._suppress_browse_until:
+            return
+        editor = self.lineEdit()
+        if (self._popup_open() or not self.isVisible()
+                or editor is None or not editor.hasFocus()):
+            return
+        self.showPopup()
+
+    def hidePopup(self):
+        # A click that dismisses the list must not immediately open it again.
+        self._suppress_browse_until = QDateTime.currentMSecsSinceEpoch() + 200
+        super().hidePopup()
+
+    def showPopup(self):
+        self._expand_chosen_row()
+        super().showPopup()
+
+    def _expand_chosen_row(self):
+        editor = self.lineEdit()
+        typed = editor.text() if editor is not None else ''
+        labels = [label for label, _data in self._all_items]
+        if not search_click_lists_everything(typed, labels):
+            return
+        if labels == self._current_labels():
+            return
+        chosen = None
+        for label, data in self._all_items:
+            if label.strip() == typed.strip():
+                chosen = data
+                break
+        self.blockSignals(True)
+        self.clear()
+        for label, data in self._all_items:
+            self.addItem(label, data)
+        if chosen is not None:
+            self.set_value(chosen)
+        else:
+            self.setCurrentIndex(-1)
+        self.blockSignals(False)
+        if editor is not None and typed and editor.text() != typed:
+            editor.setText(typed)
 
     def set_items(self, items: Iterable, *, data_from_item: bool = False,
                   keep_selection: bool = False):
@@ -648,7 +1083,7 @@ class ReasonSelect(QWidget):
 
 
 class ReasonDialog(QDialog):
-    """Modal: title + ReasonSelect + optional notes. Returns reason string."""
+    """Modal reason list. A click on a row is the reason; it does not depend on the combo popup."""
 
     def __init__(self, parent=None, *, title: str = 'Reason',
                  prompt: str = '', reasons: Sequence[str] = (),
@@ -657,18 +1092,46 @@ class ReasonDialog(QDialog):
         self.setWindowTitle(title)
         self.setMinimumWidth(420)
         self._require = require_reason
+        self._other = OTHER_TOKEN
+        self._picked = ''
+        self._buttons: list[QPushButton] = []
         apply_themed_dialog(self)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(12)
+        lay.setSpacing(8)
         if prompt:
             lbl = QLabel(prompt)
             lbl.setWordWrap(True)
             lbl.setStyleSheet(
                 f"color:{C['text2']};font-size:13px;background:transparent;")
             lay.addWidget(lbl)
-        self._reason = ReasonSelect(self, reasons=reasons)
-        lay.addWidget(self._reason)
+        # Buttons, not a combo. The till popup was closing before the clicked
+        # reason was stored, so OK had nothing to accept.
+        for item in reasons or ():
+            text = str(item or '').strip()
+            if not text:
+                continue
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setMinimumHeight(CONTROL_HEIGHT)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(self._pick_slot(text))
+            lay.addWidget(btn)
+            self._buttons.append(btn)
+        self._paint_reasons()
+        self._specify_label = QLabel('Write the reason')
+        self._specify_label.setStyleSheet(
+            f"color:{C['text']};font-size:13px;font-weight:700;background:transparent;")
+        self._specify_label.hide()
+        lay.addWidget(self._specify_label)
+        self._specify = QLineEdit()
+        self._specify.setObjectName('mbtBackdateOther')
+        self._specify.setPlaceholderText('What happened')
+        self._specify.setMinimumHeight(CONTROL_HEIGHT)
+        self._specify.setStyleSheet(_line_qss('mbtBackdateOther'))
+        self._specify.hide()
+        self._specify.textChanged.connect(lambda _text: self._error.setText(''))
+        lay.addWidget(self._specify)
         notes_lbl = QLabel('Notes (optional)')
         notes_lbl.setStyleSheet(
             f"color:{C['muted']};font-size:12px;background:transparent;")
@@ -679,20 +1142,66 @@ class ReasonDialog(QDialog):
         self._notes.setMinimumHeight(CONTROL_HEIGHT)
         self._notes.setStyleSheet(_line_qss())
         lay.addWidget(self._notes)
+        self._error = QLabel('')
+        self._error.setWordWrap(True)
+        self._error.setStyleSheet(
+            f"color:{C.get('err', '#DC2626')};font-size:13px;font-weight:600;background:transparent;")
+        lay.addWidget(self._error)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
-        self._reason.refresh_theme()
+
+    def _paint_reasons(self):
+        for btn in self._buttons:
+            on = btn.text() == self._picked
+            btn.setStyleSheet(
+                "QPushButton{background:%s;color:%s;border:1px solid %s;"
+                "border-radius:8px;text-align:left;padding:8px 12px;font-size:13px;font-weight:600;}"
+                "QPushButton:hover{background:%s;}"
+                % (
+                    C.get('selected', '#E7EEF6') if on else C.get('card', '#F7F9FC'),
+                    C.get('text', '#121820'),
+                    C.get('gold', '#C9A227') if on else C.get('border', '#C5D0DE'),
+                    C.get('hover', '#E7EEF6'),
+                )
+            )
+
+    def _pick_slot(self, label: str):
+        def _clicked(_checked=False):
+            self._on_pick(label)
+        return _clicked
+
+    def _on_pick(self, text: str):
+        chosen = (text or '').strip()
+        self._picked = chosen
+        self._paint_reasons()
+        show_write_in = chosen == self._other
+        self._specify_label.setVisible(show_write_in)
+        self._specify.setVisible(show_write_in)
+        if show_write_in:
+            self._specify.setFocus()
+            self.adjustSize()
+        self._error.setText('')
+
+    def _chosen_reason(self) -> str:
+        label = (self._picked or '').strip()
+        if label == self._other:
+            detail = self._specify.text().strip()
+            return f'{self._other}: {detail}' if detail else self._other
+        return label
 
     def _accept(self):
-        if self._require and not self._reason.is_valid():
-            QMessageBox.warning(self, 'Required', self._reason.validation_error())
+        reason = self._chosen_reason()
+        if self._require and (len(reason) < 3 or reason == self._other):
+            self._error.setText(
+                'Choose a listed reason. If you choose Other, write what happened. Nothing was saved.'
+            )
             return
         self.accept()
 
     def reason(self) -> str:
-        return self._reason.value()
+        return self._chosen_reason()
 
     def notes(self) -> str:
         return self._notes.text().strip()
@@ -746,3 +1255,6 @@ class DatePresetSelect(Select):
     def current_key(self) -> str:
         v = self.current_value()
         return str(v) if v else 'today'
+
+
+install_combo_popup_fix()

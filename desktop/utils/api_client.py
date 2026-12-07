@@ -7,16 +7,97 @@ Eliminates firewall / antivirus blocking completely.
 Works 100% offline by design.
 """
 import os
+import re
 import sys
 import json
 import sqlite3
 import hashlib
+import hmac
 import logging
+import secrets
+import threading
 import jwt
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from runtime_security import get_jwt_secret
+from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger(__name__)
+
+_PIN_FAILS = {}
+_PIN_FAILS_LOCK = threading.Lock()
+_PIN_WINDOW_SECONDS = 600
+_PIN_MAX_FAILURES = 8
+_APPROVAL_CLAIM_SECONDS = 45
+
+
+def _pin_failures_blocked(user_id) -> tuple[bool, int]:
+    """Shared PIN lockout stored in the shop database."""
+    from desktop.utils.account_sessions import pin_blocked
+    return pin_blocked(user_id)
+
+
+def _pin_failure_record(user_id) -> None:
+    from desktop.utils.account_sessions import pin_record
+    pin_record(user_id)
+
+
+def _pin_failures_clear(user_id) -> None:
+    from desktop.utils.account_sessions import pin_clear
+    pin_clear(user_id)
+
+
+def _request_payload_hash(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _ensure_request_receipts(db) -> None:
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS request_receipts (
+            client_token TEXT PRIMARY KEY,
+            operation TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            result_json TEXT NOT NULL
+        )"""
+    )
+
+
+def _read_request_receipt(db, token: str, operation: str, payload: dict):
+    """Inside a write transaction. None means this call has no token."""
+    token = (token or '').strip()
+    if not token:
+        return None
+    _ensure_request_receipts(db)
+    digest = _request_payload_hash({'operation': operation, 'payload': payload})
+    row = db.execute(
+        "SELECT operation, payload_hash, result_json FROM request_receipts "
+        "WHERE client_token=?",
+        (token,),
+    ).fetchone()
+    if not row:
+        return {'new': True, 'hash': digest}
+    if row['operation'] != operation or row['payload_hash'] != digest:
+        return {
+            'error': 'This request token was already used for a different change.',
+            'status': 409,
+        }
+    prior = json.loads(row['result_json'])
+    prior['duplicate'] = True
+    prior['success'] = True
+    return prior
+
+
+def _save_request_receipt(db, token: str, operation: str, digest: str, result: dict) -> None:
+    token = (token or '').strip()
+    if not token or not digest:
+        return
+    _ensure_request_receipts(db)
+    stored = {key: value for key, value in result.items() if key != 'duplicate'}
+    db.execute(
+        "INSERT INTO request_receipts "
+        "(client_token, operation, payload_hash, result_json) VALUES (?,?,?,?)",
+        (token, operation, digest, json.dumps(stored, default=str)),
+    )
 
 from mbt_paths import get_project_root, get_db_path, ensure_data_dirs, configure_sqlite_connection
 
@@ -46,6 +127,22 @@ SECRET_KEY = get_jwt_secret()
 # Failed-login lockout (memory cache + system_settings persistence).
 LOGIN_MAX_FAILED_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 60
+# MBT-032: progressive backoff at the till. The first lock is short; each
+# lock in a row doubles it, up to the cap. A quiet hour or a good sign-in
+# resets the ladder. Wrong AND right passwords are refused while locked so
+# guessing at the till stays bounded.
+LOGIN_LOCKOUT_FIRST_SECONDS = 30
+LOGIN_LOCKOUT_MAX_SECONDS = 15 * 60
+LOGIN_LOCKOUT_RESET_SECONDS = 60 * 60
+# After this many locks in a row the response sets challenge_recommended so a
+# CAPTCHA or manager-PIN step can be added in the login UI later.
+LOGIN_CHALLENGE_AFTER_LOCKS = 2
+
+
+def login_lockout_seconds(lock_count: int) -> int:
+    """Lock length for the n-th lock in a row (1-based), MBT-032."""
+    n = max(1, int(lock_count or 1))
+    return int(min(LOGIN_LOCKOUT_MAX_SECONDS, LOGIN_LOCKOUT_FIRST_SECONDS * (2 ** (n - 1))))
 RECOVERY_LOCKOUT_SECONDS = 15 * 60
 LOGIN_LOCKOUT_SETTING_KEY = 'login_lockout_state'
 _LOGIN_ATTEMPTS: dict[str, dict] = {}
@@ -70,8 +167,13 @@ def _lockout_load_from_db(db) -> dict[str, dict]:
                 continue
             fails = int(v.get('fails') or 0)
             until = float(v.get('locked_until') or 0)
-            if until > now or fails > 0:
-                cleaned[str(k).lower()] = {'fails': fails, 'locked_until': until}
+            locks = int(v.get('locks') or 0)
+            recent_lock = locks > 0 and now - until < LOGIN_LOCKOUT_RESET_SECONDS
+            if until > now or fails > 0 or recent_lock:
+                entry = {'fails': fails, 'locked_until': until}
+                if locks:
+                    entry['locks'] = locks
+                cleaned[str(k).lower()] = entry
         return cleaned
     except Exception:
         return {}
@@ -134,33 +236,73 @@ def _record_recovery_attempt(db, key: str, success: bool) -> None:
 
 
 # ── Password helpers (must match backend/app.py) ────────────────────────────────
+# MBT-012: new hashes are bcrypt (per-record random salt, cost 12). The legacy
+# `hexsalt:sha256` format is still *verified* so existing accounts keep working,
+# and is re-hashed to bcrypt on the next successful login.
+_BCRYPT_PREFIXES = ('$2b$', '$2a$', '$2y$')
+
+
+def _bcrypt_rounds() -> int:
+    """Cost factor. Only a source-tree test run may lower it (see conftest)."""
+    rounds = 12
+    if (not getattr(sys, 'frozen', False)
+            and (os.environ.get('MBT_ENV') or '').strip().lower() not in ('prod', 'production')):
+        try:
+            override = int(os.environ.get('MBT_TEST_BCRYPT_ROUNDS') or 0)
+        except ValueError:
+            override = 0
+        if 4 <= override < rounds:
+            rounds = override
+    return rounds
+
+
+def _bcrypt_input(pw) -> bytes:
+    """bcrypt reads at most 72 bytes; longer secrets are pre-hashed, not truncated."""
+    raw = pw if isinstance(pw, bytes) else str(pw).encode('utf-8')
+    if len(raw) > 72:
+        import base64
+        raw = base64.b64encode(hashlib.sha256(raw).digest())
+    return raw
+
+
+def _is_legacy_pw_hash(stored) -> bool:
+    text = stored.decode() if isinstance(stored, bytes) else str(stored or '')
+    return not text.startswith(_BCRYPT_PREFIXES)
+
+
 def _check_pw(pw: str, stored: str) -> bool:
-    """
-    Detect hash format first, then verify.
-    bcrypt hashes start with $2b$ or $2a$.
-    Our custom format is: hexsalt:sha256hex
-    """
-    if stored.startswith((b'$2b$', b'$2a$', b'$2y$')
-                         if isinstance(stored, bytes)
-                         else ('$2b$', '$2a$', '$2y$')):
+    """Verify a password against a bcrypt or legacy salt:sha256 hash (constant-time)."""
+    stored = stored.decode() if isinstance(stored, bytes) else str(stored or '')
+    if stored.startswith(_BCRYPT_PREFIXES):
         try:
             import bcrypt as _bc
-            return _bc.checkpw(pw.encode(), stored.encode()
-                               if isinstance(stored, str) else stored)
+            return _bc.checkpw(_bcrypt_input(pw), stored.encode())
         except Exception:
             return False
-    # Custom salt:sha256 format
     parts = stored.split(':', 1)
     if len(parts) != 2:
         return False
     salt, hashed = parts
-    return hashlib.sha256((salt + pw).encode()).hexdigest() == hashed
+    actual = hashlib.sha256((salt + str(pw)).encode()).hexdigest()
+    return hmac.compare_digest(actual, hashed)
 
 
 def _hash_pw(pw: str) -> str:
-    """Always use our custom salt:sha256 format for consistency."""
-    salt = os.urandom(16).hex()
-    return salt + ':' + hashlib.sha256((salt + pw).encode()).hexdigest()
+    """bcrypt with a per-record random salt (replaces single-round salted SHA-256)."""
+    import bcrypt as _bc
+    return _bc.hashpw(_bcrypt_input(pw), _bc.gensalt(rounds=_bcrypt_rounds())).decode()
+
+
+def _upgrade_pw_hash_if_legacy(db, user_id, password: str, stored) -> bool:
+    """After a successful login, re-hash a legacy password hash. Never raises."""
+    try:
+        if not _is_legacy_pw_hash(stored):
+            return False
+        db.execute("UPDATE users SET password_hash=? WHERE id=?", (_hash_pw(password), user_id))
+        return True
+    except Exception:
+        logger.warning('password hash upgrade skipped', exc_info=True)
+        return False
 
 
 # ── Database connection ─────────────────────────────────────────────────────────
@@ -172,7 +314,7 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
     global _SCHEMA_READY
     db_path = get_db_path()
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
+    conn = sqlite3.connect(db_path, check_same_thread=False, timeout=3.0)
     conn.row_factory = sqlite3.Row
     configure_sqlite_connection(conn)
     # Always ensure schema exists (safe on existing DBs via CREATE IF NOT EXISTS)
@@ -181,12 +323,58 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
     if ensure_schema and not _SCHEMA_READY:
         _ensure_schema(conn)
         _SCHEMA_READY = True
+        try:
+            from desktop.utils.db_guards import install as _install_db_guards
+            _install_db_guards(conn)
+        except Exception:
+            logger.warning('database guards could not be installed', exc_info=True)
+        try:
+            from desktop.utils.stocktake import repair_uncosted_stocktake_shortages
+            repair_uncosted_stocktake_shortages(conn)
+        except Exception:
+            logger.exception('stocktake cost repair skipped')
+    _ensure_permission_columns(conn)
     return conn
 
 
 def _db_light() -> sqlite3.Connection:
     """Connection for audit/helpers — skip schema bootstrap."""
     return _db(ensure_schema=False)
+
+
+def _scroll_interval(value, strict: bool = False) -> int:
+    """Whole number from 1 to 10. An empty saved value stays at 3."""
+    if value is None or value == '':
+        if strict:
+            raise ValueError('Mouse Wheel Scroll Interval must be a whole number from 1 to 10.')
+        return 3
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError('Mouse Wheel Scroll Interval must be a whole number from 1 to 10.')
+        return 3
+    interval = int(number)
+    if number != interval or interval < 1 or interval > 10:
+        if strict:
+            raise ValueError('Mouse Wheel Scroll Interval must be a whole number from 1 to 10.')
+        return 3
+    return interval
+
+
+def _ensure_permission_columns(conn) -> None:
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    except Exception:
+        return
+    if not cols:
+        return
+    if "permission_grants" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN permission_grants TEXT DEFAULT '[]'")
+    if "permission_denials" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN permission_denials TEXT DEFAULT '[]'")
+    if "wheel_scroll_interval" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN wheel_scroll_interval INTEGER")
 
 
 def _rows(cursor) -> list:
@@ -397,6 +585,12 @@ def _ensure_schema(conn: sqlite3.Connection):
         quantity REAL NOT NULL,
         unit_cost REAL NOT NULL,
         total_cost REAL NOT NULL,
+        selling_price REAL DEFAULT 0,
+        retail_opportunity REAL DEFAULT 0,
+        foregone_profit REAL DEFAULT 0,
+        unit TEXT,
+        stock_before REAL,
+        stock_after REAL,
         FOREIGN KEY(consumption_id) REFERENCES stock_consumptions(id),
         FOREIGN KEY(product_id) REFERENCES products(id)
     );
@@ -475,11 +669,15 @@ def _ensure_schema(conn: sqlite3.Connection):
             defaults = shop_settings_defaults()
         except Exception:
             defaults = {
-                'shop_name': 'My Shop', 'shop_address': '', 'shop_phone': '',
+                'shop_name': '', 'shop_address': '', 'shop_phone': '',
                 'shop_email': '', 'currency_symbol': 'KES', 'tax_rate': '0',
                 'receipt_footer': 'Thank you for shopping with us!',
                 'theme': 'dark', 'sync_interval': '30',
                 'printer_name': '', 'printer_port': 'USB', 'auto_print': '1',
+                'printer_connection': 'USB', 'printer_host': '', 'paper_size': '80',
+                'document_policy': 'C', 'print_customer_copy': '1',
+                'print_duplicate_copy': '0', 'show_document_preview': '0',
+                'allow_cashier_doc_override': '0', 'allow_reprint': '1',
                 'auto_report_daily': '1', 'auto_report_weekly': '0',
                 'auto_report_interval_hours': '4', 'auto_report_weekday': '0',
                 'auto_db_backup': '1', 'auto_db_backup_interval_hours': '24',
@@ -529,6 +727,16 @@ def _ensure_schema(conn: sqlite3.Connection):
         ('after_sale_reset_discounts', '1'),
         ('after_sale_reset_notes', '1'),
         ('pos_checkout_layout', 'product_explorer'),
+        ('wheel_scroll_interval', '3'),
+        ('document_policy', 'C'),
+        ('printer_connection', 'USB'),
+        ('printer_host', ''),
+        ('paper_size', '80'),
+        ('print_customer_copy', '1'),
+        ('print_duplicate_copy', '0'),
+        ('show_document_preview', '0'),
+        ('allow_cashier_doc_override', '0'),
+        ('allow_reprint', '1'),
     ):
         conn.execute("INSERT OR IGNORE INTO system_settings (key,value) VALUES (?,?)", (k, v))
     for k, v in defaults.items():
@@ -549,6 +757,10 @@ def _migrate_columns(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE sales ADD COLUMN mpesa_ref TEXT")
     if 'status' not in cols:
         conn.execute("ALTER TABLE sales ADD COLUMN status TEXT DEFAULT 'completed'")
+    if 'issued_document_kind' not in cols:
+        conn.execute("ALTER TABLE sales ADD COLUMN issued_document_kind TEXT")
+    if 'issued_document_number' not in cols:
+        conn.execute("ALTER TABLE sales ADD COLUMN issued_document_number TEXT")
         conn.execute(
             "UPDATE sales SET status='completed' WHERE status IS NULL OR status=''"
         )
@@ -557,6 +769,9 @@ def _migrate_columns(conn: sqlite3.Connection):
         "UPDATE users SET role='superadmin' WHERE username='admin' AND role='admin'"
     )
     # Admin role must not keep owner-only tabs (security / license)
+    receipts_backfill = conn.execute(
+        "SELECT value FROM system_settings WHERE key='receipts_tab_backfill'"
+    ).fetchone()
     for row in conn.execute(
         "SELECT id, role, tab_permissions FROM users WHERE role IN ('admin','manager','cashier','viewer')"
     ).fetchall():
@@ -565,6 +780,9 @@ def _migrate_columns(conn: sqlite3.Connection):
             import json as _json
             perms = _json.loads(row['tab_permissions'] or '[]')
             fixed = sanitize_tab_permissions(row['role'], perms)
+            # Older tills had no Receipts tab. Add it once. A later removal must stay removed.
+            if not receipts_backfill and 'sales' in fixed and 'receipts' not in fixed:
+                fixed.insert(fixed.index('sales') + 1, 'receipts')
             if fixed != perms:
                 conn.execute(
                     "UPDATE users SET tab_permissions=? WHERE id=?",
@@ -572,14 +790,9 @@ def _migrate_columns(conn: sqlite3.Connection):
                 )
         except Exception:
             pass
-    # Seed default departments for internal stock consumption
-    for dept_name in (
-        'Kitchen', 'Bakery', 'Juice Bar', 'Office',
-        'Workshop', 'Manufacturing', 'Maintenance',
-    ):
+    if not receipts_backfill:
         conn.execute(
-            "INSERT OR IGNORE INTO departments (name, active) VALUES (?, 1)",
-            (dept_name,),
+            "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('receipts_tab_backfill', '1')"
         )
     # Ensure consumption void / taken_by columns on upgrades
     try:
@@ -596,6 +809,17 @@ def _migrate_columns(conn: sqlite3.Connection):
         ):
             if sc_cols and col not in sc_cols:
                 conn.execute(ddl)
+        item_cols = {r[1] for r in conn.execute("PRAGMA table_info(stock_consumption_items)").fetchall()}
+        for col, ddl in (
+            ('selling_price', "ALTER TABLE stock_consumption_items ADD COLUMN selling_price REAL DEFAULT 0"),
+            ('retail_opportunity', "ALTER TABLE stock_consumption_items ADD COLUMN retail_opportunity REAL DEFAULT 0"),
+            ('foregone_profit', "ALTER TABLE stock_consumption_items ADD COLUMN foregone_profit REAL DEFAULT 0"),
+            ('unit', "ALTER TABLE stock_consumption_items ADD COLUMN unit TEXT"),
+            ('stock_before', "ALTER TABLE stock_consumption_items ADD COLUMN stock_before REAL"),
+            ('stock_after', "ALTER TABLE stock_consumption_items ADD COLUMN stock_after REAL"),
+        ):
+            if item_cols and col not in item_cols:
+                conn.execute(ddl)
     except Exception:
         pass
     # Customer type for standardized customer form
@@ -606,23 +830,43 @@ def _migrate_columns(conn: sqlite3.Connection):
                 "ALTER TABLE customers ADD COLUMN customer_type TEXT DEFAULT 'Retail'")
     except Exception:
         pass
-    # Grant Internal Consumption tab to existing inventory-capable staff
+    # Grant Internal Consumption once. A later removal must stay removed.
+    consumption_backfill = conn.execute(
+        "SELECT value FROM system_settings WHERE key='consumption_tab_backfill'"
+    ).fetchone()
+    if not consumption_backfill:
+        for row in conn.execute(
+            "SELECT id, role, tab_permissions FROM users "
+            "WHERE role IN ('superadmin','admin','manager','viewer','cashier')"
+        ).fetchall():
+            try:
+                import json as _json
+                perms = _json.loads(row['tab_permissions'] or '[]')
+                if 'consumption' not in perms and 'inventory' in perms:
+                    i = perms.index('inventory') + 1
+                    perms.insert(i, 'consumption')
+                    conn.execute(
+                        "UPDATE users SET tab_permissions=? WHERE id=?",
+                        (_json.dumps(perms), row['id']),
+                    )
+            except Exception:
+                pass
+        conn.execute(
+            "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('consumption_tab_backfill', '1')"
+        )
+    # Viewers may read inventory and customer debt. Older menus omitted those tabs.
     for row in conn.execute(
-        "SELECT id, role, tab_permissions FROM users "
-        "WHERE role IN ('superadmin','admin','manager')"
+        "SELECT id, tab_permissions FROM users WHERE role='viewer'"
     ).fetchall():
         try:
             import json as _json
             perms = _json.loads(row['tab_permissions'] or '[]')
-            if 'consumption' not in perms and (
-                'inventory' in perms or row['role'] in ('superadmin', 'admin', 'manager')
-            ):
-                # Insert after inventory when present
-                if 'inventory' in perms:
-                    i = perms.index('inventory') + 1
-                    perms.insert(i, 'consumption')
-                else:
-                    perms.append('consumption')
+            changed = False
+            for tab in ('inventory', 'debt'):
+                if tab not in perms:
+                    perms.append(tab)
+                    changed = True
+            if changed:
                 conn.execute(
                     "UPDATE users SET tab_permissions=? WHERE id=?",
                     (_json.dumps(perms), row['id']),
@@ -705,15 +949,16 @@ def _migrate_columns(conn: sqlite3.Connection):
             conn.execute("ALTER TABLE sales ADD COLUMN original_sale_id INTEGER")
         if 'sale_date' not in sales_cols:
             conn.execute("ALTER TABLE sales ADD COLUMN sale_date TEXT")
-            conn.execute(
-                "UPDATE sales SET sale_date=date(created_at) "
-                "WHERE sale_date IS NULL OR sale_date=''"
-            )
-        else:
-            conn.execute(
-                "UPDATE sales SET sale_date=date(created_at) "
-                "WHERE sale_date IS NULL OR sale_date=''"
-            )
+        conn.execute(
+            "UPDATE sales SET sale_date=date(created_at) "
+            "WHERE sale_date IS NULL OR sale_date=''"
+        )
+        if 'client_token' not in sales_cols:
+            conn.execute("ALTER TABLE sales ADD COLUMN client_token TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_token "
+            "ON sales(client_token) WHERE client_token IS NOT NULL AND client_token != ''"
+        )
     except Exception:
         pass
     # Sale-item returned qty tracking (partial returns)
@@ -737,11 +982,90 @@ def _migrate_columns(conn: sqlite3.Connection):
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS stock_receipts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_number TEXT UNIQUE,
+        supplier_id INTEGER,
+        reference_note TEXT,
+        notes TEXT,
+        grand_total REAL DEFAULT 0,
+        user_id INTEGER,
+        username TEXT,
+        client_token TEXT UNIQUE,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS stock_receipt_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_id INTEGER NOT NULL,
+        product_id INTEGER,
+        product_name TEXT,
+        quantity REAL NOT NULL,
+        unit_cost REAL DEFAULT 0,
+        line_total REAL DEFAULT 0,
+        movement_id INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS stock_adjustment_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_number TEXT UNIQUE,
+        product_id INTEGER NOT NULL,
+        product_name TEXT,
+        current_stock REAL,
+        requested_qty REAL NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT DEFAULT 'pending',
+        user_id INTEGER,
+        username TEXT,
+        reviewer_id INTEGER,
+        reviewer_name TEXT,
+        review_note TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        reviewed_at TEXT
+    );
     """)
+    try:
+        receipt_cols = {r[1] for r in conn.execute("PRAGMA table_info(stock_receipts)").fetchall()}
+        if receipt_cols and 'status' not in receipt_cols:
+            conn.execute("ALTER TABLE stock_receipts ADD COLUMN status TEXT DEFAULT 'posted'")
+        if receipt_cols and 'reversed_at' not in receipt_cols:
+            conn.execute("ALTER TABLE stock_receipts ADD COLUMN reversed_at TEXT")
+    except Exception:
+        pass
+    try:
+        from desktop.utils.supplier_payables import ensure_schema as _supplier_schema
+        _supplier_schema(conn)
+    except Exception:
+        logger.exception('supplier payables schema')
+    try:
+        from backend.restock_requests import ensure_schema as _restock_schema
+        _restock_schema(conn)
+    except Exception:
+        logger.exception('restock schema')
     try:
         prod_cols = {r[1] for r in conn.execute("PRAGMA table_info(products)").fetchall()}
         if prod_cols and 'supplier_id' not in prod_cols:
             conn.execute("ALTER TABLE products ADD COLUMN supplier_id INTEGER")
+        if prod_cols and 'image_path' not in prod_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN image_path TEXT")
+        if prod_cols and 'cost_confirmed' not in prod_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN cost_confirmed INTEGER DEFAULT 0")
+        if prod_cols and 'allow_decimal_qty' not in prod_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN allow_decimal_qty INTEGER")
+    except Exception:
+        pass
+    try:
+        supplier_cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
+        if supplier_cols and 'contact_name' not in supplier_cols:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN contact_name TEXT")
+        if supplier_cols and 'tax_pin' not in supplier_cols:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN tax_pin TEXT")
+    except Exception:
+        pass
+    try:
+        line_cols = {r[1] for r in conn.execute("PRAGMA table_info(stock_receipt_lines)").fetchall()}
+        if line_cols and 'rejected_qty' not in line_cols:
+            conn.execute("ALTER TABLE stock_receipt_lines ADD COLUMN rejected_qty REAL DEFAULT 0")
+        if line_cols and 'ordered_qty' not in line_cols:
+            conn.execute("ALTER TABLE stock_receipt_lines ADD COLUMN ordered_qty REAL")
     except Exception:
         pass
     # Cash rounding adjustment ledger (does not inflate product revenue)
@@ -775,6 +1099,17 @@ def _migrate_columns(conn: sqlite3.Connection):
         dp_cols = {r[1] for r in conn.execute("PRAGMA table_info(debt_payments)").fetchall()}
         if 'payment_reference' not in dp_cols:
             conn.execute("ALTER TABLE debt_payments ADD COLUMN payment_reference TEXT")
+        if 'reversed' not in dp_cols:
+            conn.execute("ALTER TABLE debt_payments ADD COLUMN reversed INTEGER DEFAULT 0")
+        if 'reversed_at' not in dp_cols:
+            conn.execute("ALTER TABLE debt_payments ADD COLUMN reversed_at TEXT")
+        if 'reversal_reason' not in dp_cols:
+            conn.execute("ALTER TABLE debt_payments ADD COLUMN reversal_reason TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_debt_payment_reference "
+            "ON debt_payments(invoice_id, payment_reference) "
+            "WHERE payment_reference IS NOT NULL AND payment_reference != ''"
+        )
     except Exception:
         pass
     # Notes: pin support
@@ -880,61 +1215,45 @@ def _ensure_categories_table(conn: sqlite3.Connection):
                 conn.execute(ddl)
             except Exception:
                 pass
-    # Seed from distinct product categories + sensible defaults
     try:
-        from desktop.utils.category_suggest import suggest_visual_for_category_name
+        from desktop.utils.shop_categories import sync_shop_categories
+        sync_shop_categories(conn)
     except Exception:
-        suggest_visual_for_category_name = None
-    names = set()
-    try:
-        for row in conn.execute(
-            "SELECT DISTINCT category FROM products "
-            "WHERE category IS NOT NULL AND TRIM(category) != ''"
-        ).fetchall():
-            names.add((row[0] or '').strip())
-    except Exception:
-        pass
-    for default_name in (
-        'General', 'Grocery', 'Pharmacy', 'Electronics', 'Clothing',
-        'Hardware', 'Beverages', 'Beauty',
+        logger.exception('shop category sync')
+    _protect_audit_log(conn)
+
+
+def _protect_audit_log(conn: sqlite3.Connection):
+    """History is insert-only. A correction is a new row, not an edit."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+    for name, decl in (
+        ("role_at_event", "TEXT"),
+        ("source", "TEXT"),
+        ("outcome", "TEXT"),
     ):
-        names.add(default_name)
-    for name in sorted(n for n in names if n):
-        existing = conn.execute(
-            "SELECT id, icon_name FROM categories WHERE LOWER(name)=LOWER(?)",
-            (name,),
-        ).fetchone()
-        if existing:
-            # Fill missing icon via smart match
-            if not (existing['icon_name'] if isinstance(existing, sqlite3.Row)
-                    else existing[1]) and suggest_visual_for_category_name:
-                vis = suggest_visual_for_category_name(name)
-                conn.execute(
-                    "UPDATE categories SET icon_name=?, accent_color=?, "
-                    "visual_type='icon', updated_at=? WHERE id=?",
-                    (vis.get('icon_name'), vis.get('accent_color'),
-                     datetime.now().isoformat(),
-                     existing['id'] if isinstance(existing, sqlite3.Row) else existing[0]),
-                )
-            continue
-        vis = suggest_visual_for_category_name(name) if suggest_visual_for_category_name else {
-            'visual_type': 'icon',
-            'icon_name': 'generic/general-product',
-            'accent_color': '#3B82F6',
-        }
-        try:
-            conn.execute(
-                "INSERT INTO categories "
-                "(name, visual_type, icon_name, accent_color, is_active) "
-                "VALUES (?,?,?,?,1)",
-                (name, vis.get('visual_type', 'icon'),
-                 vis.get('icon_name'), vis.get('accent_color', '#3B82F6')),
-            )
-        except sqlite3.IntegrityError:
-            pass
-
-
-# ── Receipt number generator ────────────────────────────────────────────────────
+        if name not in cols:
+            conn.execute(f"ALTER TABLE audit_log ADD COLUMN {name} {decl}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at, id)"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS audit_log_no_update "
+        "BEFORE UPDATE ON audit_log BEGIN "
+        "SELECT RAISE(ABORT, 'audit history cannot be changed'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS audit_log_no_delete "
+        "BEFORE DELETE ON audit_log BEGIN "
+        "SELECT RAISE(ABORT, 'audit history cannot be deleted'); END"
+    )
+    # Hash chain + anchor file: a dropped trigger and an edited or deleted
+    # row is reported at the next start (MBT-017).
+    try:
+        from desktop.utils import audit_chain
+        audit_chain.ensure_schema(conn)
+        audit_chain.startup_check(conn)
+    except Exception:
+        logger.warning('audit chain start-up check failed', exc_info=True)
 def _sale_day_expr(alias: str = '') -> str:
     """SQL: business/reporting day for a sale (sale_date or date(created_at))."""
     from desktop.utils.shop_time import sale_day_sql
@@ -965,22 +1284,136 @@ def _next_receipt(conn=None, business_day=None) -> str:
 
 
 # ── Audit logger ────────────────────────────────────────────────────────────────
-def _audit(user_id, username, action, module='system', details=''):
+import contextvars
+_audit_source = contextvars.ContextVar('mbt_audit_source', default='till')
+
+
+def set_audit_source(source: str) -> None:
+    _audit_source.set(source or 'till')
+
+
+class AuditWriteError(RuntimeError):
+    """A privileged change could not be audited, so it must not happen."""
+
+
+# Actions that change money, stock, users, roles or security settings. If
+# the audit row for one of these cannot be written inside the caller's
+# transaction, the error is raised so the change is rolled back (MBT-017).
+_PRIVILEGED_AUDIT_WORDS = (
+    'VOID', 'REFUND', 'RETURN', 'DELETE', 'ADJUST', 'PRICE', 'DISCOUNT',
+    'ROLE', 'PERMISSION', 'PASSWORD', 'PIN', 'USER', 'RESET', 'REVERS',
+    'CORRECT', 'APPROVE', 'SETTINGS', 'LICENSE', 'RESTORE', 'WRITE_OFF',
+    'ARCHIVE', 'CANCEL',
+)
+
+
+def _is_privileged_action(action) -> bool:
+    name = str(action or '').upper()
+    if any(word in name for word in ('FAIL', 'DENIED', 'BLOCKED')):
+        return False
+    return any(word in name for word in _PRIVILEGED_AUDIT_WORDS)
+
+
+def _audit(user_id, username, action, module='system', details='', conn=None, source=None,
+           ip_address=None, strict=None):
+    """Write one audit row and chain it.
+
+    strict=None: raise AuditWriteError when a privileged action cannot be
+    recorded inside the caller's transaction (conn given). With its own
+    connection the change has already been committed elsewhere, so a failure
+    is logged and False is returned.
+    """
+    if strict is None:
+        strict = conn is not None and _is_privileged_action(action)
+    own = conn is None
     try:
-        db = _db_light()
+        db = conn if conn is not None else _db_light()
+        cols = {r[1] for r in db.execute("PRAGMA table_info(audit_log)").fetchall()}
+        role = ''
+        if user_id and 'role_at_event' in cols:
+            found = db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+            role = (found[0] if found else '') or ''
+        name = (action or '').upper()
+        outcome = 'denied' if any(word in name for word in ('FAIL', 'DENIED', 'BLOCKED')) else 'recorded'
+        fields = ['user_id', 'username', 'action', 'module', 'details']
+        values = [user_id, username, action, module, details]
+        if 'role_at_event' in cols:
+            fields.append('role_at_event')
+            values.append(role)
+        if 'source' in cols:
+            fields.append('source')
+            values.append(source or _audit_source.get() or 'till')
+        if 'outcome' in cols:
+            fields.append('outcome')
+            values.append(outcome)
+        if ip_address and 'ip_address' in cols:
+            fields.append('ip_address')
+            values.append(ip_address)
+        placeholders = ','.join('?' for _ in fields)
         db.execute(
-            "INSERT INTO audit_log (user_id,username,action,module,details) VALUES (?,?,?,?,?)",
-            (user_id, username, action, module, details)
+            f"INSERT INTO audit_log ({','.join(fields)}) VALUES ({placeholders})",
+            values,
         )
-        db.commit(); db.close()
+        try:
+            from desktop.utils import audit_chain
+            audit_chain.seal_pending(db)
+        except Exception as e:
+            # The row is written; it is sealed by the next write or start-up.
+            logger.warning(f"Audit chain seal deferred: {e}")
+        if own:
+            db.commit()
+            db.close()
+        return True
     except Exception as e:
         logger.warning(f"Audit log: {e}")
+        if own:
+            try:
+                db.close()
+            except Exception:
+                pass
+        if strict:
+            raise AuditWriteError(
+                f'This change was not saved because it could not be recorded in the audit log ({e}).'
+            ) from e
+        return False
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # APIClient — drop-in replacement for the HTTP version
 # Same method signatures, same return shapes. Just uses SQLite directly.
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _license_write_block():
+    """Refuse shop mutations when the authoritative licence is not valid."""
+    try:
+        from licensing.license_engine import protected_write_block_reason
+        reason = protected_write_block_reason()
+    except Exception:
+        logger.warning('License write gate failed', exc_info=True)
+        try:
+            from licensing.license_engine import _test_harness_bypass_active
+            if _test_harness_bypass_active():
+                return None
+        except Exception:
+            pass
+        reason = (
+            'License could not be verified. Shop changes are blocked until the licence is valid.'
+        )
+    if not reason:
+        return None
+    return {'error': reason, 'status': 403, 'license_block': True}
+
+
+def _requires_shop_licence(method):
+    def _wrapped(self, *args, **kwargs):
+        blocked = _license_write_block()
+        if blocked:
+            return blocked
+        return method(self, *args, **kwargs)
+    _wrapped.__name__ = getattr(method, '__name__', 'shop_write')
+    _wrapped.__doc__ = getattr(method, '__doc__', None)
+    return _wrapped
+
 
 class APIClient:
     def __init__(self, base_url=None):
@@ -1021,6 +1454,14 @@ class APIClient:
             # Settings
             if path == '/api/settings' and method == 'GET':
                 return self.get_settings()
+            if path == '/api/settings/meta' and method == 'GET':
+                return self.get_settings_meta()
+            if path == '/api/settings/history' and method == 'GET':
+                return self.get_settings_history()
+            if path == '/api/settings/category-visuals' and method == 'GET':
+                return self.get_category_visuals()
+            if path == '/api/settings/category-visuals' and method == 'PUT':
+                return self.update_category_visuals(data or {})
             if path == '/api/settings' and method == 'PUT':
                 return self.update_settings(data or {})
             if path == '/api/health':
@@ -1116,6 +1557,8 @@ class APIClient:
                     'error': f'Too many failed attempts. Try again in {retry_after}s.',
                     'locked': True,
                     'retry_after': retry_after,
+                    'challenge_recommended': (
+                        int(state.get('locks') or 0) >= LOGIN_CHALLENGE_AFTER_LOCKS),
                 }
 
             user = _row(db.execute(
@@ -1124,25 +1567,34 @@ class APIClient:
             ))
             if not user or not _check_pw(password, user['password_hash']):
                 fails = int(state.get('fails') or 0) + 1
+                locks = int(state.get('locks') or 0)
+                if locks and now - locked_until >= LOGIN_LOCKOUT_RESET_SECONDS:
+                    locks = 0
                 if fails >= LOGIN_MAX_FAILED_ATTEMPTS:
+                    locks += 1
+                    lock_seconds = login_lockout_seconds(locks)
                     _LOGIN_ATTEMPTS[key] = {
                         'fails': 0,
-                        'locked_until': now + LOGIN_LOCKOUT_SECONDS,
+                        'locked_until': now + lock_seconds,
+                        'locks': locks,
                     }
                 else:
                     _LOGIN_ATTEMPTS[key] = {
                         'fails': fails,
-                        'locked_until': 0.0,
+                        'locked_until': locked_until if locks else 0.0,
                     }
+                    if locks:
+                        _LOGIN_ATTEMPTS[key]['locks'] = locks
                 _lockout_save_to_db(db, dict(_LOGIN_ATTEMPTS))
                 if fails >= LOGIN_MAX_FAILED_ATTEMPTS:
                     return {
                         'error': (
                             f'Too many failed attempts. '
-                            f'Locked for {LOGIN_LOCKOUT_SECONDS}s.'
+                            f'Locked for {lock_seconds}s.'
                         ),
                         'locked': True,
-                        'retry_after': LOGIN_LOCKOUT_SECONDS,
+                        'retry_after': lock_seconds,
+                        'challenge_recommended': locks >= LOGIN_CHALLENGE_AFTER_LOCKS,
                     }
                 remaining = LOGIN_MAX_FAILED_ATTEMPTS - fails
                 return {
@@ -1155,6 +1607,7 @@ class APIClient:
                 _LOGIN_ATTEMPTS.pop(key, None)
                 _lockout_save_to_db(db, dict(_LOGIN_ATTEMPTS))
 
+            _upgrade_pw_hash_if_legacy(db, user['id'], password, user['password_hash'])
             db.execute("UPDATE users SET last_login=? WHERE id=?",
                        (datetime.now().isoformat(), user['id']))
             db.commit()
@@ -1167,8 +1620,17 @@ class APIClient:
             }, SECRET_KEY, algorithm='HS256')
 
             perms = json.loads(user.get('tab_permissions') or '[]')
+            till_session_id = None
+            try:
+                from desktop.utils.account_sessions import open_till_session
+                till_session_id = open_till_session(db, user)
+                db.commit()
+            except Exception:
+                logger.exception('till session')
+            self._till_session_id = till_session_id
             result = {
                 'token': token,
+                'till_session_id': till_session_id,
                 'user': {
                     'id':              user['id'],
                     'username':        user['username'],
@@ -1186,6 +1648,82 @@ class APIClient:
         finally:
             db.close()
 
+    def poll_till_logout(self) -> bool:
+        """True when the dashboard has ended this till sign-in."""
+        sid = getattr(self, '_till_session_id', None)
+        if not sid:
+            return False
+        db = _db()
+        try:
+            from desktop.utils.account_sessions import take_till_end
+            ended = take_till_end(db, int(sid))
+            if ended:
+                db.commit()
+            return ended
+        finally:
+            db.close()
+
+    def change_own_password(self, current_password: str, new_password: str,
+                            confirm_password: str = '') -> dict:
+        """Change the signed-in account. Requires the current password."""
+        current_password = '' if current_password is None else str(current_password)
+        new_password = '' if new_password is None else str(new_password)
+        confirm_password = '' if confirm_password is None else str(confirm_password)
+        if confirm_password and confirm_password != new_password:
+            return {'error': 'New password and confirmation do not match.'}
+        if len(new_password.strip()) < 6 or new_password != new_password.strip():
+            return {'error': 'New password must be at least 6 characters.'}
+        if not self._user_id:
+            return {'error': 'Sign in before changing the password.', 'status': 401}
+        db = _db()
+        try:
+            user = db.execute(
+                "SELECT id, password_hash FROM users WHERE id=? AND is_active=1",
+                (self._user_id,),
+            ).fetchone()
+            if not user or not _check_pw(current_password, user['password_hash']):
+                return {'error': 'Current password is incorrect.'}
+            db.execute(
+                "UPDATE users SET password_hash=? WHERE id=?",
+                (_hash_pw(new_password), user['id']),
+            )
+            db.commit()
+            _audit(self._user_id, self._username, 'PASSWORD_CHANGED', 'users', 'own account')
+            return {'success': True}
+        finally:
+            db.close()
+
+    def change_superadmin_pin(self, current_pin: str, new_pin: str, confirm_pin: str) -> dict:
+        """Set or change the shop Super-Admin PIN. Superadmin only."""
+        if (self._role or '').lower() != 'superadmin':
+            return {'error': 'Only the superadmin can change the Super-Admin PIN.', 'status': 403}
+        new_pin = '' if new_pin is None else str(new_pin).strip()
+        confirm_pin = '' if confirm_pin is None else str(confirm_pin).strip()
+        current_pin = '' if current_pin is None else str(current_pin).strip()
+        if len(new_pin) < 6 or new_pin != confirm_pin:
+            return {'error': 'Enter a new PIN of at least 6 characters and confirm it.'}
+        if not new_pin.isdigit():
+            return {'error': 'The Super-Admin PIN must be digits only.'}
+        from desktop.utils.security import _pin_hash, _pin_verify, set_superadmin_pin
+        cfg = self.get_settings() or {}
+        stored = str(cfg.get('superadmin_pin_hash') or '')
+        if stored:
+            blocked, retry_after = _pin_failures_blocked(self._user_id)
+            if blocked:
+                return {
+                    'error': 'Too many PIN attempts. Wait and try again.',
+                    'status': 429,
+                    'retry_after': retry_after,
+                }
+            if not current_pin or not _pin_verify(current_pin, stored):
+                _pin_failure_record(self._user_id)
+                return {'error': 'Current Super-Admin PIN is incorrect.', 'status': 403}
+            _pin_failures_clear(self._user_id)
+        if not set_superadmin_pin(new_pin, self):
+            return {'error': 'Could not save the Super-Admin PIN.'}
+        _audit(self._user_id, self._username, 'SUPERADMIN_PIN_CHANGED', 'security', 'pin updated')
+        return {'success': True}
+
     def reset_forgotten_admin_password(self, pin: str, target_username: str, new_password: str) -> dict:
         """Self-service emergency reset for admin/superadmin accounts using Super-Admin PIN."""
         if not pin or not pin.strip():
@@ -1195,7 +1733,7 @@ class APIClient:
         if not new_password or len(new_password) < 6:
             return {'error': 'New password must be at least 6 characters.'}
 
-        from desktop.utils.security import _pin_hash
+        from desktop.utils.security import _pin_hash, _pin_is_legacy, _pin_verify
         db = _db()
         try:
             recovery_key = f"pin:{target_username.strip().lower()}"
@@ -1207,10 +1745,16 @@ class APIClient:
             if not stored_pin_hash:
                 return {'error': 'Super-Admin PIN is not set on this system. Contact MugoByte support.'}
 
-            if _pin_hash(pin.strip()) != stored_pin_hash:
+            if not _pin_verify(pin.strip(), stored_pin_hash):
                 _record_recovery_attempt(db, recovery_key, False)
                 _audit(None, 'SYSTEM', 'EMERGENCY_RESET_FAIL', 'security', f"target={target_username} invalid_pin")
                 return {'error': 'Incorrect Super-Admin PIN.'}
+            if _pin_is_legacy(stored_pin_hash):
+                # MBT-012: move the legacy static-salt hash to a per-record salt.
+                db.execute(
+                    "UPDATE system_settings SET value=?, updated_at=? WHERE key='superadmin_pin_hash'",
+                    (_pin_hash(pin.strip()), datetime.now().isoformat()),
+                )
 
             user = _row(db.execute(
                 "SELECT id, username, role FROM users WHERE LOWER(username)=LOWER(?) AND is_active=1",
@@ -1241,113 +1785,49 @@ class APIClient:
             db.close()
 
     def reset_admin_via_license_key(self, license_key: str, target_username: str, new_password: str, new_pin: str = '') -> dict:
-        """Emergency Tier-2 reset using the device's activation key (offline & online compatible)."""
-        clean_key = (license_key or '').strip().upper()
-        if not clean_key:
-            return {'error': 'Activation License Key is required.'}
-        if not target_username or not target_username.strip():
-            return {'error': 'Target username is required.'}
-        if not new_password or len(new_password) < 6:
-            return {'error': 'New password must be at least 6 characters.'}
+        """Removed (MBT-008). The licence key is not a recovery credential.
 
-        recovery_key = f"license:{target_username.strip().lower()}"
-        gate_db = _db()
+        It is printed on invoices, shown in the Portal and shared with support,
+        so it must never reset a password or the Super-Admin PIN. Recovery
+        paths that remain: the Super-Admin PIN (reset_forgotten_admin_password)
+        and the developer-issued, device-bound emergency recovery code
+        (backend/emergency_recovery.py). The attempt is audited and nothing
+        is changed.
+        """
+        target = (target_username or '').strip()[:64]
         try:
-            locked = _recovery_lockout_status(gate_db, recovery_key)
-            if locked:
-                return locked
+            _audit(None, 'SYSTEM', 'LICENSE_KEY_RESET_REFUSED', 'security',
+                   f"target={target} path_removed")
+        except Exception:
+            logger.debug('licence-key reset audit failed', exc_info=True)
+        return {
+            'error': (
+                'Password reset with a licence key is no longer available. '
+                'Use the Super-Admin PIN, or Developer Emergency Recovery '
+                '(a one-time code from MugoByte support for this PC).'
+            ),
+            'status': 410,
+        }
+
+    def developer_recovery_context(self) -> dict:
+        """Shop and device shown on the login screen. No secrets and no network."""
+        from backend.emergency_recovery import local_recovery_profile, public_recovery_profile
+        try:
+            return public_recovery_profile(local_recovery_profile(), developer=False)
+        except Exception:
+            logger.exception('developer recovery context')
+            return {'error': 'This computer could not show its shop identity.'}
+
+    def developer_emergency_recover(self, token: str, new_password: str, confirm_password: str) -> dict:
+        """Offline Super Admin reset. The same record is what the Live Dashboard checks."""
+        from backend.emergency_recovery import redeem_superadmin
+        db = _db()
+        try:
+            return redeem_superadmin(
+                db, token, new_password, confirm_password, via='till',
+            )
         finally:
-            gate_db.close()
-
-        # Check local cryptographic license store binding
-        from licensing.license_engine import LicenseEngine
-        try:
-            engine = LicenseEngine()
-            engine_status = engine.get_status_dict()
-            active_key = (engine_status.get('license_key') or '').strip().upper()
-            
-            # If engine doesn't have key directly in status, check store directly
-            if not active_key:
-                active_key = (engine.store.get('cloud_license_key') or '').strip().upper()
-
-            # Compare provided key with the device's authenticated license key
-            key_matched = False
-            if active_key and clean_key == active_key:
-                key_matched = True
-            elif active_key and clean_key.replace('-', '') == active_key.replace('-', ''):
-                key_matched = True
-
-            # If local key didn't match directly, try cloud query only if local key is not present
-            if not key_matched and not active_key:
-                try:
-                    from backend.cloud.platform_service import service_select
-                    rows = service_select('licenses', f"license_key=eq.{clean_key}&is_active=eq.true")
-                    if rows and len(rows) > 0:
-                        # Ensure this device is in license_activations for this key
-                        did = engine.device_id
-                        acts = service_select('license_activations', f"license_id=eq.{rows[0]['id']}&is_active=eq.true")
-                        for a in acts:
-                            if a.get('device_id') == did or a.get('device_alias') == did:
-                                key_matched = True
-                                break
-                except Exception:
-                    pass
-
-            if not key_matched:
-                gate_db = _db()
-                try:
-                    _record_recovery_attempt(gate_db, recovery_key, False)
-                finally:
-                    gate_db.close()
-                _audit(None, 'SYSTEM', 'LICENSE_KEY_RESET_FAIL', 'security', f"target={target_username} key_mismatch")
-                return {'error': 'License key does not match the activation key for this PC.'}
-
-            db = _db()
-            try:
-                user = _row(db.execute(
-                    "SELECT id, username, role FROM users WHERE LOWER(username)=LOWER(?) AND is_active=1",
-                    (target_username.strip(),)
-                ))
-                if not user:
-                    return {'error': f"User '{target_username}' not found."}
-                from roles import is_shop_admin_role
-                if not is_shop_admin_role(user.get('role')):
-                    _audit(
-                        user['id'], user['username'], 'LICENSE_KEY_RESET_FAIL',
-                        'security', f"role={user['role']} target_not_admin")
-                    return {'error': 'Emergency recovery is limited to admin accounts.'}
-
-                pw_hash = _hash_pw(new_password)
-                db.execute("UPDATE users SET password_hash=? WHERE id=?", (pw_hash, user['id']))
-
-                # If a new PIN was provided, update the Super-Admin PIN as well
-                if (
-                    new_pin and len(new_pin.strip()) >= 4
-                    and (user.get('role') or '').strip().lower() == 'superadmin'
-                ):
-                    from desktop.utils.security import _pin_hash
-                    p_hash = _pin_hash(new_pin.strip())
-                    db.execute(
-                        "INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
-                        ('superadmin_pin_hash', p_hash, datetime.now().isoformat())
-                    )
-
-                db.commit()
-
-                # Clear lockout
-                key = target_username.strip().lower()
-                if key in _LOGIN_ATTEMPTS:
-                    _LOGIN_ATTEMPTS.pop(key, None)
-                _record_recovery_attempt(db, recovery_key, True)
-
-                _audit(user['id'], user['username'], 'LICENSE_KEY_RESET_SUCCESS', 'security', f"role={user['role']} key_authorized")
-                return {'success': True, 'username': user['username']}
-            finally:
-                db.close()
-
-        except Exception as e:
-            logger.error(f"reset_admin_via_license_key: {e}")
-            return {'error': f"Verification error: {e}"}
+            db.close()
 
     # ── SETTINGS ────────────────────────────────────────────────────────────────
 
@@ -1359,30 +1839,193 @@ class APIClient:
         finally:
             db.close()
 
+    def get_settings_meta(self) -> dict:
+        db = _db()
+        try:
+            from backend.settings_service import read_meta
+            return read_meta(db)
+        finally:
+            db.close()
+
+    def get_settings_history(self) -> list:
+        if (self._role or '') and (self._role or '').lower() not in ('admin', 'superadmin'):
+            return []
+        db = _db()
+        try:
+            from backend.settings_service import read_history
+            return read_history(db)
+        finally:
+            db.close()
+
+    def get_category_visuals(self) -> dict:
+        from backend.category_visual_store import load_prefs
+        return load_prefs()
+
+    def update_category_visuals(self, data: dict) -> dict:
+        if (self._role or '') and (self._role or '').lower() not in ('admin', 'superadmin'):
+            return {'success': False, 'error': 'Admin only'}
+        from backend.category_visual_store import save_prefs
+        try:
+            saved = save_prefs(data or {})
+        except ValueError as exc:
+            return {'success': False, 'error': str(exc)}
+        return {'success': True, 'prefs': saved}
+
+    def claim_print_test(self) -> dict | None:
+        if (self._role or '').lower() in ('cashier', 'manager', 'viewer'):
+            return None
+        db = _db()
+        try:
+            from backend.device_commands import claim_next_print_test
+            return claim_next_print_test(db, self._username or '')
+        finally:
+            db.close()
+
+    def finish_print_test(self, command_id: int, result: str, detail: str = '') -> dict | None:
+        db = _db()
+        try:
+            from backend.device_commands import finish
+            return finish(db, command_id, result, detail)
+        finally:
+            db.close()
+
+    def read_wheel_scroll(self) -> dict:
+        """This account's mouse-wheel interval. Another account is not read."""
+        if not self._user_id:
+            return {'wheel_scroll_interval': 3}
+        db = _db()
+        try:
+            row = db.execute(
+                "SELECT wheel_scroll_interval FROM users WHERE id=?",
+                (int(self._user_id),),
+            ).fetchone()
+        finally:
+            db.close()
+        raw = None if row is None else row['wheel_scroll_interval']
+        return {'wheel_scroll_interval': _scroll_interval(raw)}
+
+    def save_wheel_scroll(self, value) -> dict:
+        """Save this account's interval. Shop settings and other users stay put."""
+        if not self._user_id:
+            return {'error': 'Sign in before changing the mouse-wheel interval.', 'status': 401}
+        try:
+            interval = _scroll_interval(value, strict=True)
+        except ValueError as exc:
+            return {'error': str(exc), 'status': 400}
+        db = _db()
+        try:
+            changed = db.execute(
+                "UPDATE users SET wheel_scroll_interval=? WHERE id=?",
+                (interval, int(self._user_id)),
+            )
+            if changed.rowcount != 1:
+                db.rollback()
+                return {'error': 'This account could not be updated.', 'status': 404}
+            db.commit()
+        finally:
+            db.close()
+        return {'success': True, 'wheel_scroll_interval': interval}
+
+    def request_sale_correction(self, data: dict) -> dict:
+        """Ask for a discount or a one-sale price correction. The product card stays."""
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        if role == 'viewer' or not has_permission(client_actor(self), 'sales.create'):
+            return {'error': 'You cannot request a discount or price correction.', 'status': 403}
+        kind = str((data or {}).get('type') or 'price_override').strip().lower()
+        if kind not in ('large_discount', 'price_override'):
+            return {'error': 'Choose a discount or a price correction.', 'status': 400}
+        reason = str((data or {}).get('reason') or (data or {}).get('details') or '').strip()
+        if len(reason) < 3:
+            return {'error': 'Enter a reason for this request.', 'status': 400}
+        try:
+            amount = round(float((data or {}).get('amount') or 0), 2)
+        except (TypeError, ValueError):
+            return {'error': 'Enter the discount or corrected amount.', 'status': 400}
+        if amount < 0:
+            return {'error': 'The amount cannot be negative.', 'status': 400}
+        subject = str((data or {}).get('title') or (data or {}).get('product_name') or '').strip()
+        title = subject or ('Discount' if kind == 'large_discount' else 'Price correction')
+        db = _db()
+        try:
+            before = {
+                tuple(row) for row in db.execute(
+                    "SELECT id, price, unit, stock, cost_price FROM products"
+                ).fetchall()
+            }
+            self._ensure_approval_table(db)
+            db.execute(
+                "INSERT INTO cc_approvals "
+                "(type, title, details, amount, status, requested_by, requested_by_id, meta_json) "
+                "VALUES (?,?,?,?, 'pending',?,?,?)",
+                (
+                    kind, title, reason, amount,
+                    self._username or '', self._user_id,
+                    json.dumps({
+                        'product_id': (data or {}).get('product_id'),
+                        'product_name': (data or {}).get('product_name') or '',
+                        'sale_id': (data or {}).get('sale_id'),
+                    }),
+                ),
+            )
+            request_id = int(db.execute('SELECT last_insert_rowid()').fetchone()[0])
+            db.commit()
+            after = {
+                tuple(row) for row in db.execute(
+                    "SELECT id, price, unit, stock, cost_price FROM products"
+                ).fetchall()
+            }
+        finally:
+            db.close()
+        if before != after:
+            return {'error': 'The product card changed and the request was not kept.', 'status': 409}
+        return {
+            'success': True,
+            'pending_approval': True,
+            'id': request_id,
+            'message': 'Waiting for approval. The permanent price, unit, and product were not changed.',
+        }
+
     def update_settings(self, data: dict) -> dict:
         db = _db()
         try:
-            for k, v in data.items():
-                db.execute(
-                    "INSERT OR REPLACE INTO system_settings (key,value,updated_at) VALUES (?,?,?)",
-                    (k, str(v), datetime.now().isoformat())
-                )
-            db.commit()
-            _audit(self._user_id, self._username, 'UPDATE_SETTINGS', 'settings',
-                   f"keys={list(data.keys())}")
-            return {'success': True}
+            from backend.settings_service import apply_changes
+            payload = dict(data or {})
+            if 'wheel_scroll_interval' in payload:
+                saved = self.save_wheel_scroll(payload.pop('wheel_scroll_interval'))
+                if not saved.get('success'):
+                    return saved
+            payload.setdefault('source', 'desktop')
+            result = apply_changes(
+                db, payload,
+                role=self._role or '',
+                username=self._username or '',
+                source='desktop',
+                device_id=str(payload.get('device_id') or ''),
+            )
+            if result.get('success'):
+                _audit(self._user_id, self._username, 'UPDATE_SETTINGS', 'settings',
+                       f"keys={result.get('changed') or []}")
+            return result
         finally:
             db.close()
 
     # ── USERS ────────────────────────────────────────────────────────────────────
 
     def get_users(self) -> list:
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        full = (not role) or has_permission(client_actor(self), 'users.view')
         db = _db()
         try:
-            return _rows(db.execute(
-                "SELECT id,username,full_name,role,email,is_active,"
-                "tab_permissions,created_at,last_login FROM users"
-            ))
+            if full:
+                sql = (
+                    "SELECT id,username,full_name,role,email,is_active,"
+                    "tab_permissions,permission_grants,permission_denials,created_at,last_login FROM users"
+                )
+            else:
+                sql = "SELECT id,username,full_name,is_active FROM users WHERE is_active=1"
+            return _rows(db.execute(sql))
         finally:
             db.close()
 
@@ -1421,7 +2064,8 @@ class APIClient:
         db = _db()
         try:
             target = db.execute(
-                "SELECT id, role FROM users WHERE id=?", (uid,)
+                "SELECT id, username, role, full_name, is_active FROM users WHERE id=?",
+                (uid,),
             ).fetchone()
             if not target:
                 return {'error': 'User not found'}
@@ -1430,12 +2074,41 @@ class APIClient:
             if not can_assign_role(actor_role, new_role):
                 return {'error': 'Only the shop owner (Super Admin) can assign the Super Admin role.'}
             if not is_superadmin_role(actor_role) and is_superadmin_role(target['role']):
-                if new_role != target['role']:
-                    return {'error': 'Only the shop owner can change a Super Admin account.'}
-                if 'tab_permissions' in data:
-                    return {'error': 'Only the shop owner can change a Super Admin account.'}
-                if data.get('is_active') == 0:
-                    return {'error': 'Only the shop owner can deactivate a Super Admin account.'}
+                return {'error': 'Only the shop owner can change a Super Admin account.'}
+            if (
+                'role' in data
+                and (data.get('role') or '') != (target['role'] or '')
+                and int(uid) == int(self._user_id or 0)
+            ):
+                return {'error': 'You cannot change your own role.', 'status': 400}
+            if (
+                not is_superadmin_role(actor_role)
+                and (target['role'] or '').lower() == 'admin'
+                and int(uid) != int(self._user_id or 0)
+            ):
+                return {'error': 'Only the shop owner can change another administrator.', 'status': 403}
+            if 'is_active' in data:
+                from desktop.utils.security import client_actor, has_permission
+                if not has_permission(client_actor(self), 'users.delete'):
+                    return {
+                        'error': 'Only an administrator can remove a staff account.',
+                        'status': 403,
+                    }
+                if data.get('is_active') in (0, '0', False) and int(uid) == int(self._user_id or 0):
+                    return {'error': 'You cannot deactivate your own account.', 'status': 400}
+            demoting = 'role' in data and not is_superadmin_role(data.get('role'))
+            disabling = data.get('is_active') in (0, '0', False)
+            if is_superadmin_role(target['role']) and (demoting or disabling):
+                others = db.execute(
+                    "SELECT COUNT(*) AS c FROM users "
+                    "WHERE role='superadmin' AND is_active=1 AND id!=?",
+                    (uid,),
+                ).fetchone()['c']
+                if int(others or 0) == 0:
+                    return {
+                        'error': 'The shop must keep one active Super Admin.',
+                        'status': 400,
+                    }
             fields, values = [], []
             for field in ('role','full_name','email','is_active'):
                 if field in data:
@@ -1445,6 +2118,28 @@ class APIClient:
                 values.append(json.dumps(
                     sanitize_tab_permissions(new_role, data['tab_permissions'])
                 ))
+            elif 'role' in data and str(data.get('role') or '') != str(target['role'] or ''):
+                from roles import default_tab_permissions
+                fields.append("tab_permissions=?")
+                values.append(json.dumps(default_tab_permissions(new_role)))
+            if 'permission_grants' in data or 'permission_denials' in data:
+                from desktop.utils.security import clean_permission_change
+                if int(uid) == int(self._user_id or 0):
+                    return {'error': 'You cannot change your own permissions.', 'status': 400}
+                if is_superadmin_role(target['role']):
+                    return {'error': 'Super Admin access follows that role.', 'status': 400}
+                cleaned = clean_permission_change(
+                    {'id': self._user_id, 'role': actor_role},
+                    new_role,
+                    data.get('permission_grants') or [],
+                    data.get('permission_denials') or [],
+                )
+                if cleaned.get('error'):
+                    return cleaned
+                fields.append("permission_grants=?")
+                values.append(json.dumps(cleaned['permission_grants']))
+                fields.append("permission_denials=?")
+                values.append(json.dumps(cleaned['permission_denials']))
             if 'password' in data:
                 fields.append("password_hash=?")
                 values.append(_hash_pw(data['password']))
@@ -1452,19 +2147,61 @@ class APIClient:
                 values.append(uid)
                 db.execute(f"UPDATE users SET {','.join(fields)} WHERE id=?", values)
                 db.commit()
-            _audit(self._user_id, self._username, 'UPDATE_USER', 'admin', f"id={uid}")
+            def _cell(key):
+                try:
+                    return '' if target[key] is None else target[key]
+                except Exception:
+                    return ''
+            changed = []
+            if 'role' in data and str(data.get('role') or '') != str(_cell('role')):
+                changed.append(f"role {_cell('role')} -> {data.get('role')}")
+            if 'full_name' in data and str(data.get('full_name') or '') != str(_cell('full_name')):
+                changed.append('name updated')
+            if 'is_active' in data:
+                was = int(_cell('is_active') or 0)
+                now = 0 if data.get('is_active') in (0, '0', False) else 1
+                if was != now:
+                    changed.append('deactivated' if now == 0 else 'reactivated')
+            _audit(
+                self._user_id, self._username, 'UPDATE_USER', 'admin',
+                f"id={uid} user={_cell('username')} " + ('; '.join(changed) or 'saved'),
+            )
             return {'success': True}
         finally:
             db.close()
 
     def delete_user(self, uid: int) -> dict:
         from roles import is_superadmin_role
-        if not is_superadmin_role(self._role or ''):
-            return {'error': 'Super Admin only'}
+        from desktop.utils.security import client_actor, has_permission
+        actor_role = (self._role or '').lower()
+        if not has_permission(client_actor(self), 'users.delete'):
+            return {
+                'error': 'Only an administrator can remove a staff account.',
+                'status': 403,
+            }
         if uid == self._user_id:
-            return {'error': 'You cannot deactivate your own account.'}
+            return {'error': 'You cannot deactivate your own account.', 'status': 400}
         db = _db()
         try:
+            target = db.execute(
+                "SELECT role, is_active FROM users WHERE id=?", (uid,)
+            ).fetchone()
+            if target and is_superadmin_role(target['role']) and not is_superadmin_role(actor_role):
+                return {
+                    'error': 'Only the shop owner can change a Super Admin account.',
+                    'status': 403,
+                }
+            if target and is_superadmin_role(target['role']) and int(target['is_active'] or 0) == 1:
+                others = db.execute(
+                    "SELECT COUNT(*) AS c FROM users "
+                    "WHERE role='superadmin' AND is_active=1 AND id!=?",
+                    (uid,),
+                ).fetchone()['c']
+                if int(others or 0) == 0:
+                    return {
+                        'error': 'The shop must keep one active Super Admin.',
+                        'status': 400,
+                    }
             db.execute("UPDATE users SET is_active=0 WHERE id=?", (uid,))
             db.commit()
             return {'success': True}
@@ -1474,13 +2211,18 @@ class APIClient:
     # ── CATEGORIES (visual management) ─────────────────────────────────────────
 
     def get_categories(self, active_only: bool = True) -> list:
+        from desktop.utils.shop_categories import category_key, product_counts
         db = _db()
         try:
             q = "SELECT * FROM categories"
             if active_only:
                 q += " WHERE is_active=1"
             q += " ORDER BY sort_order, name"
-            return _rows(db.execute(q))
+            rows = _rows(db.execute(q))
+            counts = product_counts(db)
+            for row in rows:
+                row['product_count'] = counts.get(category_key(row.get('name') or ''), 0)
+            return rows
         finally:
             db.close()
 
@@ -1493,12 +2235,11 @@ class APIClient:
             db.close()
 
     def get_category_by_name(self, name: str) -> dict:
+        from desktop.utils.shop_categories import find_category
         db = _db()
         try:
-            return _row(db.execute(
-                "SELECT * FROM categories WHERE LOWER(name)=LOWER(?)",
-                ((name or '').strip(),),
-            )) or {}
+            found = find_category(db, name)
+            return dict(found) if found else {}
         finally:
             db.close()
 
@@ -1512,9 +2253,19 @@ class APIClient:
         return out
 
     def create_category(self, data: dict) -> dict:
-        name = (data.get('name') or '').strip()
-        if not name:
-            return {'error': 'Category name is required.'}
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.shop_categories import (
+            category_name_error, find_category, normalize_category_name,
+        )
+        if not has_permission(client_actor(self), 'categories.create'):
+            return {'error': 'You cannot create a shop category.', 'status': 403}
+        name = normalize_category_name(data.get('name') or '')
+        error = category_name_error(name)
+        if error:
+            return {'error': error, 'status': 400}
+        description = normalize_category_name(data.get('description') or '')
+        if len(description) > 240:
+            return {'error': 'The description is too long.', 'status': 400}
         from desktop.utils.category_suggest import suggest_visual_for_category_name
         vis = suggest_visual_for_category_name(name)
         vt = (data.get('visual_type') or vis.get('visual_type') or 'icon').lower()
@@ -1525,12 +2276,14 @@ class APIClient:
         accent = data.get('accent_color') or vis.get('accent_color') or '#3B82F6'
         db = _db()
         try:
+            if find_category(db, name):
+                return {'error': 'A category with that name already exists.', 'status': 409}
             db.execute(
                 "INSERT INTO categories "
                 "(name, description, visual_type, icon_name, image_path, "
                 " accent_color, sort_order, is_active, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
-                (name, data.get('description') or '',
+                (name, description,
                  vt, icon_name, image_path, accent,
                  int(data.get('sort_order') or 0), 1,
                  datetime.now().isoformat()),
@@ -1538,26 +2291,45 @@ class APIClient:
             cid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             db.commit()
             _audit(self._user_id, self._username, 'CREATE_CATEGORY', 'inventory',
-                   f'category={name}')
-            return _row(db.execute("SELECT * FROM categories WHERE id=?", (cid,)))
+                   f'user_id={self._user_id} category={name}')
+            row = _row(db.execute("SELECT * FROM categories WHERE id=?", (cid,))) or {}
+            row['product_count'] = 0
+            return row
         except sqlite3.IntegrityError:
-            return {'error': 'Category name already exists'}
+            return {'error': 'A category with that name already exists.', 'status': 409}
         finally:
             db.close()
 
     def update_category(self, cid: int, data: dict) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.shop_categories import (
+            category_key, category_name_error, find_category, normalize_category_name,
+            product_counts,
+        )
+        if not has_permission(client_actor(self), 'categories.manage'):
+            return {'error': 'You cannot rename a shop category.', 'status': 403}
         db = _db()
         try:
             row = _row(db.execute("SELECT * FROM categories WHERE id=?", (cid,)))
             if not row:
-                return {'error': 'Category not found'}
-            name = (data.get('name') or row['name'] or '').strip()
-            vt = (data.get('visual_type') or row.get('visual_type') or 'icon').lower()
+                return {'error': 'Category not found', 'status': 404}
+            name = normalize_category_name(data.get('name') if 'name' in data else row['name'])
+            error = category_name_error(name)
+            if error:
+                return {'error': error, 'status': 400}
+            description = data.get('description', row.get('description'))
+            description = normalize_category_name(description or '')
+            if len(description) > 240:
+                return {'error': 'The description is too long.', 'status': 400}
+            other = find_category(db, name)
+            if other is not None and int(other['id']) != int(cid):
+                return {'error': 'A category with that name already exists.', 'status': 409}
+            vt = str(data.get('visual_type') or row.get('visual_type') or 'icon').lower()
             if vt not in ('icon', 'image'):
                 vt = 'icon'
             fields = {
                 'name': name,
-                'description': data.get('description', row.get('description')),
+                'description': description,
                 'visual_type': vt,
                 'icon_name': data.get('icon_name', row.get('icon_name')),
                 'image_path': data.get('image_path', row.get('image_path')),
@@ -1575,43 +2347,97 @@ class APIClient:
                  fields['icon_name'], fields['image_path'], fields['accent_color'],
                  fields['sort_order'], fields['is_active'], fields['updated_at'], cid),
             )
-            # Rename product.category free-text when category renamed
-            if old_name and name and old_name != name:
+            if old_name and name and category_key(old_name) != category_key(name):
+                old_key = category_key(old_name)
+                for product in db.execute("SELECT id, category FROM products").fetchall():
+                    if category_key(product['category'] or '') == old_key:
+                        db.execute(
+                            "UPDATE products SET category=? WHERE id=?",
+                            (name, product['id']),
+                        )
+            elif old_name and name and old_name != name:
                 db.execute(
                     "UPDATE products SET category=? WHERE category=?",
                     (name, old_name),
                 )
             db.commit()
             _audit(self._user_id, self._username, 'UPDATE_CATEGORY', 'inventory',
-                   f'id={cid} name={name}')
-            return _row(db.execute("SELECT * FROM categories WHERE id=?", (cid,)))
+                   f'user_id={self._user_id} id={cid} name={name}')
+            saved = _row(db.execute("SELECT * FROM categories WHERE id=?", (cid,))) or {}
+            saved['product_count'] = product_counts(db).get(category_key(name), 0)
+            return saved
         except sqlite3.IntegrityError:
-            return {'error': 'Category name already exists'}
+            return {'error': 'A category with that name already exists.', 'status': 409}
         finally:
             db.close()
 
-    def delete_category(self, cid: int) -> dict:
+    def delete_category(self, cid: int, leave_uncategorised: bool = False) -> dict:
+        """Remove a category. Products stay. Their label is cleared only when asked."""
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.shop_categories import (
+            category_key, clear_products_in_category, product_counts,
+        )
+        if not has_permission(client_actor(self), 'categories.delete'):
+            return {
+                'error': 'You cannot delete a shop category.',
+                'status': 403,
+            }
         db = _db()
         try:
             row = _row(db.execute("SELECT * FROM categories WHERE id=?", (cid,)))
             if not row:
-                return {'error': 'Category not found'}
-            db.execute("UPDATE categories SET is_active=0, updated_at=? WHERE id=?",
-                       (datetime.now().isoformat(), cid))
+                return {'error': 'Category not found', 'status': 404}
+            name = row.get('name') or ''
+            count = product_counts(db).get(category_key(name), 0)
+            if count and not leave_uncategorised:
+                return {
+                    'error': (
+                        f'This category is used by {count} product'
+                        f'{"s" if count != 1 else ""}. Reassign them, or remove the '
+                        'category and leave those products uncategorised. '
+                        'Products are not deleted.'
+                    ),
+                    'status': 409,
+                    'product_count': count,
+                }
+            cleared = clear_products_in_category(db, name) if count else 0
+            db.execute("DELETE FROM categories WHERE id=?", (cid,))
             db.commit()
-            return {'success': True}
+            _audit(self._user_id, self._username, 'DELETE_CATEGORY', 'inventory',
+                   f'user_id={self._user_id} id={cid} category={name} '
+                   f'products_left={count} uncategorised={cleared}')
+            return {'success': True, 'products_uncategorised': cleared, 'product_count': count}
         finally:
             db.close()
 
-    def ensure_category_for_product_name(self, name: str) -> dict:
-        """When saving a product with a new category string, ensure a categories row."""
-        name = (name or '').strip()
+    def resolve_product_category(self, raw) -> dict:
+        """Empty is uncategorised. An existing name is reused. A new name needs permission."""
+        from desktop.utils.shop_categories import category_name_error, normalize_category_name
+        name = normalize_category_name(raw or '')
         if not name:
-            return {}
+            return {'category': ''}
+        error = category_name_error(name)
+        if error:
+            return {'error': error, 'status': 400}
         existing = self.get_category_by_name(name)
         if existing:
-            return existing
-        return self.create_category({'name': name})
+            if int(existing.get('is_active') or 0) == 0:
+                return {
+                    'error': 'That category is archived. Choose another or leave the product uncategorised.',
+                    'status': 400,
+                }
+            return {'category': existing.get('name') or name}
+        created = self.create_category({'name': name})
+        if created.get('error'):
+            return {'error': created['error'], 'status': int(created.get('status') or 400)}
+        return {'category': created.get('name') or name}
+
+    def ensure_category_for_product_name(self, name: str) -> dict:
+        """Compatibility wrapper. Does not invent a category for a blank name."""
+        resolved = self.resolve_product_category(name)
+        if resolved.get('error') or not resolved.get('category'):
+            return resolved
+        return self.get_category_by_name(resolved['category']) or resolved
 
     # ── PRODUCTS ─────────────────────────────────────────────────────────────────
 
@@ -1619,33 +2445,130 @@ class APIClient:
         db = _db()
         try:
             # Narrow columns — SELECT * was a main-thread stall on large catalogs
-            return _rows(db.execute(
+            cols = {row[1] for row in db.execute("PRAGMA table_info(products)").fetchall()}
+            image_sql = ", image_path" if "image_path" in cols else ""
+            confirmed_sql = ", COALESCE(cost_confirmed,0) AS cost_confirmed" if "cost_confirmed" in cols else ""
+            decimal_sql = ", allow_decimal_qty" if "allow_decimal_qty" in cols else ""
+            created_sql = ", created_at" if "created_at" in cols else ""
+            updated_sql = ", updated_at" if "updated_at" in cols else ""
+            rows = _rows(db.execute(
                 "SELECT id, name, sku, barcode, category, price, cost_price, "
-                "stock, min_stock, unit, is_active "
+                f"stock, min_stock, unit, is_active{image_sql}{confirmed_sql}{decimal_sql}"
+                f"{created_sql}{updated_sql} "
                 "FROM products WHERE is_active=1 ORDER BY name"
             ))
+            try:
+                from desktop.utils.cost_health import annotate
+                annotate(db, rows)
+            except Exception:
+                logger.exception('cost health annotate')
+            return rows
+        finally:
+            db.close()
+
+    def product_stocks(self, product_ids) -> dict:
+        """Current quantities for the products just saved. Not the whole catalog."""
+        ids = []
+        for raw in product_ids or []:
+            try:
+                pid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if pid not in ids:
+                ids.append(pid)
+        if not ids:
+            return {}
+        db = _db(ensure_schema=False)
+        try:
+            marks = ",".join("?" * len(ids))
+            rows = db.execute(
+                f"SELECT id, stock FROM products WHERE id IN ({marks})", ids
+            ).fetchall()
+            return {int(row["id"]): row["stock"] for row in rows}
         finally:
             db.close()
 
     def create_product(self, data: dict) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        if role == 'viewer':
+            return {'error': 'You cannot add a product.', 'status': 403}
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known or not has_permission(client_actor(self), 'inventory.create'):
+            return {'error': 'You cannot add a product.', 'status': 403}
         name = (data.get('name') or '').strip()
         if not name:
             return {'error': 'Product name is required.'}
-        cat_name = (data.get('category') or '').strip()
+        resolved = self.resolve_product_category(data.get('category'))
+        if resolved.get('error'):
+            return resolved
+        stored_category = resolved.get('category') or ''
         result = None
         db = _db()
         try:
             initial_stock = round(float(data.get('stock', 0) or 0), 4)
             sku = (data.get('sku') or '').strip() or None
+            raw_cost = data.get('cost_price', None)
+            if raw_cost in (None, ''):
+                cost_value = None
+                cost_confirmed = 0
+            else:
+                try:
+                    cost_value = round(float(raw_cost), 4)
+                except (TypeError, ValueError):
+                    return {'error': 'Enter a valid buying price.', 'status': 400}
+                if cost_value < 0:
+                    return {'error': 'Buying price cannot be negative.', 'status': 400}
+                cost_confirmed = 1 if cost_value > 0 or data.get('explicit_zero') else 0
+            decimal_flag = None
+            if 'allow_decimal_qty' in data:
+                from desktop.utils.quantities import decimal_choice
+                choice = decimal_choice(data.get('allow_decimal_qty'))
+                decimal_flag = None if choice is None else (1 if choice else 0)
+            if not getattr(self, '_approved_product_write', False):
+                from backend.product_requests import hold_create
+                held = hold_create(self, {
+                    'name': name,
+                    'sku': sku,
+                    'category': stored_category,
+                    'price': float(data.get('price') or 0),
+                    'cost_price': cost_value,
+                    'stock': initial_stock,
+                    'min_stock': int(data.get('min_stock', 5) or 5),
+                    'unit': data.get('unit') or 'pcs',
+                    'barcode': data.get('barcode'),
+                    'allow_decimal_qty': decimal_flag,
+                    'explicit_zero': bool(data.get('explicit_zero')),
+                }, db)
+                if held is not None:
+                    return held
             db.execute(
                 "INSERT INTO products (name,sku,category,price,cost_price,stock,min_stock,unit,barcode)"
                 " VALUES (?,?,?,?,?,?,?,?,?)",
-                (name, sku, data.get('category'),
-                 float(data.get('price') or 0), float(data.get('cost_price') or 0),
+                (name, sku, stored_category,
+                 float(data.get('price') or 0), cost_value,
                  initial_stock, int(data.get('min_stock', 5) or 5),
                  data.get('unit') or 'pcs', data.get('barcode'))
             )
             pid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            if 'allow_decimal_qty' in data:
+                from desktop.utils.quantities import decimal_choice
+                choice = decimal_choice(data.get('allow_decimal_qty'))
+                stored_flag = None if choice is None else (1 if choice else 0)
+                try:
+                    db.execute(
+                        "UPDATE products SET allow_decimal_qty=? WHERE id=?",
+                        (stored_flag, pid),
+                    )
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                db.execute(
+                    "UPDATE products SET cost_confirmed=? WHERE id=?",
+                    (int(cost_confirmed), pid),
+                )
+            except sqlite3.OperationalError:
+                pass
             if initial_stock > 0:
                 try:
                     db.execute(
@@ -1658,10 +2581,25 @@ class APIClient:
                     )
                 except Exception as e:
                     logger.warning(f"Stock movement log skipped: {e}")
+                card_cost = float(cost_value or 0)
+                if card_cost > 0:
+                    from desktop.utils.stock_layers import add_layer
+                    layer = add_layer(
+                        db, pid, initial_stock, card_cost,
+                        'opening', str(pid),
+                        product_name=name,
+                        purchase_unit_cost=card_cost,
+                        extra_unit_cost=0,
+                        supplier_name='Opening stock',
+                        reference_note='Inherited from the product cost. Supplier unknown.',
+                    )
+                    if layer.get('error'):
+                        db.rollback()
+                        return {'error': layer['error']}
             db.commit()
             _audit(self._user_id, self._username, 'CREATE_PRODUCT', 'inventory',
                    f"name={name} stock={initial_stock}")
-            result = {'success': True, 'id': pid}
+            result = {'success': True, 'id': pid, 'name': name}
         except sqlite3.IntegrityError as e:
             logger.warning(f"create_product integrity: {e}")
             msg = str(e).lower()
@@ -1674,59 +2612,191 @@ class APIClient:
             return {'error': f'Could not save product: {e}'}
         finally:
             db.close()
-        if result and cat_name:
-            try:
-                self.ensure_category_for_product_name(cat_name)
-            except Exception:
-                pass
         return result or {'error': 'Could not save product'}
 
-    def update_product(self, pid: int, data: dict, pin_verified=False) -> dict:
-        """
-        Update a product.
-        SECURITY: Stock changes require either:
-          - pin_verified=True (called after PIN check), OR
-          - caller is admin/superadmin (they use adjust_stock via UI with PIN)
-        Cashiers can never change stock regardless.
-        """
+    def save_product_image_bytes(self, product_id: int, data: bytes, upload_name: str = '') -> dict:
+        """Store photograph bytes under an app-chosen name. The upload name is not a path."""
+        from desktop.utils.product_photo import store_image_bytes, unsafe_filename
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known or not has_permission(client_actor(self), 'inventory.edit_info'):
+            return {'error': 'You cannot change a product photograph.', 'status': 403}
+        if upload_name and unsafe_filename(upload_name):
+            return {'error': 'That file name is not allowed.', 'status': 400}
+        if not isinstance(data, (bytes, bytearray)):
+            return {'error': 'Choose a photograph.'}
+        from mbt_paths import get_data_dir
+        folder = os.path.join(get_data_dir(), 'product-images')
+        stored = store_image_bytes(folder, int(product_id), bytes(data))
+        if stored.get('error'):
+            code = 413 if '8 MB' in stored['error'] else 400
+            return {'error': stored['error'], 'status': code}
+        filename = stored['filename']
         db = _db()
         try:
-            caller_role = getattr(self, '_role', self._role if hasattr(self, '_role') else 'cashier')
-            is_privileged = caller_role in ('admin', 'superadmin')
+            cols = {row[1] for row in db.execute("PRAGMA table_info(products)").fetchall()}
+            if 'image_path' not in cols:
+                db.execute("ALTER TABLE products ADD COLUMN image_path TEXT")
+            changed = db.execute(
+                "UPDATE products SET image_path=?, updated_at=? WHERE id=?",
+                (filename, datetime.now().isoformat(), int(product_id)),
+            )
+            if changed.rowcount != 1:
+                db.rollback()
+                from desktop.utils.product_photo import remove_product_images
+                remove_product_images(folder, int(product_id))
+                return {'error': 'Product not found.', 'status': 404}
+            db.commit()
+            keep = {filename, stored.get('thumb') or ''}
+            prefix = f'product-{int(product_id)}'
+            if os.path.isdir(folder):
+                for name in os.listdir(folder):
+                    if name in keep:
+                        continue
+                    if name.startswith(prefix + '.') or name.startswith(prefix + '-'):
+                        try:
+                            os.remove(os.path.join(folder, name))
+                        except OSError:
+                            pass
+            _audit(self._user_id, self._username, 'PRODUCT_IMAGE', 'inventory',
+                   f"user_id={self._user_id} pid={product_id} image={filename} "
+                   f"{stored.get('width')}x{stored.get('height')}")
+            return {
+                'success': True,
+                'image_path': filename,
+                'thumb': stored.get('thumb') or '',
+                'width': stored.get('width'),
+                'height': stored.get('height'),
+            }
+        finally:
+            db.close()
 
-            # Block direct stock manipulation from cashiers always
-            if 'stock' in data and not pin_verified and not is_privileged:
-                _audit(self._user_id, self._username,
-                       'STOCK_ADJUST_BLOCKED', 'inventory',
-                       f"pid={pid} attempted_stock={data['stock']} role={caller_role}")
-                return {'error': 'Stock adjustment requires Super-Admin PIN.'}
+    def save_product_image(self, product_id: int, source_path: str) -> dict:
+        """Store a product photograph beside the shop database and link it."""
+        from desktop.utils.product_photo import MAX_IMAGE_BYTES
+        source_path = (source_path or '').strip()
+        if not source_path or not os.path.isfile(source_path):
+            return {'error': 'Choose a photograph first.'}
+        try:
+            with open(source_path, 'rb') as handle:
+                data = handle.read(MAX_IMAGE_BYTES + 1)
+        except OSError:
+            return {'error': 'That photograph could not be read.'}
+        return self.save_product_image_bytes(int(product_id), data)
+
+    def clear_product_image(self, product_id: int) -> dict:
+        """Remove a product photograph and show the empty photo tile again."""
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known or not has_permission(client_actor(self), 'inventory.edit_info'):
+            return {'error': 'You cannot change a product photograph.', 'status': 403}
+        from mbt_paths import get_data_dir
+        from desktop.utils.product_photo import remove_product_images
+        folder = os.path.join(get_data_dir(), 'product-images')
+        remove_product_images(folder, int(product_id))
+        db = _db()
+        try:
+            changed = db.execute(
+                "UPDATE products SET image_path=NULL, updated_at=? WHERE id=?",
+                (datetime.now().isoformat(), int(product_id)),
+            )
+            if changed.rowcount != 1:
+                db.rollback()
+                return {'error': 'Product not found.', 'status': 404}
+            db.commit()
+            _audit(self._user_id, self._username, 'PRODUCT_IMAGE_CLEAR', 'inventory',
+                   f"user_id={self._user_id} pid={product_id}")
+            return {'success': True, 'image_path': ''}
+        finally:
+            db.close()
+
+    def update_product(self, pid: int, data: dict, pin_verified=False) -> dict:
+        """Update a product. Stock changes go through adjust_stock only."""
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        if role == 'viewer':
+            return {'error': 'You cannot change this product.', 'status': 403}
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known or not has_permission(client_actor(self), 'inventory.edit_info'):
+            return {'error': 'You cannot change this product.', 'status': 403}
+        if 'name' in data and not str(data.get('name') or '').strip():
+            return {'error': 'Product name is required.', 'status': 400}
+        if 'category' in data:
+            resolved = self.resolve_product_category(data.get('category'))
+            if resolved.get('error'):
+                return resolved
+            data = dict(data)
+            data['category'] = resolved.get('category') or ''
+        for key in ('price', 'cost_price'):
+            if key not in data or data[key] in (None, ''):
+                continue
+            try:
+                if float(data[key]) < 0:
+                    return {'error': 'Price and cost cannot be negative.', 'status': 400}
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid price.', 'status': 400}
+        db = _db()
+        try:
+            if 'stock' in data:
+                return {
+                    'error': 'Change stock through the protected Adjust Stock action.',
+                    'status': 403,
+                }
 
             # Get current values for audit trail
             old = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+            if not old:
+                return {'error': 'Product not found.', 'status': 404}
+            if 'is_active' in data:
+                try:
+                    new_active = 1 if int(data.get('is_active') or 0) else 0
+                except (TypeError, ValueError):
+                    return {'error': 'Enter a valid product status.', 'status': 400}
+                old_active = 1 if int(old['is_active'] or 0) else 0
+                if new_active != old_active and not has_permission(client_actor(self), 'inventory.delete'):
+                    return {
+                        'error': 'Only an administrator can remove a product.',
+                        'status': 403,
+                    }
 
+            if 'cost_price' in data:
+                raw_cost = data.get('cost_price')
+                if raw_cost in (None, ''):
+                    data['cost_price'] = None
+                    data['cost_confirmed'] = 0
+                else:
+                    cost_value = round(float(raw_cost), 4)
+                    old_cost = old['cost_price'] if old is not None and 'cost_price' in old.keys() else None
+                    try:
+                        old_number = None if old_cost is None else float(old_cost)
+                    except (TypeError, ValueError):
+                        old_number = None
+                    if cost_value == 0 and not data.get('explicit_zero'):
+                        if old_number is not None and old_number > 0:
+                            return {
+                                'error': 'Enter a buying price, or mark this product as free stock.',
+                                'status': 400,
+                            }
+                        data['cost_confirmed'] = 0
+                    else:
+                        data['cost_confirmed'] = 1
+                    data['cost_price'] = cost_value
+            if 'allow_decimal_qty' in data:
+                from desktop.utils.quantities import decimal_choice
+                choice = decimal_choice(data.get('allow_decimal_qty'))
+                data['allow_decimal_qty'] = None if choice is None else (1 if choice else 0)
+            if not getattr(self, '_approved_product_write', False):
+                from backend.product_requests import hold_update
+                held = hold_update(self, db, old, data)
+                if held is not None:
+                    return held
             fields, values = [], []
-            for field in ('name','sku','category','price','cost_price',
-                          'min_stock','unit','barcode','is_active'):
+            for field in ('name','sku','category','price','cost_price','cost_confirmed',
+                          'min_stock','unit','barcode','is_active','allow_decimal_qty'):
                 if field in data:
                     fields.append(f"{field}=?"); values.append(data[field])
-
-            # Stock adjustment — only reaches here if pin_verified=True
-            if 'stock' in data and pin_verified:
-                old_stock = round(float((old['stock'] if old else 0) or 0), 4)
-                new_stock  = round(float(data['stock']), 4)
-                qty_change = round(new_stock - old_stock, 4)
-                fields.append("stock=?"); values.append(new_stock)
-                # Mandatory movement log
-                db.execute(
-                    "INSERT INTO stock_movements "
-                    "(product_id,product_name,movement_type,qty_before,qty_change,"
-                    "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (pid, old['name'] if old else str(pid), 'MANUAL_ADJUST',
-                     old_stock, qty_change, new_stock,
-                     f"EDIT_pid={pid}",
-                     data.get('adjust_reason', 'Manual stock correction by superadmin'),
-                     self._user_id, self._username or 'system')
-                )
 
             if fields:
                 fields.append("updated_at=?"); values.append(datetime.now().isoformat())
@@ -1734,8 +2804,24 @@ class APIClient:
                 db.execute(f"UPDATE products SET {','.join(fields)} WHERE id=?", values)
                 db.commit()
 
+            changes = []
+            if old is not None:
+                for key in ('name', 'sku', 'barcode', 'category', 'price', 'cost_price', 'unit', 'min_stock', 'is_active', 'allow_decimal_qty'):
+                    if key not in data:
+                        continue
+                    before = old[key] if key in old.keys() else ''
+                    after = data[key]
+                    if key in ('price', 'cost_price', 'min_stock', 'is_active'):
+                        try:
+                            changed = float(before or 0) != float(after or 0)
+                        except (TypeError, ValueError):
+                            changed = str(before) != str(after)
+                    else:
+                        changed = str(before or '') != str(after or '')
+                    if changed:
+                        changes.append(f"{key} {before}->{after}")
             _audit(self._user_id, self._username, 'UPDATE_PRODUCT', 'inventory',
-                   f"pid={pid} fields={list(data.keys())} pin_verified={pin_verified}")
+                   f"pid={pid} " + (", ".join(changes) or f"fields={list(data.keys())}"))
             result_ok = True
         except sqlite3.IntegrityError as e:
             logger.warning(f"update_product integrity: {e}")
@@ -1748,85 +2834,292 @@ class APIClient:
             return {'error': f'Could not update product: {e}'}
         finally:
             db.close()
-        if result_ok and 'category' in data and (data.get('category') or '').strip():
-            try:
-                self.ensure_category_for_product_name(data['category'])
-            except Exception:
-                pass
         return {'success': True}
 
-    def adjust_stock(self, pid: int, new_qty, reason: str,
-                     expected_stock=None) -> dict:
+    def adjust_stock(self, pid: int, new_qty, reason: str = '',
+                     fourth=None, *, pin=None, pin_username: str = '', expected_stock=None,
+                     idempotency_key: str = '', business_date: str = '',
+                     offline: bool = False, backdate_reason: str = '') -> dict:
         """
-        Superadmin-only direct stock adjustment.
-        Caller MUST have verified PIN before calling this.
-        Supports decimal quantities (e.g. 89.75 after quarter sales).
+        Super-admin stock adjustment.
+
+        Absolute form: adjust_stock(product_id, new_quantity, reason, pin=...).
+        Direction form: adjust_stock(product_id, 'add'|'remove'|'set', quantity, reason, pin=...).
+        A reduction by anyone except the signed-in Super Admin requires the PIN.
         """
-        if self._role != 'superadmin':
-            return {'error': 'Only Super-Admin can adjust stock quantities.'}
-        try:
-            import math
-            new_qty = round(float(new_qty), 4)
-        except (TypeError, ValueError):
-            return {'error': 'Enter a valid stock quantity.'}
-        if not math.isfinite(new_qty) or not 0 <= new_qty <= 999999:
-            return {'error': 'Stock quantity is outside the allowed range.'}
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'inventory.adjust_stock'):
+            return {
+                'error': 'Only Super-Admin can adjust stock quantities.',
+                'status': 403,
+            }
+        direction = None
+        absolute = None
+        if isinstance(new_qty, str):
+            direction = new_qty.strip().lower()
+            quantity = reason
+            reason = '' if fourth is None else fourth
+        else:
+            absolute = new_qty
+            quantity = None
+            if fourth not in (None, '') and expected_stock is None:
+                expected_stock = fourth
+        return self._apply_stock_adjustment(
+            pid, direction, quantity, absolute, str(reason or ''),
+            pin=pin, pin_username=pin_username, expected_stock=expected_stock,
+            idempotency_key=idempotency_key,
+            business_date=business_date, offline=offline,
+            backdate_reason=backdate_reason,
+        )
+
+    def _apply_stock_adjustment(self, pid, direction, quantity, absolute, reason, *,
+                                pin, pin_username='', expected_stock, idempotency_key='',
+                                business_date='', offline=False,
+                                backdate_reason='') -> dict:
+        import math
+        from desktop.utils.option_lists import (
+            STOCK_DECREASE_REASONS, STOCK_INCREASE_REASONS,
+        )
+        from desktop.utils.security import _pin_hash
+
+        def _number(value):
+            rounded = round(float(value), 4)
+            if abs(rounded - round(rounded)) < 1e-9:
+                return int(round(rounded))
+            return rounded
+
+        def _qty_text(value) -> str:
+            return f'{float(value):.4f}'.rstrip('0').rstrip('.') or '0'
+
         reason = str(reason or '').strip()
+        if direction is not None and direction not in ('add', 'remove', 'set'):
+            return {'error': 'Choose add, remove, or set.', 'status': 400}
+        from desktop.utils.quantities import QuantityError, parse_quantity
+        try:
+            amount = parse_quantity(
+                quantity if direction else absolute,
+                allow_zero=direction in (None, 'set'),
+            )
+        except QuantityError as exc:
+            return {'error': str(exc), 'status': 400}
+        except (TypeError, ValueError):
+            return {'error': 'Enter a valid stock quantity.', 'status': 400}
+        if not math.isfinite(amount):
+            return {'error': 'Enter a valid stock quantity.', 'status': 400}
+        if direction in ('add', 'remove') and amount <= 0:
+            return {'error': 'Enter a quantity greater than zero.', 'status': 400}
+        if direction == 'set' and (amount < 0 or amount > 999999):
+            return {'error': 'Stock quantity is outside the allowed range.', 'status': 400}
+        if direction is None and (amount < 0 or amount > 999999):
+            return {'error': 'Stock quantity is outside the allowed range.', 'status': 400}
         if not reason:
-            return {'error': 'A reason is required for stock adjustments.'}
+            return {'error': 'A reason is required for stock adjustments.', 'status': 400}
+
         db = _db()
         try:
             row = db.execute(
-                "SELECT id, name, stock FROM products WHERE id=?", (pid,)
+                "SELECT id, name, stock, cost_price, unit, allow_decimal_qty FROM products WHERE id=?",
+                (pid,),
             ).fetchone()
             if not row:
-                return {'error': 'Product not found'}
-            old_stock  = round(float(row['stock'] or 0), 4)
+                return {'error': 'Product not found', 'status': 404}
+            try:
+                amount = parse_quantity(
+                    amount, row['unit'], allow_zero=direction in (None, 'set'),
+                    decimal_qty=row['allow_decimal_qty'] if 'allow_decimal_qty' in row.keys() else None,
+                )
+            except QuantityError as exc:
+                message = str(exc)
+                if 'whole units' in message:
+                    message = f"'{row['name']}' is sold in whole units."
+                return {'error': message, 'status': 400}
+            old_stock = round(float(row['stock'] or 0), 4)
+            if direction == 'add':
+                new_stock = round(old_stock + amount, 4)
+                signed = amount
+            elif direction == 'remove':
+                new_stock = round(old_stock - amount, 4)
+                signed = -amount
+            else:
+                new_stock = amount
+                signed = round(new_stock - old_stock, 4)
+            if new_stock < 0 or new_stock > 999999:
+                return {'error': 'Stock quantity is outside the allowed range.', 'status': 400}
+            if abs(signed) < 1e-9:
+                return {'success': True, 'no_op': True, 'old_stock': _number(old_stock),
+                        'new_stock': _number(old_stock)}
             if (
                 expected_stock is not None
                 and round(float(expected_stock), 4) != old_stock
             ):
                 return {
                     'error': 'Stock changed. Refresh and review the latest quantity.',
-                    'current_stock': old_stock,
+                    'current_stock': _number(old_stock),
+                    'status': 409,
                 }
-            qty_change = round(new_qty - old_stock, 4)
+            decreasing = signed < 0
+            if direction is not None:
+                catalog = STOCK_DECREASE_REASONS if decreasing else STOCK_INCREASE_REASONS
+                other = reason.startswith('Other:') and bool(reason[6:].strip())
+                if reason not in catalog and not other:
+                    return {'error': 'That reason does not match this stock change.', 'status': 400}
+            if (self._role or '').lower() == 'superadmin':
+                _audit(
+                    self._user_id, self._username, 'SUPERADMIN_SESSION_AUTH', 'security',
+                    f'stock_adjust pid={pid} pin_skipped=session',
+                )
+            elif decreasing:
+                blocked, retry_after = _pin_failures_blocked(self._user_id)
+                if blocked:
+                    return {
+                        'error': 'Too many PIN attempts. Wait and try again.',
+                        'status': 429,
+                        'retry_after': retry_after,
+                    }
+                from desktop.utils.superadmin_pin import gate_personal_pin
+                supplied_name = pin_username or getattr(self, '_authoriser_username', '') or ''
+                gate = gate_personal_pin(db, '' if pin is None else str(pin), supplied_name)
+                if gate:
+                    _audit(
+                        self._user_id, self._username, 'SUPERADMIN_PIN_FAIL', 'security',
+                        f'stock_adjust pid={pid} result=fail authoriser={supplied_name}',
+                    )
+                    db.commit()
+                    return gate
+
+            from desktop.utils.shop_time import shop_today
+            move_day = (str(business_date or '').strip()[:10] or shop_today().isoformat())
+            held = self._maybe_hold_backdate('stock_adjustment', move_day, {
+                'product_id': pid,
+                'direction': direction,
+                'quantity': amount,
+                'new_qty': amount if direction is None else None,
+                'reason': reason,
+                'expected_stock': expected_stock,
+                'client_token': idempotency_key,
+                'business_date': move_day,
+                'backdate_reason': (backdate_reason or '').strip(),
+                'offline': bool(offline),
+            })
+            if held:
+                return held
+            db.execute('BEGIN IMMEDIATE')
+            movement_ref = (idempotency_key or '').strip() or f'ADJUST_pid={pid}'
+            if (idempotency_key or '').strip():
+                prior = db.execute(
+                    "SELECT id FROM stock_movements WHERE reference=? LIMIT 1",
+                    (movement_ref,),
+                ).fetchone()
+                if prior:
+                    db.rollback()
+                    return {'success': True, 'duplicate': True}
+            current = db.execute(
+                "SELECT COALESCE(stock,0) AS stock FROM products WHERE id=?", (pid,)
+            ).fetchone()
+            current_stock = round(float(current['stock'] if current else 0), 4)
+            if current_stock != old_stock or (
+                expected_stock is not None
+                and round(float(expected_stock), 4) != current_stock
+            ):
+                db.rollback()
+                return {
+                    'error': 'Stock changed. Refresh and review the latest quantity.',
+                    'current_stock': _number(current_stock),
+                    'status': 409,
+                }
             changed = db.execute(
                 "UPDATE products SET stock=?, updated_at=? "
                 "WHERE id=? AND COALESCE(stock,0)=?",
-                (new_qty, datetime.now().isoformat(), pid, old_stock),
+                (new_stock, datetime.now().isoformat(), pid, current_stock),
             )
             if changed.rowcount != 1:
                 db.rollback()
-                return {'error': 'Stock changed. Refresh and try again.'}
+                return {'error': 'Stock changed. Refresh and try again.', 'status': 409}
+            from desktop.utils.shop_time import shop_today as _shop_today
+            if move_day < _shop_today().isoformat():
+                note = (backdate_reason or '').strip()
+                if len(note) < 3 or note == 'Other':
+                    db.rollback()
+                    return {
+                        'error': 'Choose a reason for this past adjustment date. If you choose Other, write what happened.',
+                        'status': 400,
+                    }
+                if note not in reason:
+                    reason = f'{reason} — {note}'
             db.execute(
                 "INSERT INTO stock_movements "
                 "(product_id,product_name,movement_type,qty_before,qty_change,"
                 "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (pid, row['name'], 'SUPERADMIN_ADJUST',
-                 old_stock, qty_change, new_qty,
-                 f"ADJUST_pid={pid}", reason,
-                 self._user_id, self._username or 'superadmin')
+                 current_stock, signed, new_stock,
+                 movement_ref, reason,
+                 self._user_id, self._username or 'superadmin'),
             )
             mov_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            move_cols = {item[1] for item in db.execute("PRAGMA table_info(stock_movements)")}
+            if 'business_date' not in move_cols:
+                db.execute("ALTER TABLE stock_movements ADD COLUMN business_date TEXT")
+            db.execute(
+                "UPDATE stock_movements SET business_date=? WHERE id=?",
+                (move_day, mov_id),
+            )
+            from desktop.utils.stock_layers import add_layer, consume_available_cost
+            if signed > 0:
+                known_cost = float(row['cost_price'] or 0)
+                layer = (
+                    add_layer(db, pid, signed, known_cost, 'adjust', str(mov_id))
+                    if known_cost > 0
+                    else {'success': True, 'uncosted': signed}
+                )
+            else:
+                layer = consume_available_cost(
+                    db, pid, abs(signed), reference=movement_ref,
+                )
+            if layer.get('error'):
+                db.rollback()
+                return {'error': layer['error'], 'status': 400}
+            shown_direction = direction or ('remove' if decreasing else 'add')
+            shown_qty = amount if direction in ('add', 'remove') else abs(signed)
+            db.execute(
+                "INSERT INTO audit_log (user_id,username,action,module,details) "
+                "VALUES (?,?,?,?,?)",
+                (self._user_id, self._username or 'superadmin', 'STOCK_ADJUSTED',
+                 'inventory',
+                 f"pid={pid} direction={shown_direction} quantity={_qty_text(shown_qty)} "
+                 f"{_qty_text(current_stock)}→{_qty_text(new_stock)} reason={reason}"),
+            )
             try:
-                cost_row = db.execute(
-                    "SELECT cost_price FROM products WHERE id=?", (pid,)
-                ).fetchone()
-                unit_cost = float(cost_row['cost_price'] or 0) if cost_row else 0
                 from desktop.utils.accounting_hooks import post_stock_adjust_journal
-                post_stock_adjust_journal(
+                posted = post_stock_adjust_journal(
                     db, product_id=pid, product_name=row['name'],
-                    qty_change=qty_change, unit_cost=unit_cost, reason=reason,
-                    movement_id=mov_id, user_id=self._user_id,
-                    username=self._username or 'superadmin', safe=True)
-            except Exception as _je:
-                logger.error('stock adjust accounting: %s', _je, exc_info=True)
+                    qty_change=signed, unit_cost=float(row['cost_price'] or 0),
+                    reason=reason, movement_id=mov_id, user_id=self._user_id,
+                    username=self._username or 'superadmin', safe=False)
+            except Exception as journal_error:
+                logger.error('stock adjust accounting: %s', journal_error, exc_info=True)
+                db.rollback()
+                return {'error': 'Could not post the stock adjustment.', 'status': 500}
+            if (
+                isinstance(posted, dict)
+                and posted.get('error')
+                and not posted.get('success')
+                and not posted.get('skipped')
+            ):
+                db.rollback()
+                return {'error': 'Could not post the stock adjustment.', 'status': 500}
             db.commit()
-            _audit(self._user_id, self._username,
-                   'STOCK_ADJUSTED', 'inventory',
-                   f"pid={pid} name={row['name']} {old_stock}→{new_qty} reason={reason}")
-            return {'success': True, 'old_stock': old_stock, 'new_stock': new_qty}
+            return {
+                'success': True,
+                'old_stock': _number(current_stock),
+                'new_stock': _number(new_stock),
+            }
+        except sqlite3.Error as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('stock adjust failed: %s', exc, exc_info=True)
+            return {'error': 'Could not adjust stock.', 'status': 500}
         finally:
             db.close()
 
@@ -1847,12 +3140,28 @@ class APIClient:
             return {'error': 'Supplier name is required.'}
         db = _db()
         try:
+            existing = db.execute(
+                "SELECT id, name FROM suppliers WHERE lower(trim(name))=lower(trim(?))",
+                (name,),
+            ).fetchone()
+            if existing:
+                return {
+                    'error': (
+                        f"A supplier named {existing['name']} already exists. "
+                        "A similar name is kept as its own supplier. This exact name is not merged."
+                    ),
+                    'id': existing['id'],
+                    'status': 409,
+                }
             db.execute(
-                "INSERT INTO suppliers (name,phone,email,address,notes) VALUES (?,?,?,?,?)",
+                "INSERT INTO suppliers (name,phone,email,address,notes,contact_name,tax_pin) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (name, (data.get('phone') or '').strip(),
                  (data.get('email') or '').strip(),
                  (data.get('address') or '').strip(),
-                 (data.get('notes') or '').strip()),
+                 (data.get('notes') or '').strip(),
+                 (data.get('contact_name') or '').strip(),
+                 (data.get('tax_pin') or '').strip()),
             )
             db.commit()
             sid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -1863,13 +3172,30 @@ class APIClient:
             db.close()
 
     def update_supplier(self, sid: int, data: dict) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        actor = client_actor(self)
+        if actor.get('role') and not has_permission(actor, 'supplier.manage'):
+            return {'error': 'You cannot edit a supplier.', 'status': 403}
         db = _db()
         try:
+            before = _row(db.execute(
+                "SELECT name, phone, email, address, notes, contact_name, tax_pin, is_active "
+                "FROM suppliers WHERE id=?",
+                (sid,),
+            ))
+            if not before:
+                return {'error': 'Supplier not found.', 'status': 404}
             fields, vals = [], []
-            for f in ('name', 'phone', 'email', 'address', 'notes', 'is_active'):
-                if f in data:
-                    fields.append(f"{f}=?")
-                    vals.append(data[f])
+            changes = []
+            for field in ('name', 'phone', 'email', 'address', 'notes', 'contact_name', 'tax_pin', 'is_active'):
+                if field not in data or data[field] is None:
+                    continue
+                fields.append(f"{field}=?")
+                vals.append(data[field])
+                old = '' if before.get(field) is None else str(before.get(field))
+                new = '' if data[field] is None else str(data[field])
+                if old != new:
+                    changes.append(f"{field} {old}->{new}")
             if not fields:
                 return {'error': 'No fields to update.'}
             fields.append("updated_at=?")
@@ -1878,96 +3204,2337 @@ class APIClient:
             db.execute(
                 f"UPDATE suppliers SET {', '.join(fields)} WHERE id=?", vals)
             db.commit()
+            _audit(
+                self._user_id, self._username, 'UPDATE_SUPPLIER', 'inventory',
+                f"id={sid} " + (", ".join(changes) if changes else "no visible change"),
+            )
             return {'success': True}
         finally:
             db.close()
 
     def receive_stock(self, product_id: int, qty_add: float, *,
                       supplier_id: int = None, notes: str = '',
-                      unit_cost: float = None) -> dict:
-        """Receive stock from a supplier (PURCHASE movement). Superadmin only."""
-        if self._role != 'superadmin':
-            return {'error': 'Only Super-Admin can receive stock.'}
-        qty_add = round(float(qty_add or 0), 4)
-        if qty_add <= 0:
-            return {'error': 'Quantity to receive must be greater than zero.'}
+                      unit_cost: float = None, client_token: str = '') -> dict:
+        """One product on a supplier delivery. Authorized roles, no extra PIN."""
+        result = self.receive_delivery(
+            supplier_id,
+            [{'product_id': product_id, 'quantity': qty_add, 'unit_cost': unit_cost}],
+            notes=notes,
+            client_token=client_token,
+        )
+        if result.get('error'):
+            return result
+        line = (result.get('lines') or [{}])[0]
+        return {
+            'success': True,
+            'duplicate': bool(result.get('duplicate')),
+            'old_stock': line.get('old_stock'),
+            'new_stock': line.get('new_stock'),
+            'supplier_id': result.get('supplier_id'),
+            'supplier_name': result.get('supplier_name'),
+            'receipt_number': result.get('receipt_number'),
+            'receipt_id': result.get('receipt_id'),
+        }
+
+    def receive_delivery(self, supplier_id, lines, *,
+                         reference: str = '', notes: str = '',
+                         client_token: str = '', payment_amount=0,
+                         payment_method: str = '', payment_reference: str = '',
+                         due_date: str = '', effective_date: str = '',
+                         delivery_extra=None, offline: bool = False,
+                         backdate_reason: str = '') -> dict:
+        """One supplier delivery, many products, one receipt. Atomic."""
+        from desktop.utils.security import client_actor, has_permission
+        actor = client_actor(self)
+        role = (self._role or '').lower()
+        if role and role not in ('cashier', 'manager', 'admin', 'superadmin'):
+            return {'error': 'You cannot receive supplier stock.', 'status': 403}
+        if role and not has_permission(actor, 'inventory.receive'):
+            return {'error': 'You cannot receive supplier stock.', 'status': 403}
+        try:
+            supplier_id = int(supplier_id) if supplier_id not in (None, '', 0, '0') else None
+        except (TypeError, ValueError):
+            return {'error': 'Select a supplier.'}
+        if not supplier_id:
+            return {'error': 'Select a supplier.'}
+        cleaned = []
+        seen = set()
+        for raw in lines or []:
+            from desktop.utils.quantities import QuantityError, parse_quantity
+            try:
+                pid = int(raw.get('product_id'))
+                qty = parse_quantity(raw.get('quantity'), allow_zero=True)
+            except QuantityError as exc:
+                return {'error': str(exc), 'status': 400}
+            except (TypeError, ValueError, AttributeError):
+                return {'error': 'Each line needs a product and a quantity.'}
+            if qty < 0 or qty > 999999:
+                return {'error': 'Quantity to receive must be greater than zero.'}
+            try:
+                rejected = parse_quantity(raw.get('rejected_qty') or 0, allow_zero=True)
+            except QuantityError as exc:
+                return {'error': str(exc), 'status': 400}
+            if rejected < 0:
+                return {'error': 'Rejected quantity cannot be negative.'}
+            if qty <= 0 and rejected <= 0:
+                return {'error': 'Quantity to receive must be greater than zero.'}
+            ordered_raw = raw.get('ordered_qty')
+            ordered = None
+            if ordered_raw not in (None, ''):
+                try:
+                    ordered = parse_quantity(ordered_raw, allow_zero=True)
+                except QuantityError as exc:
+                    return {'error': str(exc), 'status': 400}
+                if ordered < 0:
+                    return {'error': 'Ordered quantity cannot be negative.'}
+            if pid in seen:
+                return {'error': 'Each product can appear once on a delivery.'}
+            seen.add(pid)
+            cost = raw.get('unit_cost')
+            try:
+                cost = round(float(cost), 4) if cost not in (None, '') else None
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid purchase cost.'}
+            if cost is not None and cost < 0:
+                return {'error': 'Purchase cost cannot be negative.'}
+            if cost == 0 and not raw.get('explicit_zero'):
+                return {
+                    'error': 'Enter a buying price, or mark the line as free stock.',
+                    'status': 400,
+                }
+            try:
+                extra = round(float(raw.get('extra_unit_cost') or 0), 4)
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid extra delivery cost.'}
+            if extra < 0:
+                return {'error': 'Extra delivery cost cannot be negative.'}
+            raw_sell = raw.get('sell_price')
+            sell_price = None
+            if raw_sell not in (None, ''):
+                try:
+                    sell_price = round(float(raw_sell), 4)
+                except (TypeError, ValueError):
+                    return {'error': 'Enter a valid batch selling price, or leave it blank.'}
+                if sell_price < 0:
+                    return {'error': 'Batch selling price cannot be negative.'}
+            cleaned.append({
+                'product_id': pid, 'quantity': qty,
+                'unit_cost': cost, 'extra_unit_cost': extra,
+                'rejected_qty': rejected,
+                'ordered_qty': ordered,
+                'explicit_zero': bool(raw.get('explicit_zero')) and cost == 0,
+                'allow_excess': bool(raw.get('allow_excess')),
+                'sell_price': sell_price,
+            })
+        if not cleaned:
+            return {'error': 'Add at least one product.'}
+        token = (client_token or '').strip()
+        db = _db()
+        try:
+            sup = db.execute(
+                "SELECT id, name FROM suppliers WHERE id=? AND COALESCE(is_active,1)=1",
+                (supplier_id,),
+            ).fetchone()
+            if not sup:
+                return {'error': 'Supplier not found'}
+            supplier_name = sup['name'] or ''
+            from desktop.utils.quantities import QuantityError, parse_quantity
+            for line in cleaned:
+                prod = db.execute(
+                    "SELECT name, unit, allow_decimal_qty FROM products WHERE id=?",
+                    (line['product_id'],),
+                ).fetchone()
+                if not prod:
+                    return {'error': 'Product was not found.'}
+                flag = prod['allow_decimal_qty'] if 'allow_decimal_qty' in prod.keys() else None
+                try:
+                    line['quantity'] = parse_quantity(
+                        line['quantity'], prod['unit'], allow_zero=True, decimal_qty=flag,
+                    )
+                    line['rejected_qty'] = parse_quantity(
+                        line.get('rejected_qty') or 0, prod['unit'], allow_zero=True, decimal_qty=flag,
+                    )
+                    if line.get('ordered_qty') is not None:
+                        line['ordered_qty'] = parse_quantity(
+                            line['ordered_qty'], prod['unit'], allow_zero=True, decimal_qty=flag,
+                        )
+                except QuantityError as exc:
+                    message = str(exc)
+                    if 'whole units' in message:
+                        message = f"'{prod['name']}' is sold in whole units."
+                    return {'error': message, 'status': 400}
+                ordered = line.get('ordered_qty')
+                arrived = float(line['quantity']) + float(line.get('rejected_qty') or 0)
+                if ordered is not None and arrived - float(ordered) > 0.00001:
+                    if not line.get('allow_excess'):
+                        return {
+                            'error': (
+                                f"{prod['name']} is more than ordered. "
+                                "Confirm the extra quantity before saving."
+                            ),
+                            'status': 400,
+                        }
+                    if role and not has_permission(actor, 'restock.manage'):
+                        return {
+                            'error': 'A manager must confirm a quantity above what was ordered.',
+                            'status': 403,
+                        }
+            from desktop.utils.shop_time import shop_today
+            delivery_day = (str(effective_date or '').strip()[:10] or shop_today().isoformat())
+            held = self._maybe_hold_backdate('supplier_delivery', delivery_day, {
+                'supplier_id': supplier_id,
+                'lines': cleaned,
+                'reference': reference,
+                'notes': notes,
+                'client_token': token,
+                'payment_amount': payment_amount,
+                'payment_method': payment_method,
+                'payment_reference': payment_reference,
+                'due_date': due_date,
+                'effective_date': delivery_day,
+                'delivery_extra': delivery_extra,
+                'backdate_reason': (backdate_reason or '').strip(),
+                'offline': bool(offline),
+            })
+            if held:
+                return held
+            for _attempt in range(5):
+                saved = self._write_delivery(
+                    db, supplier_id, supplier_name, cleaned,
+                    reference, notes, token, number_offset=_attempt,
+                    payment_amount=payment_amount, payment_method=payment_method,
+                    payment_reference=payment_reference, due_date=due_date,
+                    effective_date=effective_date, delivery_extra=delivery_extra,
+                )
+                if saved.get('retry'):
+                    continue
+                return saved
+            return {'error': 'Could not save that delivery. Try again.'}
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('receive_delivery: %s', exc, exc_info=True)
+            return {'error': 'Could not save that delivery.'}
+        finally:
+            db.close()
+
+    def _write_delivery(self, db, supplier_id, supplier_name, cleaned,
+                        reference, notes, token, number_offset=0, *,
+                        payment_amount=0, payment_method='', payment_reference='',
+                        due_date='', effective_date='', delivery_extra=None) -> dict:
+        """Write one delivery. Returns retry=True when the receipt number collided."""
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if token:
+                prior = db.execute(
+                    "SELECT id, receipt_number, grand_total FROM stock_receipts WHERE client_token=?",
+                    (token,),
+                ).fetchone()
+                if prior:
+                    db.rollback()
+                    return {
+                        'success': True, 'duplicate': True,
+                        'receipt_id': prior['id'],
+                        'receipt_number': prior['receipt_number'],
+                        'grand_total': prior['grand_total'],
+                        'supplier_id': supplier_id,
+                        'supplier_name': supplier_name,
+                    }
+            day = datetime.now().strftime('%Y%m%d')
+            prefix = f'RCV-{day}-'
+            latest = db.execute(
+                "SELECT receipt_number FROM stock_receipts WHERE receipt_number LIKE ? "
+                "ORDER BY receipt_number DESC LIMIT 1",
+                (prefix + '%',),
+            ).fetchone()
+            seq = 1
+            if latest and latest['receipt_number']:
+                tail = str(latest['receipt_number']).rsplit('-', 1)[-1]
+                try:
+                    seq = int(tail) + 1
+                except ValueError:
+                    seq = 1
+            receipt_number = f"{prefix}{seq + int(number_offset):04d}"
+            now = datetime.now().isoformat()
+            ref_note = (reference or '').strip()
+            note_txt = (notes or '').strip()
+            reason = f'Received from Supplier: {supplier_name}'
+            extra = ' — '.join(bit for bit in (ref_note, note_txt) if bit)
+            if extra:
+                reason = f'{reason} — {extra}'
+            saved = []
+            grand = 0.0
+            from desktop.utils.stock_layers import add_layer, allocate_delivery_extra
+            if delivery_extra is not None:
+                preview = []
+                for line in cleaned:
+                    row = db.execute(
+                        "SELECT cost_price FROM products WHERE id=?",
+                        (line['product_id'],),
+                    ).fetchone()
+                    buy = line['unit_cost']
+                    if buy is None and row is not None:
+                        buy = round(float(row['cost_price'] or 0), 4)
+                    preview.append({
+                        'quantity': line['quantity'],
+                        'unit_cost': buy,
+                    })
+                allocated = allocate_delivery_extra(preview, delivery_extra)
+                if allocated.get('error'):
+                    return allocated
+                for line, share_line in zip(cleaned, preview):
+                    line['extra_unit_cost'] = share_line['extra_unit_cost']
+                grand_extra = round(float(allocated['total']), 2)
+            else:
+                grand_extra = 0.0
+            for line in cleaned:
+                row = db.execute(
+                    "SELECT id, name, sku, unit, stock, cost_price, supplier_id, "
+                    "COALESCE(is_active,1) AS is_active FROM products WHERE id=?",
+                    (line['product_id'],),
+                ).fetchone()
+                if not row:
+                    db.rollback()
+                    return {'error': 'Product not found'}
+                if not int(row['is_active'] or 0):
+                    db.rollback()
+                    return {'error': f"{row['name']} is not active."}
+                old_stock = round(float(row['stock'] or 0), 4)
+                received_qty = round(float(line['quantity'] or 0), 4)
+                rejected_qty = round(float(line.get('rejected_qty') or 0), 4)
+                explicit_zero = bool(line.get('explicit_zero'))
+                unit_cost = line['unit_cost']
+                if explicit_zero:
+                    unit_cost = 0.0
+                elif unit_cost is None:
+                    card = row['cost_price']
+                    card_cost = 0.0 if card is None else round(float(card or 0), 4)
+                    if card_cost <= 0:
+                        db.rollback()
+                        return {
+                            'error': (
+                                f"Enter a buying price for {row['name']}. "
+                                "The product card has no buying price."
+                            ),
+                            'status': 400,
+                        }
+                    unit_cost = card_cost
+                new_stock = round(old_stock + received_qty, 4)
+                line_total = round(received_qty * float(unit_cost), 2)
+                grand = round(grand + line_total, 2)
+                mov_id = None
+                if received_qty > 0:
+                    changed = db.execute(
+                        "UPDATE products SET stock=?, updated_at=? WHERE id=? AND COALESCE(stock,0)=?",
+                        (new_stock, now, row['id'], float(row['stock'] or 0)),
+                    )
+                    if changed.rowcount != 1:
+                        db.rollback()
+                        return {'error': 'Stock changed while this delivery was saving. Try again.'}
+                    if not row['supplier_id']:
+                        db.execute(
+                            "UPDATE products SET supplier_id=? WHERE id=?",
+                            (supplier_id, row['id']),
+                        )
+                    if explicit_zero:
+                        db.execute(
+                            "UPDATE products SET cost_price=0, cost_confirmed=1 WHERE id=?",
+                            (row['id'],),
+                        )
+                    elif line['unit_cost'] is not None:
+                        db.execute(
+                            "UPDATE products SET cost_price=?, cost_confirmed=1 WHERE id=?",
+                            (float(unit_cost), row['id']),
+                        )
+                    db.execute(
+                        "INSERT INTO stock_movements "
+                        "(product_id,product_name,movement_type,qty_before,qty_change,"
+                        "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (row['id'], row['name'], 'PURCHASE',
+                         old_stock, received_qty, new_stock,
+                         f"RECEIVE_sup={supplier_id}|RCV={receipt_number}", reason,
+                         self._user_id, self._username or self._role),
+                    )
+                    mov_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    if not explicit_zero:
+                        extra_cost = round(float(line.get('extra_unit_cost') or 0), 4)
+                        landed = round(float(unit_cost) + extra_cost, 4)
+                        layer = add_layer(
+                            db, row['id'], received_qty, landed,
+                            'purchase', f'{receipt_number}:{row["id"]}',
+                            supplier_id=supplier_id,
+                            supplier_name=supplier_name,
+                            reference_note=ref_note,
+                            purchase_unit_cost=float(unit_cost),
+                            extra_unit_cost=extra_cost,
+                            product_name=row['name'],
+                            username=self._username or self._role or '',
+                            sell_price=line.get('sell_price'),
+                        )
+                        if layer.get('error'):
+                            db.rollback()
+                            return {'error': layer['error']}
+                elif not row['supplier_id']:
+                    db.execute(
+                        "UPDATE products SET supplier_id=? WHERE id=?",
+                        (supplier_id, row['id']),
+                    )
+                saved.append({
+                    'product_id': row['id'], 'product_name': row['name'],
+                    'sku': row['sku'] or '', 'unit': row['unit'] or '',
+                    'quantity': received_qty, 'rejected_qty': rejected_qty,
+                    'ordered_qty': line.get('ordered_qty'),
+                    'unit_cost': float(unit_cost),
+                    'line_total': line_total, 'old_stock': old_stock,
+                    'new_stock': new_stock if received_qty > 0 else old_stock,
+                    'movement_id': mov_id,
+                })
+            from desktop.utils.supplier_payables import ensure_schema as _supplier_schema
+            _supplier_schema(db)
+            due = str(due_date or '').strip()[:10] or None
+            effective = str(effective_date or '').strip()[:10] or now[:10]
+            db.execute(
+                "INSERT INTO stock_receipts "
+                "(receipt_number,supplier_id,reference_note,notes,grand_total,"
+                "user_id,username,client_token,created_at,status,due_date,effective_date) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (receipt_number, supplier_id, ref_note, note_txt, grand,
+                 self._user_id, self._username or self._role, token or None, now, 'posted',
+                 due, effective),
+            )
+            receipt_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            for line in saved:
+                db.execute(
+                    "INSERT INTO stock_receipt_lines "
+                    "(receipt_id,product_id,product_name,quantity,unit_cost,line_total,movement_id,"
+                    "rejected_qty,ordered_qty) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (receipt_id, line['product_id'], line['product_name'],
+                     line['quantity'], line['unit_cost'], line['line_total'],
+                     line['movement_id'], line.get('rejected_qty') or 0,
+                     line.get('ordered_qty')),
+                )
+            paid_now = 0.0
+            try:
+                paid_now = round(float(payment_amount or 0), 2)
+            except (TypeError, ValueError):
+                db.rollback()
+                return {'error': 'Enter a valid amount paid.'}
+            if paid_now < 0:
+                db.rollback()
+                return {'error': 'Amount paid cannot be negative.'}
+            payment = None
+            if grand_extra:
+                grand = round(grand + grand_extra, 2)
+                db.execute(
+                    "UPDATE stock_receipts SET grand_total=? WHERE id=?",
+                    (grand, receipt_id),
+                )
+            if paid_now > 0:
+                from desktop.utils.supplier_payables import apply_receipt_payment
+                payment = apply_receipt_payment(
+                    db, self, receipt_id, supplier_id, paid_now,
+                    payment_method, payment_reference,
+                )
+            from desktop.utils.accounting_hooks import post_stock_receipt_journal
+            posted_journal = post_stock_receipt_journal(
+                db, receipt_id,
+                user_id=self._user_id,
+                username=self._username or self._role or '',
+                safe=False,
+            )
+            if not posted_journal.get('success') and not posted_journal.get('skipped'):
+                db.rollback()
+                return {'error': posted_journal.get('error') or 'The delivery journal was not posted.'}
+            db.commit()
+            _audit(self._user_id, self._username, 'RECEIVE_STOCK', 'inventory',
+                   f"receipt={receipt_number} supplier={supplier_id} lines={len(saved)} total={grand}")
+            outstanding = round(grand - min(paid_now, grand), 2)
+            result = {
+                'success': True, 'receipt_id': receipt_id,
+                'receipt_number': receipt_number, 'supplier_id': supplier_id,
+                'supplier_name': supplier_name, 'reference': ref_note,
+                'notes': note_txt, 'grand_total': grand, 'lines': saved,
+                'amount_paid': round(min(paid_now, grand), 2),
+                'outstanding': outstanding,
+                'payment': payment,
+            }
+            from desktop.utils.security import client_actor, redact_cost_fields, sees_product_cost
+            if (self._role or '') and not sees_product_cost(client_actor(self)):
+                redact_cost_fields(result)
+            return result
+        except sqlite3.IntegrityError:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'retry': True}
+
+    def list_stock_receipts(self, limit: int = 30) -> list:
+        db = _db()
+        try:
+            rows = db.execute(
+                "SELECT r.id, r.receipt_number, r.supplier_id, r.reference_note, r.notes, "
+                "r.grand_total, r.username, r.created_at, COALESCE(r.status,'posted') AS status, "
+                "r.due_date, r.effective_date, s.name AS supplier_name "
+                "FROM stock_receipts r LEFT JOIN suppliers s ON s.id=r.supplier_id "
+                "ORDER BY r.id DESC LIMIT ?",
+                (int(limit),),
+            )
+            from desktop.utils.supplier_payables import annotate_receipts
+            return annotate_receipts(db, _rows(rows))
+        except Exception:
+            return []
+        finally:
+            db.close()
+
+    def get_stock_receipt(self, receipt_id: int) -> dict:
+        db = _db()
+        try:
+            header = db.execute(
+                "SELECT r.*, s.name AS supplier_name, s.phone AS supplier_phone "
+                "FROM stock_receipts r LEFT JOIN suppliers s ON s.id=r.supplier_id "
+                "WHERE r.id=?",
+                (int(receipt_id),),
+            ).fetchone()
+            if not header:
+                return {'error': 'Delivery was not found.'}
+            lines = db.execute(
+                "SELECT l.product_id, l.product_name, l.quantity, l.unit_cost, l.line_total, "
+                "COALESCE(l.returned_qty,0) AS returned_qty, "
+                "COALESCE(l.rejected_qty,0) AS rejected_qty, l.ordered_qty, "
+                "p.sku, p.unit, m.qty_before AS old_stock, m.qty_after AS new_stock "
+                "FROM stock_receipt_lines l "
+                "LEFT JOIN products p ON p.id=l.product_id "
+                "LEFT JOIN stock_movements m ON m.id=l.movement_id "
+                "WHERE l.receipt_id=? ORDER BY l.id",
+                (header['id'],),
+            ).fetchall()
+            data = dict(header)
+            data['status'] = data.get('status') or 'posted'
+            data['lines'] = [dict(line) for line in lines]
+            from desktop.utils.security import client_actor, redact_cost_fields, sees_product_cost
+            if not sees_product_cost(client_actor(self)):
+                redact_cost_fields(data)
+            from desktop.utils.supplier_payables import receipt_money
+            money_row = receipt_money(db, data['id'])
+            if not money_row.get('error'):
+                data.update({
+                    'amount_paid': money_row.get('amount_paid'),
+                    'outstanding': money_row.get('outstanding'),
+                    'payment_status': money_row.get('payment_status'),
+                    'payments': money_row.get('payments') or [],
+                    'events': money_row.get('events') or [],
+                    'effective_date': money_row.get('effective_date'),
+                    'due_date': money_row.get('due_date') or data.get('due_date'),
+                })
+            return data
+        finally:
+            db.close()
+
+    def record_supplier_payment(self, supplier_id, amount, *, method='cash', reference='',
+                                notes='', mode='oldest', allocations=None,
+                                client_token='', paid_at='', offline=False,
+                                backdate_reason='') -> dict:
+        from desktop.utils.shop_time import shop_today
+        day = (str(paid_at or '').strip()[:10] or shop_today().isoformat())
+        held = self._maybe_hold_backdate('supplier_payment', day, {
+            'supplier_id': supplier_id,
+            'amount': amount,
+            'method': method,
+            'reference': reference,
+            'notes': notes,
+            'mode': mode,
+            'allocations': allocations,
+            'client_token': client_token,
+            'paid_at': day,
+            'backdate_reason': (backdate_reason or '').strip(),
+            'offline': bool(offline),
+        })
+        if held:
+            return held
+        from desktop.utils.supplier_payables import record_payment
+        return record_payment(
+            self, supplier_id, amount, method=method, reference=reference,
+            notes=notes, mode=mode, allocations=allocations,
+            client_token=client_token, paid_at=day,
+        )
+
+    def supplier_payable_summary(self, start=None, end=None) -> dict:
+        db = _db()
+        try:
+            from desktop.utils.supplier_payables import shop_summary
+            return shop_summary(db, start, end)
+        finally:
+            db.close()
+
+    def supplier_statement(self, supplier_id: int) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        if role and not has_permission(client_actor(self), 'supplier.view'):
+            return {'error': 'Supplier balances are not available for this login.', 'status': 403}
+        db = _db()
+        try:
+            from desktop.utils.supplier_payables import statement
+            return statement(db, int(supplier_id))
+        finally:
+            db.close()
+
+    def backdate_stock_receipt(self, receipt_id: int, effective_date: str, reason: str = '') -> dict:
+        from desktop.utils.supplier_payables import backdate_receipt
+        return backdate_receipt(self, receipt_id, effective_date, reason)
+
+    def update_stock_receipt_header(self, receipt_id: int, *, reference=None, notes=None,
+                                    due_date=None) -> dict:
+        from desktop.utils.supplier_payables import update_receipt_header
+        return update_receipt_header(
+            self, receipt_id, reference=reference, notes=notes, due_date=due_date,
+        )
+
+    def request_delivery_action(self, receipt_id: int, kind: str, reason: str,
+                                requested_date: str = '') -> dict:
+        from desktop.utils.supplier_payables import request_delivery_action
+        return request_delivery_action(self, receipt_id, kind, reason, requested_date)
+
+    def list_delivery_requests(self, status: str = 'pending') -> list:
+        db = _db()
+        try:
+            from desktop.utils.supplier_payables import list_delivery_requests
+            return list_delivery_requests(db, status)
+        finally:
+            db.close()
+
+    def review_delivery_request(self, request_id: int, decision: str, note: str = '',
+                                pin: str = '') -> dict:
+        from desktop.utils.supplier_payables import review_delivery_request
+        return review_delivery_request(self, request_id, decision, note, pin)
+
+    def return_receipt_line(self, receipt_id: int, product_id: int, quantity, *,
+                            reason: str = '', pin: str = '', client_token: str = '',
+                            business_date: str = '', offline: bool = False,
+                            backdate_reason: str = '') -> dict:
+        from desktop.utils.quantities import QuantityError, parse_quantity
+        from desktop.utils.shop_time import shop_today
+        try:
+            quantity = parse_quantity(quantity, allow_zero=False)
+        except QuantityError as exc:
+            return {'error': str(exc), 'status': 400}
+        day = (business_date or shop_today().isoformat())[:10]
+        held = self._maybe_hold_backdate('supplier_return', day, {
+            'receipt_id': int(receipt_id),
+            'product_id': int(product_id),
+            'quantity': quantity,
+            'reason': reason,
+            'client_token': client_token,
+            'business_date': day,
+            'backdate_reason': (backdate_reason or '').strip(),
+            'offline': offline,
+        })
+        if held:
+            return held
+        from desktop.utils.supplier_payables import return_receipt_line
+        return return_receipt_line(
+            self, receipt_id, product_id, quantity, reason=reason, pin=pin,
+            client_token=client_token,
+        )
+
+    def _stock_reduce_authorized(self, db, pin, action: str, pin_username: str = ''):
+        """None when this user may reduce received stock. Otherwise an error dict."""
+        role = (self._role or '').lower()
+        if role not in ('admin', 'superadmin'):
+            return {
+                'error': 'Only an administrator can correct or reverse a supplier delivery.',
+                'status': 403,
+            }
+        if role == 'superadmin':
+            _audit(
+                self._user_id, self._username, 'SUPERADMIN_SESSION_AUTH', 'security',
+                f'{action} pin_skipped=session',
+            )
+            return None
+        from desktop.utils.security import _pin_hash
+        blocked, retry_after = _pin_failures_blocked(self._user_id)
+        if blocked:
+            return {
+                'error': 'Too many PIN attempts. Wait and try again.',
+                'status': 429, 'retry_after': retry_after,
+            }
+        from desktop.utils.superadmin_pin import gate_personal_pin
+        gate = gate_personal_pin(
+            db, '' if pin is None else str(pin),
+            pin_username or getattr(self, '_authoriser_username', '') or '',
+        )
+        if gate:
+            return gate
+        return None
+
+    def _shift_purchase_layer(self, db, product_id, source_id, qty_delta, *,
+                              unit_cost=None, close=False) -> dict:
+        row = db.execute(
+            "SELECT id, original_qty, remaining_qty, unit_cost FROM cost_layers "
+            "WHERE product_id=? AND source_type='purchase' AND source_id=?",
+            (int(product_id), str(source_id)),
+        ).fetchone()
+        if not row:
+            return {'error': 'The cost record for this delivery line is missing.', 'status': 409}
+        if close:
+            take = round(abs(float(qty_delta)), 4)
+            if float(row['remaining_qty'] or 0) + 0.0001 < take:
+                return {
+                    'error': 'Some of this delivery has already been sold, so it cannot be reversed.',
+                    'status': 409,
+                }
+            changed = db.execute(
+                "UPDATE cost_layers SET remaining_qty=remaining_qty-? WHERE id=? AND remaining_qty>=?",
+                (take, row['id'], take),
+            )
+            if changed.rowcount != 1:
+                return {'error': 'The cost record changed. Try again.', 'status': 409}
+            return {'success': True, 'layer_id': row['id']}
+        new_orig = round(float(row['original_qty'] or 0) + float(qty_delta), 4)
+        new_rem = round(float(row['remaining_qty'] or 0) + float(qty_delta), 4)
+        if new_orig <= 0.0001:
+            return {
+                'error': 'Reduce the line with a correction, or reverse the whole delivery.',
+                'status': 400,
+            }
+        if new_rem < -0.0001:
+            return {
+                'error': 'Some of this delivery has already been sold, so it cannot be reduced by that much.',
+                'status': 409,
+            }
+        cost = float(row['unit_cost'] or 0) if unit_cost is None else round(float(unit_cost), 4)
+        db.execute(
+            "UPDATE cost_layers SET original_qty=?, remaining_qty=?, unit_cost=? WHERE id=?",
+            (new_orig, new_rem, cost, row['id']),
+        )
+        return {'success': True, 'layer_id': row['id']}
+
+    def _refresh_displayed_cost(self, db, product_id) -> None:
+        latest = db.execute(
+            "SELECT unit_cost FROM cost_layers "
+            "WHERE product_id=? AND source_type='purchase' AND remaining_qty>0.0001 "
+            "ORDER BY id DESC LIMIT 1",
+            (int(product_id),),
+        ).fetchone()
+        if latest:
+            db.execute(
+                "UPDATE products SET cost_price=? WHERE id=?",
+                (float(latest[0]), int(product_id)),
+            )
+
+    def reverse_stock_receipt(self, receipt_id: int, *, reason: str = '',
+                              pin: str = '', client_token: str = '') -> dict:
+        """Put the received quantities back once. Does not create a second receipt."""
+        db = _db()
+        try:
+            denied = self._stock_reduce_authorized(db, pin, 'reverse_receipt')
+            if denied:
+                return denied
+            reason = (reason or '').strip() or 'Delivery reversed'
+            token = (client_token or '').strip()
+            db.execute("BEGIN IMMEDIATE")
+            header = db.execute(
+                "SELECT * FROM stock_receipts WHERE id=?", (int(receipt_id),)
+            ).fetchone()
+            if not header:
+                db.rollback()
+                return {'error': 'Delivery was not found.', 'status': 404}
+            status = (header['status'] if 'status' in header.keys() else '') or 'posted'
+            if status == 'reversed':
+                db.rollback()
+                return {'error': 'This delivery was already reversed.', 'status': 409}
+            lines = db.execute(
+                "SELECT * FROM stock_receipt_lines WHERE receipt_id=? ORDER BY id",
+                (header['id'],),
+            ).fetchall()
+            if not lines:
+                db.rollback()
+                return {'error': 'This delivery has no products.', 'status': 409}
+            now = datetime.now().isoformat()
+            saved = []
+            for line in lines:
+                prod = db.execute(
+                    "SELECT id, name, stock FROM products WHERE id=?",
+                    (line['product_id'],),
+                ).fetchone()
+                if not prod:
+                    db.rollback()
+                    return {'error': 'Product not found', 'status': 404}
+                qty = round(float(line['quantity'] or 0), 4)
+                old_stock = round(float(prod['stock'] or 0), 4)
+                new_stock = round(old_stock - qty, 4)
+                if new_stock < -0.0001:
+                    db.rollback()
+                    return {
+                        'error': f"Not enough {prod['name']} left to reverse this delivery.",
+                        'status': 409,
+                    }
+                shifted = self._shift_purchase_layer(
+                    db, prod['id'], f"{header['receipt_number']}:{prod['id']}",
+                    -qty, close=True,
+                )
+                if shifted.get('error'):
+                    db.rollback()
+                    return shifted
+                changed = db.execute(
+                    "UPDATE products SET stock=?, updated_at=? WHERE id=? AND COALESCE(stock,0)=?",
+                    (new_stock, now, prod['id'], float(prod['stock'] or 0)),
+                )
+                if changed.rowcount != 1:
+                    db.rollback()
+                    return {'error': 'Stock changed while reversing. Try again.', 'status': 409}
+                self._refresh_displayed_cost(db, prod['id'])
+                ref = f"REVERSE|{header['receipt_number']}|{prod['id']}"
+                if token:
+                    ref = f"REVERSE|{token}|{prod['id']}"
+                db.execute(
+                    "INSERT INTO stock_movements "
+                    "(product_id,product_name,movement_type,qty_before,qty_change,"
+                    "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (prod['id'], prod['name'], 'PURCHASE_REVERSAL',
+                     old_stock, -qty, new_stock, ref,
+                     f"Reversed {header['receipt_number']} — {reason}",
+                     self._user_id, self._username or self._role),
+                )
+                saved.append({
+                    'product_id': prod['id'], 'product_name': prod['name'],
+                    'quantity': qty, 'old_stock': old_stock, 'new_stock': new_stock,
+                })
+            from desktop.utils.supplier_payables import release_allocations
+            released = release_allocations(db, header['id'])
+            changed = db.execute(
+                "UPDATE stock_receipts SET status='reversed', reversed_at=?, void_reason=? "
+                "WHERE id=? AND COALESCE(status,'posted')!='reversed'",
+                (now, reason, header['id']),
+            )
+            if changed.rowcount != 1:
+                db.rollback()
+                return {'error': 'This delivery was already reversed.', 'status': 409}
+            db.commit()
+            _audit(self._user_id, self._username, 'REVERSE_STOCK_RECEIPT', 'inventory',
+                   f"receipt={header['receipt_number']} lines={len(saved)}")
+            return {
+                'success': True, 'receipt_id': header['id'],
+                'receipt_number': header['receipt_number'], 'lines': saved,
+                'supplier_credit': released,
+            }
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('reverse_stock_receipt: %s', exc, exc_info=True)
+            return {'error': 'Could not reverse that delivery.'}
+        finally:
+            db.close()
+
+    def correct_stock_receipt_line(self, receipt_id: int, product_id: int, quantity, *,
+                                   unit_cost=None, pin: str = '', reason: str = '') -> dict:
+        """Change one received quantity. Stock moves by the difference only."""
+        try:
+            new_qty = round(float(quantity), 4)
+        except (TypeError, ValueError):
+            return {'error': 'Enter a valid quantity.', 'status': 400}
+        if new_qty != new_qty or new_qty <= 0 or new_qty > 999999:
+            return {'error': 'Quantity must be greater than zero.', 'status': 400}
+        new_cost = None
+        if unit_cost not in (None, ''):
+            try:
+                new_cost = round(float(unit_cost), 4)
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid purchase cost.', 'status': 400}
+            if new_cost < 0:
+                return {'error': 'Purchase cost cannot be negative.', 'status': 400}
+        role = (self._role or '').lower()
+        if role not in ('admin', 'superadmin'):
+            return {
+                'error': 'Only an administrator can correct a supplier delivery.',
+                'status': 403,
+            }
+        db = _db()
+        try:
+            preview = db.execute(
+                "SELECT l.quantity, l.unit_cost, COALESCE(r.status,'posted') AS status "
+                "FROM stock_receipt_lines l JOIN stock_receipts r ON r.id=l.receipt_id "
+                "WHERE l.receipt_id=? AND l.product_id=?",
+                (int(receipt_id), int(product_id)),
+            ).fetchone()
+            if not preview:
+                return {'error': 'That product is not on this delivery.', 'status': 404}
+            if (preview['status'] or 'posted') == 'reversed':
+                return {'error': 'A reversed delivery cannot be corrected.', 'status': 409}
+            preview_delta = round(new_qty - round(float(preview['quantity'] or 0), 4), 4)
+            if preview_delta < -0.0001:
+                denied = self._stock_reduce_authorized(db, pin, 'correct_receipt')
+                if denied:
+                    return denied
+            db.execute("BEGIN IMMEDIATE")
+            header = db.execute(
+                "SELECT * FROM stock_receipts WHERE id=?", (int(receipt_id),)
+            ).fetchone()
+            if not header:
+                db.rollback()
+                return {'error': 'Delivery was not found.', 'status': 404}
+            if ((header['status'] if 'status' in header.keys() else '') or 'posted') == 'reversed':
+                db.rollback()
+                return {'error': 'A reversed delivery cannot be corrected.', 'status': 409}
+            line = db.execute(
+                "SELECT * FROM stock_receipt_lines WHERE receipt_id=? AND product_id=?",
+                (header['id'], int(product_id)),
+            ).fetchone()
+            if not line:
+                db.rollback()
+                return {'error': 'That product is not on this delivery.', 'status': 404}
+            old_qty = round(float(line['quantity'] or 0), 4)
+            old_cost = round(float(line['unit_cost'] or 0), 4)
+            cost = old_cost if new_cost is None else new_cost
+            delta = round(new_qty - old_qty, 4)
+            if abs(delta) < 0.0001 and abs(cost - old_cost) < 0.0001:
+                db.rollback()
+                return {'success': True, 'no_op': True, 'quantity': old_qty, 'unit_cost': old_cost}
+            if delta < -0.0001 and preview_delta >= -0.0001:
+                db.rollback()
+                return {'error': 'The quantity changed. Review it and submit again.', 'status': 409}
+            prod = db.execute(
+                "SELECT id, name, stock FROM products WHERE id=?", (int(product_id),)
+            ).fetchone()
+            if not prod:
+                db.rollback()
+                return {'error': 'Product not found', 'status': 404}
+            old_stock = round(float(prod['stock'] or 0), 4)
+            new_stock = round(old_stock + delta, 4)
+            if new_stock < -0.0001:
+                db.rollback()
+                return {'error': f"Not enough {prod['name']} left for that correction.", 'status': 409}
+            source = f"{header['receipt_number']}:{prod['id']}"
+            shifted = self._shift_purchase_layer(
+                db, prod['id'], source, delta, unit_cost=cost,
+            )
+            if shifted.get('error'):
+                db.rollback()
+                return shifted
+            now = datetime.now().isoformat()
+            if abs(delta) >= 0.0001:
+                changed = db.execute(
+                    "UPDATE products SET stock=?, updated_at=? WHERE id=? AND COALESCE(stock,0)=?",
+                    (new_stock, now, prod['id'], float(prod['stock'] or 0)),
+                )
+                if changed.rowcount != 1:
+                    db.rollback()
+                    return {'error': 'Stock changed while correcting. Try again.', 'status': 409}
+            latest = db.execute(
+                "SELECT id, source_id FROM cost_layers "
+                "WHERE product_id=? AND source_type='purchase' ORDER BY id DESC LIMIT 1",
+                (prod['id'],),
+            ).fetchone()
+            if latest and str(latest['source_id']) == source:
+                db.execute(
+                    "UPDATE products SET cost_price=? WHERE id=?",
+                    (cost, prod['id']),
+                )
+            line_total = round(new_qty * cost, 2)
+            db.execute(
+                "UPDATE stock_receipt_lines SET quantity=?, unit_cost=?, line_total=? "
+                "WHERE id=?",
+                (new_qty, cost, line_total, line['id']),
+            )
+            total = db.execute(
+                "SELECT COALESCE(SUM(line_total),0) FROM stock_receipt_lines WHERE receipt_id=?",
+                (header['id'],),
+            ).fetchone()[0]
+            db.execute(
+                "UPDATE stock_receipts SET grand_total=? WHERE id=?",
+                (round(float(total or 0), 2), header['id']),
+            )
+            from desktop.utils.supplier_payables import trim_allocations
+            trim_allocations(db, header['id'], round(float(total or 0), 2))
+            if abs(delta) >= 0.0001:
+                note = (reason or '').strip() or 'Delivery quantity corrected'
+                db.execute(
+                    "INSERT INTO stock_movements "
+                    "(product_id,product_name,movement_type,qty_before,qty_change,"
+                    "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (prod['id'], prod['name'], 'PURCHASE_CORRECTION',
+                     old_stock, delta, new_stock,
+                     f"CORRECT|{header['receipt_number']}|{prod['id']}|{now}",
+                     f"Corrected {header['receipt_number']} from {old_qty:g} to {new_qty:g} — {note}",
+                     self._user_id, self._username or self._role),
+                )
+            db.commit()
+            _audit(self._user_id, self._username, 'CORRECT_STOCK_RECEIPT', 'inventory',
+                   f"receipt={header['receipt_number']} product={prod['id']} {old_qty}->{new_qty}")
+            return {
+                'success': True, 'receipt_id': header['id'],
+                'receipt_number': header['receipt_number'],
+                'product_id': prod['id'], 'old_quantity': old_qty,
+                'quantity': new_qty, 'delta': delta,
+                'old_stock': old_stock, 'new_stock': new_stock,
+                'unit_cost': cost, 'line_total': line_total,
+                'grand_total': round(float(total or 0), 2),
+            }
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('correct_stock_receipt_line: %s', exc, exc_info=True)
+            return {'error': 'Could not correct that delivery.'}
+        finally:
+            db.close()
+
+    def request_stock_adjustment(self, product_id: int, requested_qty, reason: str) -> dict:
+        """Cashier asks an administrator to change stock. Does not change stock.
+
+        A signed-in Super Admin already has that authority, so the quantity
+        changes now and no request is queued.
+        """
+        role = (self._role or '').lower()
+        if role not in ('cashier', 'manager', 'admin', 'superadmin'):
+            return {'error': 'You cannot request a stock adjustment.'}
+        reason = (reason or '').strip()
+        if not reason:
+            return {'error': 'A reason is required.'}
+        if role == 'superadmin':
+            done = self.adjust_stock(int(product_id), requested_qty, reason)
+            if not isinstance(done, dict):
+                return {'error': 'Could not adjust stock.', 'status': 500, 'pending_approval': False, 'executed': False}
+            done['pending_approval'] = False
+            done['executed'] = bool(done.get('success'))
+            return done
+        from desktop.utils.quantities import QuantityError, parse_quantity
+        try:
+            requested_qty = parse_quantity(requested_qty, allow_zero=True)
+        except QuantityError as exc:
+            return {'error': str(exc)}
+        except (TypeError, ValueError):
+            return {'error': 'Enter a valid quantity.'}
+        if requested_qty < 0:
+            return {'error': 'Quantity cannot be negative.'}
         db = _db()
         try:
             row = db.execute(
-                "SELECT id, name, stock, cost_price, supplier_id FROM products WHERE id=?",
-                (product_id,),
+                "SELECT id, name, stock, unit, allow_decimal_qty FROM products WHERE id=?",
+                (int(product_id),),
             ).fetchone()
             if not row:
                 return {'error': 'Product not found'}
-            old_stock = round(float(row['stock'] or 0), 4)
-            new_stock = round(old_stock + qty_add, 4)
-            now = datetime.now().isoformat()
-            supplier_name = ''
-            if supplier_id:
-                sup = db.execute(
-                    "SELECT name FROM suppliers WHERE id=?", (supplier_id,)
-                ).fetchone()
-                if not sup:
-                    return {'error': 'Supplier not found'}
-                supplier_name = sup['name'] or ''
-            reason = 'Received from Supplier'
-            if supplier_name:
-                reason = f'{reason}: {supplier_name}'
-            if notes:
-                reason = f'{reason} — {notes.strip()}'
-            db.execute(
-                "UPDATE products SET stock=?, updated_at=? WHERE id=?",
-                (new_stock, now, product_id),
-            )
-            if supplier_id and not row['supplier_id']:
-                try:
-                    db.execute(
-                        "UPDATE products SET supplier_id=? WHERE id=?",
-                        (supplier_id, product_id),
-                    )
-                except Exception:
-                    pass
-            if unit_cost is not None and float(unit_cost) >= 0:
-                db.execute(
-                    "UPDATE products SET cost_price=? WHERE id=?",
-                    (float(unit_cost), product_id),
-                )
-            db.execute(
-                "INSERT INTO stock_movements "
-                "(product_id,product_name,movement_type,qty_before,qty_change,"
-                "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (product_id, row['name'], 'PURCHASE',
-                 old_stock, qty_add, new_stock,
-                 f"RECEIVE_sup={supplier_id or 0}", reason,
-                 self._user_id, self._username or 'superadmin'),
-            )
-            mov_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             try:
-                cost = float(unit_cost) if unit_cost is not None else float(row['cost_price'] or 0)
-                from desktop.utils.accounting_hooks import post_stock_adjust_journal
-                post_stock_adjust_journal(
-                    db, product_id=product_id, product_name=row['name'],
-                    qty_change=qty_add, unit_cost=cost, reason=reason,
-                    movement_id=mov_id, user_id=self._user_id,
-                    username=self._username or 'superadmin', safe=True)
-            except Exception as _je:
-                logger.error('receive stock accounting: %s', _je, exc_info=True)
+                requested_qty = parse_quantity(
+                    requested_qty, row['unit'], allow_zero=True,
+                    decimal_qty=row['allow_decimal_qty'] if 'allow_decimal_qty' in row.keys() else None,
+                )
+            except QuantityError as exc:
+                message = str(exc)
+                if 'whole units' in message:
+                    message = f"'{row['name']}' is sold in whole units."
+                return {'error': message, 'status': 400}
+            day = datetime.now().strftime('%Y%m%d')
+            count = db.execute(
+                "SELECT COUNT(*) FROM stock_adjustment_requests WHERE request_number LIKE ?",
+                (f'ADJ-{day}-%',),
+            ).fetchone()[0]
+            number = f"ADJ-{day}-{int(count) + 1:04d}"
+            db.execute(
+                "INSERT INTO stock_adjustment_requests "
+                "(request_number,product_id,product_name,current_stock,requested_qty,"
+                "reason,status,user_id,username) VALUES (?,?,?,?,?,?,?,?,?)",
+                (number, row['id'], row['name'], float(row['stock'] or 0),
+                 requested_qty, reason, 'pending', self._user_id, self._username or self._role),
+            )
+            request_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             db.commit()
-            _audit(self._user_id, self._username, 'RECEIVE_STOCK', 'inventory',
-                   f"pid={product_id} +{qty_add} supplier={supplier_id} {reason}")
             return {
-                'success': True, 'old_stock': old_stock, 'new_stock': new_stock,
-                'supplier_id': supplier_id, 'supplier_name': supplier_name,
+                'success': True,
+                'id': request_id,
+                'request_number': number,
+                'status': 'pending',
             }
         finally:
             db.close()
 
-    def delete_product(self, pid: int) -> dict:
+    def start_stocktake(self, name: str) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stocktake import start_stocktake
+        actor = client_actor(self)
+        if (actor.get('user') or actor).get('role') == 'viewer' or not has_permission(actor, 'inventory.view'):
+            return {'error': 'You cannot open a stocktake.', 'status': 403}
         db = _db()
         try:
-            db.execute("UPDATE products SET is_active=0 WHERE id=?", (pid,))
+            result = start_stocktake(db, name)
+            if result.get('success'):
+                db.commit()
+                _audit(
+                    self._user_id, self._username, 'START_STOCKTAKE', 'inventory',
+                    f"id={result.get('id')} name={name}",
+                )
+            return result
+        finally:
+            db.close()
+
+    def record_stocktake_count(self, stocktake_id: int, product_id: int, counted_qty) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stocktake import record_count
+        actor = client_actor(self)
+        if (actor.get('user') or actor).get('role') == 'viewer' or not has_permission(actor, 'inventory.view'):
+            return {'error': 'You cannot record a count.', 'status': 403}
+        db = _db()
+        try:
+            result = record_count(db, stocktake_id, product_id, counted_qty)
+            if result.get('success'):
+                db.commit()
+            return result
+        finally:
+            db.close()
+
+    def apply_stocktake(self, stocktake_id: int, business_date: str = '',
+                        backdate_reason: str = '') -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stocktake import apply_stocktake
+        if not has_permission(client_actor(self), 'inventory.adjust_stock'):
+            return {'error': 'Only Super-Admin can apply a stocktake.', 'status': 403}
+        from desktop.utils.shop_time import parse_sale_date, shop_today
+        day = (business_date or '').strip()[:10]
+        if day:
+            parsed = parse_sale_date(day)
+            if parsed is None:
+                return {'error': 'Enter a valid business date.', 'status': 400}
+            if parsed > shop_today():
+                return {'error': 'A business date cannot be in the future.', 'status': 400}
+            from desktop.utils.security import can_set_business_day
+            if parsed < shop_today() and not can_set_business_day(client_actor(self)):
+                from backend.dated_actions import warning_for
+                return {
+                    'error': warning_for(parsed.isoformat()) + ' A stocktake is applied by a Super Admin. It is not sent as a cashier request. Stock was not changed.',
+                    'status': 403,
+                }
+            if parsed < shop_today():
+                note = (backdate_reason or '').strip()
+                if len(note) < 3 or note == 'Other':
+                    return {
+                        'error': 'Choose a reason for this past stocktake date. If you choose Other, write what happened.',
+                        'status': 400,
+                    }
+            probe = _db()
+            try:
+                from backend.dated_actions import _closed
+                closed = _closed(probe, parsed.isoformat())
+            finally:
+                probe.close()
+            if closed:
+                return {'error': closed, 'status': 409}
+            day = parsed.isoformat()
+        db = _db()
+        try:
+            return apply_stocktake(
+                db, stocktake_id, username=self._username or '', user_id=self._user_id,
+                business_date=day, backdate_reason=backdate_reason,
+            )
+        finally:
+            db.close()
+
+    def list_stocktakes(self) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stocktake import list_stocktakes
+        if not has_permission(client_actor(self), 'inventory.view'):
+            return {'error': 'You cannot view stocktakes.', 'status': 403}
+        db = _db()
+        try:
+            return {'stocktakes': list_stocktakes(db)}
+        finally:
+            db.close()
+
+    def get_stocktake(self, stocktake_id: int) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stocktake import stocktake_detail
+        if not has_permission(client_actor(self), 'inventory.view'):
+            return {'error': 'You cannot view stocktakes.', 'status': 403}
+        db = _db()
+        try:
+            return stocktake_detail(db, stocktake_id)
+        finally:
+            db.close()
+
+    def sync_status(self) -> dict:
+        """Local queue state. Pending means not yet accepted by the portal."""
+        db = _db()
+        try:
+            queue = db.execute(
+                "SELECT COUNT(*) FROM sync_queue WHERE status='pending'"
+            ).fetchone()[0]
+            try:
+                rows = db.execute(
+                    "SELECT entity_type, COUNT(*) FROM sync_outbox "
+                    "WHERE processed_at IS NULL GROUP BY entity_type"
+                ).fetchall()
+                pending = {row[0]: int(row[1]) for row in rows}
+            except Exception:
+                pending = {}
+            return {
+                'notification_queue': int(queue or 0),
+                'outbox': pending,
+                'outbox_pending': int(sum(pending.values())),
+            }
+        finally:
+            db.close()
+
+    def list_stock_adjustment_requests(self, status: str = '') -> list:
+        db = _db()
+        try:
+            if status:
+                rows = db.execute(
+                    "SELECT * FROM stock_adjustment_requests WHERE status=? ORDER BY id DESC LIMIT 100",
+                    (status,),
+                )
+            else:
+                rows = db.execute(
+                    "SELECT * FROM stock_adjustment_requests ORDER BY id DESC LIMIT 100"
+                )
+            return _rows(rows)
+        except Exception:
+            return []
+        finally:
+            db.close()
+
+    def request_sale_void(self, sale_id: int, reason: str) -> dict:
+        """Ask for a void. The sale stays completed until a manager approves it.
+
+        A signed-in Super Admin voids the sale now. No approval row is created.
+        """
+        reason = (reason or '').strip()
+        if not reason:
+            return {'error': 'Enter a reason for the void request.', 'status': 400}
+        if (self._role or '').lower() == 'superadmin':
+            done = self.void_sale(int(sale_id), reason)
+            if not isinstance(done, dict):
+                return {'error': 'Could not void the sale.', 'status': 500, 'pending_approval': False, 'executed': False}
+            done['pending_approval'] = False
+            done['executed'] = bool(done.get('success'))
+            if done.get('success'):
+                done['sale_status'] = 'voided'
+                try:
+                    from backend.void_requests import close_open_for_sale
+                    link = _db()
+                    try:
+                        self._ensure_approval_table(link)
+                        close_open_for_sale(link, int(sale_id), self._username or 'superadmin')
+                        link.commit()
+                    finally:
+                        link.close()
+                except Exception:
+                    logger.exception('close void requests after superadmin void')
+            return done
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'sales.request_void'):
+            return {'error': 'You cannot request a void.', 'status': 403}
+        db = _db()
+        try:
+            self._ensure_approval_table(db)
+            sale = db.execute(
+                "SELECT id, receipt_number, total, status FROM sales WHERE id=?",
+                (int(sale_id),),
+            ).fetchone()
+            if not sale:
+                return {'error': 'Sale was not found.', 'status': 404}
+            if (sale['status'] or '').lower() != 'completed':
+                return {'error': 'Only a completed sale can be sent for void.', 'status': 409}
+            db.execute('BEGIN IMMEDIATE')
+            open_rows = db.execute(
+                "SELECT id, meta_json FROM cc_approvals "
+                "WHERE type='void' AND status IN ('pending','escalated','executing')"
+            ).fetchall()
+            for open_row in open_rows:
+                try:
+                    open_meta = json.loads(open_row['meta_json'] or '{}')
+                except json.JSONDecodeError:
+                    open_meta = {}
+                if not isinstance(open_meta, dict):
+                    continue
+                try:
+                    open_sale = int(open_meta.get('sale_id') or 0)
+                except (TypeError, ValueError):
+                    open_sale = 0
+                if open_sale == int(sale_id):
+                    db.rollback()
+                    return {
+                        'success': True,
+                        'duplicate': True,
+                        'id': int(open_row['id']),
+                        'sale_status': 'completed',
+                    }
+            now = datetime.now()
+            db.execute(
+                "INSERT INTO cc_approvals "
+                "(type, title, details, amount, status, requested_by, requested_by_id, "
+                "meta_json, created_at, expires_at) "
+                "VALUES ('void', ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                (
+                    f"Void {sale['receipt_number']}",
+                    reason,
+                    float(sale['total'] or 0),
+                    self._username or '',
+                    self._user_id,
+                    json.dumps({'sale_id': int(sale_id), 'receipt_number': sale['receipt_number']}),
+                    now.isoformat(),
+                    (now + timedelta(hours=24)).isoformat(),
+                ),
+            )
+            approval_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             db.commit()
-            return {'success': True}
+            still = db.execute(
+                "SELECT status FROM sales WHERE id=?", (int(sale_id),)
+            ).fetchone()['status']
+            return {'success': True, 'id': approval_id, 'sale_status': still}
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('void request failed: %s', exc, exc_info=True)
+            return {'error': 'Could not save the void request.', 'status': 500}
+        finally:
+            db.close()
+
+    def request_consumption_void(self, consumption_id: int, reason: str) -> dict:
+        """Ask an admin to void internal consumption. Stock stays reduced until approval.
+
+        A signed-in Super Admin restores the stock now. No approval row is created.
+        """
+        reason = (reason or '').strip()
+        if not reason:
+            return {'error': 'Enter a reason for the void request.', 'status': 400}
+        if (self._role or '').lower() == 'superadmin':
+            done = self.void_consumption(int(consumption_id), reason)
+            if not isinstance(done, dict):
+                return {'error': 'Could not void the consumption.', 'status': 500, 'pending_approval': False, 'executed': False}
+            done['pending_approval'] = False
+            done['executed'] = bool(done.get('success'))
+            return done
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'consumption.request_void'):
+            return {'error': 'You cannot request this void.', 'status': 403}
+        db = _db()
+        try:
+            self._ensure_approval_table(db)
+            cons = db.execute(
+                "SELECT id, reference_no, total_cost, voided FROM stock_consumptions WHERE id=?",
+                (int(consumption_id),),
+            ).fetchone()
+            if not cons:
+                return {'error': 'Consumption was not found.', 'status': 404}
+            if int(cons['voided'] or 0) == 1:
+                return {'error': 'This consumption is already voided.', 'status': 409}
+            db.execute('BEGIN IMMEDIATE')
+            open_rows = db.execute(
+                "SELECT id, meta_json FROM cc_approvals "
+                "WHERE type='consumption_void' AND status IN ('pending','escalated','executing')"
+            ).fetchall()
+            for open_row in open_rows:
+                try:
+                    open_meta = json.loads(open_row['meta_json'] or '{}')
+                except json.JSONDecodeError:
+                    open_meta = {}
+                if not isinstance(open_meta, dict):
+                    continue
+                try:
+                    open_id = int(open_meta.get('consumption_id') or 0)
+                except (TypeError, ValueError):
+                    open_id = 0
+                if open_id == int(consumption_id):
+                    db.rollback()
+                    return {
+                        'success': True,
+                        'duplicate': True,
+                        'id': int(open_row['id']),
+                        'status': 'pending',
+                    }
+            now = datetime.now().isoformat()
+            db.execute(
+                "INSERT INTO cc_approvals "
+                "(type, title, details, amount, status, requested_by, requested_by_id, "
+                "meta_json, created_at, updated_at) "
+                "VALUES ('consumption_void', ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                (
+                    f"Void {cons['reference_no']}",
+                    reason,
+                    float(cons['total_cost'] or 0),
+                    self._username or '',
+                    self._user_id,
+                    json.dumps({
+                        'consumption_id': int(consumption_id),
+                        'reference_no': cons['reference_no'],
+                        'reason': reason,
+                    }),
+                    now,
+                    now,
+                ),
+            )
+            request_id = db.execute('SELECT last_insert_rowid()').fetchone()[0]
+            db.commit()
+            return {
+                'success': True,
+                'id': int(request_id),
+                'reference': cons['reference_no'],
+                'status': 'pending',
+            }
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('consumption void request failed: %s', exc, exc_info=True)
+            return {'error': 'Could not save the void request.', 'status': 500}
+        finally:
+            db.close()
+
+    def _backdate_actor(self) -> dict:
+        from desktop.utils.security import client_actor
+        actor = client_actor(self)
+        actor['id'] = self._user_id
+        actor['username'] = self._username or ''
+        actor['full_name'] = self._username or ''
+        return actor
+
+    def _maybe_hold_backdate(self, kind: str, business_date: str, payload: dict):
+        """Park a cashier's past-dated record. None means the caller should post it."""
+        if getattr(self, '_replaying_dated', False):
+            return None
+        from backend.dated_actions import consider
+        db = _db()
+        try:
+            return consider(
+                db, self._backdate_actor(), kind, business_date, payload or {},
+                offline=bool((payload or {}).get('offline')),
+            )
+        finally:
+            db.close()
+
+    def approve_dated_action(self, request_id: int, note: str = '') -> dict:
+        from backend.dated_actions import DatedActionError, approve
+        db = _db()
+        try:
+            def poster(kind, payload, day):
+                self._replaying_dated = True
+                try:
+                    return self._replay_dated_action(kind, payload, day)
+                finally:
+                    self._replaying_dated = False
+            return approve(db, self._backdate_actor(), int(request_id), poster, note)
+        except DatedActionError as exc:
+            return {'error': exc.message, 'status': exc.status}
+        finally:
+            db.close()
+
+    def reject_dated_action(self, request_id: int, reason: str) -> dict:
+        from backend.dated_actions import DatedActionError, reject
+        db = _db()
+        try:
+            return reject(db, self._backdate_actor(), int(request_id), reason)
+        except DatedActionError as exc:
+            return {'error': exc.message, 'status': exc.status}
+        finally:
+            db.close()
+
+    def cancel_dated_action(self, request_id: int, reason: str = '') -> dict:
+        from backend.dated_actions import DatedActionError, cancel
+        db = _db()
+        try:
+            return cancel(db, self._backdate_actor(), int(request_id), reason)
+        except DatedActionError as exc:
+            return {'error': exc.message, 'status': exc.status}
+        finally:
+            db.close()
+
+    def _replay_dated_action(self, kind: str, payload: dict, day: str) -> dict:
+        payload = dict(payload or {})
+        payload['date'] = day
+        if kind == 'consumption':
+            payload['date'] = day
+            return self.create_consumption(payload)
+        if kind == 'expense':
+            payload['expense_date'] = day
+            return self.accounting_create_expense(payload)
+        if kind == 'supplier_delivery':
+            return self.receive_delivery(
+                payload.get('supplier_id'),
+                payload.get('lines') or [],
+                reference=payload.get('reference') or '',
+                notes=payload.get('notes') or '',
+                client_token=payload.get('client_token') or '',
+                payment_amount=payload.get('payment_amount') or 0,
+                payment_method=payload.get('payment_method') or '',
+                payment_reference=payload.get('payment_reference') or '',
+                due_date=payload.get('due_date') or '',
+                effective_date=day,
+                delivery_extra=payload.get('delivery_extra'),
+            )
+        if kind == 'supplier_payment':
+            return self.record_supplier_payment(
+                payload.get('supplier_id'),
+                payload.get('amount') or 0,
+                method=payload.get('method') or 'cash',
+                reference=payload.get('reference') or '',
+                notes=payload.get('notes') or '',
+                mode=payload.get('mode') or 'oldest',
+                allocations=payload.get('allocations'),
+                client_token=payload.get('client_token') or '',
+                paid_at=day,
+            )
+        if kind == 'debt_payment':
+            reference = payload.get('payment_reference') or payload.get('client_token') or ''
+            return self.record_debt_payment(
+                int(payload.get('invoice_id') or 0),
+                payload.get('amount') or 0,
+                payload.get('payment_method') or 'cash',
+                payload.get('notes') or '',
+                reference,
+                payment_date=day,
+            )
+        if kind == 'customer_return':
+            return self.return_sale(
+                int(payload.get('sale_id') or 0),
+                payload.get('items') or [],
+                payload.get('reason') or '',
+                refund_method=payload.get('refund_method') or 'cash',
+                client_token=payload.get('client_token') or '',
+                business_date=day,
+            )
+        if kind == 'supplier_return':
+            return self.return_receipt_line(
+                int(payload.get('receipt_id') or 0),
+                int(payload.get('product_id') or 0),
+                payload.get('quantity'),
+                reason=payload.get('reason') or '',
+                pin='',
+                client_token=payload.get('client_token') or '',
+                business_date=day,
+            )
+        if kind == 'journal':
+            payload['entry_date'] = day
+            return self.accounting_post_manual(payload)
+        if kind == 'cash_transfer':
+            payload['transfer_date'] = day
+            return self.accounting_create_transfer(payload)
+        if kind == 'stock_adjustment':
+            if payload.get('direction'):
+                return self.adjust_stock(
+                    int(payload.get('product_id') or 0),
+                    payload.get('direction'),
+                    payload.get('quantity'),
+                    payload.get('reason') or '',
+                    pin=payload.get('pin') or '',
+                    expected_stock=payload.get('expected_stock'),
+                    idempotency_key=payload.get('client_token') or '',
+                    business_date=day,
+                )
+            return self.adjust_stock(
+                int(payload.get('product_id') or 0),
+                payload.get('new_qty'),
+                payload.get('reason') or '',
+                pin=payload.get('pin') or '',
+                expected_stock=payload.get('expected_stock'),
+                idempotency_key=payload.get('client_token') or '',
+                business_date=day,
+            )
+        return {'error': 'That request cannot be posted.', 'status': 400}
+
+    def _backdate(self, func, *args):
+        from backend.backdate_requests import BackdateError
+        db = _db()
+        try:
+            return func(db, self._backdate_actor(), *args)
+        except BackdateError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': exc.message, 'status': exc.status}
+        finally:
+            db.close()
+
+    def list_backdate_requests(self, filters=None) -> dict:
+        from backend.backdate_requests import list_requests
+        return self._backdate(list_requests, filters or {})
+
+    def create_backdate_request(self, data: dict) -> dict:
+        from backend.backdate_requests import create_request
+        return self._backdate(create_request, data or {})
+
+    def get_backdate_request(self, request_id: int) -> dict:
+        from backend.backdate_requests import get_request
+        return self._backdate(get_request, int(request_id))
+
+    def update_backdate_request(self, request_id: int, data: dict) -> dict:
+        from backend.backdate_requests import update_request
+        return self._backdate(update_request, int(request_id), data or {})
+
+    def submit_backdate_request(self, request_id: int, version=None) -> dict:
+        from backend.backdate_requests import submit_request
+        return self._backdate(submit_request, int(request_id), {'version': version})
+
+    def withdraw_backdate_request(self, request_id: int, reason: str, version=None) -> dict:
+        from backend.backdate_requests import withdraw_request
+        return self._backdate(withdraw_request, int(request_id), {'reason': reason, 'version': version})
+
+    def return_backdate_request(self, request_id: int, reason: str, version=None) -> dict:
+        from backend.backdate_requests import return_request
+        return self._backdate(return_request, int(request_id), {'reason': reason, 'version': version})
+
+    def reject_backdate_request(self, request_id: int, reason: str, version=None) -> dict:
+        from backend.backdate_requests import reject_request
+        return self._backdate(reject_request, int(request_id), {'reason': reason, 'version': version})
+
+    def approve_backdate_request(self, request_id: int, version=None, note: str = '') -> dict:
+        from backend.backdate_requests import approve_request
+        return self._backdate(approve_request, int(request_id), {'version': version, 'note': note})
+
+    def bulk_approve_backdate_requests(self, scope: str = 'all', business_date: str = '') -> dict:
+        from backend.backdate_requests import bulk_approve
+        return self._backdate(bulk_approve, {'scope': scope, 'business_date': business_date})
+
+    def disapprove_backdate_request(self, request_id: int, reason: str, version=None) -> dict:
+        from backend.backdate_requests import disapprove_request
+        return self._backdate(disapprove_request, int(request_id), {'reason': reason, 'version': version})
+
+    def list_requests_centre(self, filters=None) -> dict:
+        from backend.requests_centre import list_centre
+        return self._backdate(list_centre, filters or {})
+
+    def get_requests_centre_item(self, source: str, source_id: int) -> dict:
+        from backend.requests_centre import get_centre_item
+        return self._backdate(get_centre_item, source, int(source_id))
+
+    def execute_approval(self, approval_id: int, action: str, *, pin: str = '', note: str = '',
+                         confirm_credit_payments: bool = False) -> dict:
+        """Run a pending void or stock approval once. Reject and escalate do not."""
+        action = (action or '').strip().lower()
+        if action not in ('approve', 'reject', 'escalate'):
+            return {'error': 'Unknown action', 'status': 400}
+        if (self._role or '').lower() not in ('admin', 'superadmin', 'manager'):
+            return {'error': 'Manager or admin access required', 'status': 403}
+        db = _db()
+        try:
+            self._ensure_approval_table(db)
+            preview = db.execute(
+                "SELECT type, status FROM cc_approvals WHERE id=?",
+                (int(approval_id),),
+            ).fetchone()
+            if action == 'approve' and preview:
+                preview_type = (preview['type'] or '').lower()
+                preview_status = (preview['status'] or '').lower()
+                if (
+                    preview_type in ('void', 'stock_adjust')
+                    and preview_status in ('pending', 'escalated', 'executing')
+                ):
+                    pin_error = self._approval_pin_error(db, pin, int(approval_id))
+                    if pin_error:
+                        db.commit()
+                        return pin_error
+                    db.commit()
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                "SELECT * FROM cc_approvals WHERE id=?", (int(approval_id),)
+            ).fetchone()
+            if not row:
+                db.rollback()
+                return {'error': 'Not found', 'status': 404}
+            status = (row['status'] or '').lower()
+            try:
+                own_requester = int(row['requested_by_id'] or 0)
+            except (TypeError, ValueError):
+                own_requester = 0
+            reviewer_role = (self._role or '').lower()
+            if (
+                reviewer_role != 'superadmin'
+                and own_requester
+                and own_requester == int(self._user_id or 0)
+            ):
+                db.rollback()
+                return {'error': 'You cannot review your own request.', 'status': 403}
+            if (row['type'] or '').lower() in ('product_publish', 'product_change'):
+                if reviewer_role not in ('admin', 'superadmin'):
+                    db.rollback()
+                    return {
+                        'error': 'Only an admin can approve a product or price change.',
+                        'status': 403,
+                    }
+            if action == 'approve' and status == 'approved':
+                db.rollback()
+                return {'success': True, 'duplicate': True, 'status': 'approved'}
+            if status == 'expired':
+                db.rollback()
+                return {'error': 'This request has expired.', 'status': 410}
+            if action == 'approve' and status in ('pending', 'escalated') and self._approval_is_expired(row):
+                db.execute(
+                    "UPDATE cc_approvals SET status='expired', updated_at=? "
+                    "WHERE id=? AND status IN ('pending','escalated')",
+                    (datetime.now().isoformat(), int(approval_id)),
+                )
+                db.commit()
+                return {'error': 'This request has expired.', 'status': 410}
+            if action != 'approve':
+                if status not in ('pending', 'escalated'):
+                    db.rollback()
+                    return {'error': f'Already {row["status"]}', 'status': 400}
+                new_status = 'rejected' if action == 'reject' else 'escalated'
+                db.execute(
+                    "UPDATE cc_approvals SET status=?, reviewed_by=?, reviewed_by_id=?, "
+                    "review_note=?, updated_at=? WHERE id=? AND status IN ('pending','escalated')",
+                    (new_status, self._username or '', self._user_id, note,
+                     datetime.now().isoformat(), int(approval_id)),
+                )
+                db.commit()
+                return {'success': True, 'status': new_status}
+            if status not in ('pending', 'escalated', 'executing'):
+                db.rollback()
+                return {'error': f'Already {row["status"]}', 'status': 400}
+            atype = (row['type'] or '').lower()
+            if atype == 'consumption_void' and (self._role or '').lower() not in ('admin', 'superadmin'):
+                db.rollback()
+                return {'error': 'Only an admin can approve an internal-consumption void.', 'status': 403}
+            try:
+                requester_id = int(row['requested_by_id'] or 0)
+            except (TypeError, ValueError):
+                requester_id = 0
+            if (
+                atype == 'consumption_void'
+                and reviewer_role != 'superadmin'
+                and requester_id
+                and requester_id == int(self._user_id or 0)
+            ):
+                db.rollback()
+                return {'error': 'You cannot approve your own consumption void.', 'status': 403}
+            try:
+                route_meta = json.loads(row['meta_json'] or '{}')
+            except json.JSONDecodeError:
+                route_meta = {}
+            if not isinstance(route_meta, dict):
+                route_meta = {}
+            linked_items = route_meta.get('items')
+            linked_return = (
+                atype == 'refund'
+                and bool(route_meta.get('sale_id'))
+                and isinstance(linked_items, list)
+                and bool(linked_items)
+            )
+            if atype in ('product_publish', 'product_change'):
+                if (self._role or '').lower() not in ('admin', 'superadmin'):
+                    db.rollback()
+                    return {
+                        'error': 'Only an admin can approve a product or price change.',
+                        'status': 403,
+                    }
+            elif atype not in ('void', 'stock_adjust', 'consumption_void') and not linked_return:
+                if status not in ('pending', 'escalated'):
+                    db.rollback()
+                    return {'error': f'Already {row["status"]}', 'status': 400}
+                outcome = self._post_recorded_approval(db, row, atype)
+                if outcome.get('error'):
+                    db.rollback()
+                    return outcome
+                decided = db.execute(
+                    "UPDATE cc_approvals SET status='approved', reviewed_by=?, "
+                    "reviewed_by_id=?, review_note=?, updated_at=?, execution_json=? "
+                    "WHERE id=? AND status IN ('pending','escalated')",
+                    (self._username or '', self._user_id, note,
+                     datetime.now().isoformat(), json.dumps(outcome), int(approval_id)),
+                )
+                db.commit()
+                if decided.rowcount != 1:
+                    return {'error': 'Approval is already being processed.', 'status': 409}
+                return {
+                    'success': True,
+                    'status': 'approved',
+                    'executed': bool(outcome.get('executed')),
+                    'result': outcome,
+                }
+            if atype == 'stock_adjust' and (self._role or '').lower() != 'superadmin':
+                db.rollback()
+                return {'error': 'Only Super-Admin can apply a stock adjustment.', 'status': 403}
+            claim = json.dumps({'claim': secrets.token_hex(8)})
+            now = datetime.now().isoformat()
+            if status in ('pending', 'escalated'):
+                claimed = db.execute(
+                    "UPDATE cc_approvals SET status='executing', reviewed_by=?, "
+                    "reviewed_by_id=?, review_note=?, updated_at=?, execution_json=? "
+                    "WHERE id=? AND status IN ('pending','escalated')",
+                    (self._username or '', self._user_id, note, now, claim, int(approval_id)),
+                )
+            else:
+                stale_before = (datetime.now() - timedelta(seconds=_APPROVAL_CLAIM_SECONDS)).isoformat()
+                claimed = db.execute(
+                    "UPDATE cc_approvals SET reviewed_by=?, reviewed_by_id=?, "
+                    "updated_at=?, execution_json=? "
+                    "WHERE id=? AND status='executing' AND (updated_at IS NULL OR updated_at < ?)",
+                    (self._username or '', self._user_id, now, claim,
+                     int(approval_id), stale_before),
+                )
+            if claimed.rowcount != 1:
+                current = db.execute(
+                    "SELECT status FROM cc_approvals WHERE id=?", (int(approval_id),)
+                ).fetchone()
+                db.rollback()
+                if current and (current['status'] or '').lower() == 'approved':
+                    return {'success': True, 'duplicate': True, 'status': 'approved'}
+                return {'error': 'Approval is already being processed.', 'status': 409}
+            db.commit()
+            meta_raw = row['meta_json'] or '{}'
+        except sqlite3.Error as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error('approval claim failed: %s', exc, exc_info=True)
+            return {'error': 'Could not claim the approval.', 'status': 500}
+        finally:
+            db.close()
+        try:
+            meta = json.loads(meta_raw or '{}')
+        except json.JSONDecodeError:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        result = self._run_approved_action(
+            atype, meta, note or row['details'] or '', pin, int(approval_id),
+            confirm_credit_payments=bool(confirm_credit_payments)
+            and (self._role or '').lower() == 'superadmin',
+        )
+        finished = self._finish_approval(int(approval_id), result)
+        if finished.get('success'):
+            finished['result'] = {
+                'success': bool(result.get('success') or result.get('duplicate')),
+                'duplicate': bool(result.get('duplicate')),
+            }
+        return finished
+
+    def apply_owner_action(self, atype: str, title: str, details: str, amount) -> dict:
+        """Run a Super Admin decision now. Nothing is left pending in Approvals."""
+        if (self._role or '').lower() != 'superadmin':
+            return {'error': 'Manager or admin access required', 'status': 403, 'pending_approval': False, 'executed': False}
+        atype = (atype or '').strip().lower()
+        title = (title or atype.replace('_', ' ').title()).strip()
+        details = (details or '').strip()
+        try:
+            amount = round(float(amount or 0), 2)
+        except (TypeError, ValueError):
+            amount = 0.0
+        if atype == 'expense':
+            posted = self.accounting_create_expense({
+                'amount': amount,
+                'description': details or title,
+                'vendor_name': title,
+            })
+            if not isinstance(posted, dict):
+                return {'error': 'Could not record the expense.', 'status': 500, 'pending_approval': False, 'executed': False}
+            posted['pending_approval'] = bool(posted.get('pending_approval'))
+            posted['executed'] = bool(posted.get('success')) and not posted['pending_approval']
+            return posted
+        if atype == 'refund':
+            if amount <= 0:
+                return {
+                    'error': 'Enter a refund amount before it can be paid.',
+                    'status': 400, 'pending_approval': False, 'executed': False,
+                }
+            db = _db()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                outcome = self._post_recorded_approval(
+                    db, {'id': 0, 'amount': amount, 'title': title, 'details': details}, 'refund',
+                )
+                if outcome.get('error'):
+                    db.rollback()
+                    outcome['pending_approval'] = False
+                    outcome['executed'] = False
+                    return outcome
+                db.commit()
+                outcome['success'] = True
+                outcome['pending_approval'] = False
+                outcome['executed'] = True
+                return outcome
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                logger.exception('superadmin refund failed')
+                return {'error': 'Could not record the refund.', 'status': 500, 'pending_approval': False, 'executed': False}
+            finally:
+                db.close()
+        if atype in ('large_discount', 'price_override', 'credit'):
+            db = _db()
+            try:
+                self._ensure_approval_table(db)
+                db.execute(
+                    "INSERT INTO cc_approvals "
+                    "(type, title, details, amount, status, requested_by, requested_by_id, "
+                    "reviewed_by, reviewed_by_id, review_note) "
+                    "VALUES (?,?,?,?, 'approved',?,?,?,?,?)",
+                    (
+                        atype, title, details, amount,
+                        self._username or '', self._user_id,
+                        self._username or '', self._user_id,
+                        'Recorded by Super Admin. It did not wait for approval.',
+                    ),
+                )
+                approval_id = int(db.execute('SELECT last_insert_rowid()').fetchone()[0])
+                db.commit()
+            finally:
+                db.close()
+            return {
+                'success': True, 'id': approval_id, 'status': 'approved',
+                'pending_approval': False, 'executed': False,
+            }
+        return {'error': 'You cannot submit that request.', 'status': 403, 'pending_approval': False, 'executed': False}
+
+    def _post_recorded_approval(self, db, row, atype: str) -> dict:
+        """Turn an approved expense or refund into a shop record. Other requests stay a decision."""
+        try:
+            amount = round(float(row['amount'] or 0), 2)
+        except (TypeError, ValueError):
+            amount = 0.0
+        title = str(row['title'] or row['details'] or atype).strip() or atype
+        if atype == 'expense':
+            if amount <= 0:
+                return {'error': 'Enter an expense amount before approving it.', 'status': 400}
+            from desktop.utils.accounting_engine import create_expense
+            posted = create_expense(
+                db,
+                {
+                    'amount': amount,
+                    'description': title,
+                    'account_code': '6000',
+                    'pay_from_code': '1000',
+                },
+                user_id=self._user_id,
+                username=self._username or '',
+            )
+            if posted.get('error'):
+                return {'error': posted['error'], 'status': 400}
+            return {
+                'executed': True,
+                'expense_number': posted.get('expense_number'),
+                'amount': amount,
+            }
+        if atype == 'refund':
+            if amount <= 0:
+                return {'error': 'Enter a refund amount before approving it.', 'status': 400}
+            from desktop.utils.accounting_hooks import post_return_journal
+            from desktop.utils.shop_time import business_day_iso, sale_created_at_for_day
+            sale_date_s = business_day_iso(None)
+            created_at_s = sale_created_at_for_day(sale_date_s)
+            ret_rn = f"RFD-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{int(row['id'])}"
+            db.execute(
+                "INSERT INTO sales (receipt_number,cashier_id,cashier_name,subtotal,"
+                "discount,tax,total,payment_method,amount_paid,change_amount,notes,"
+                "status,sale_date,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ret_rn, self._user_id, self._username or 'staff',
+                 -amount, 0, 0, -amount, 'cash', -amount, 0,
+                 f"Approved refund: {title}", 'return', sale_date_s, created_at_s),
+            )
+            ret_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            posted = post_return_journal(
+                db, ret_id,
+                refund_total=amount, cash_refund=amount, method='cash',
+                receipt=ret_rn, entry_date=sale_date_s,
+                user_id=self._user_id, username=self._username or 'staff', safe=False,
+            )
+            if posted.get('error'):
+                return {'error': posted['error'], 'status': 400}
+            return {
+                'executed': True,
+                'receipt_number': ret_rn,
+                'return_sale_id': ret_id,
+                'amount': amount,
+            }
+        return {'executed': False}
+
+    def _ensure_approval_table(self, db) -> None:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS cc_approvals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                details TEXT DEFAULT '',
+                amount REAL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                requested_by TEXT DEFAULT '',
+                requested_by_id INTEGER,
+                reviewed_by TEXT DEFAULT '',
+                reviewed_by_id INTEGER,
+                review_note TEXT DEFAULT '',
+                meta_json TEXT DEFAULT '{}',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                expires_at TEXT,
+                execution_json TEXT DEFAULT ''
+            )"""
+        )
+        cols = {item[1] for item in db.execute("PRAGMA table_info(cc_approvals)")}
+        if 'expires_at' not in cols:
+            db.execute("ALTER TABLE cc_approvals ADD COLUMN expires_at TEXT")
+        if 'execution_json' not in cols:
+            db.execute("ALTER TABLE cc_approvals ADD COLUMN execution_json TEXT DEFAULT ''")
+
+    def _approval_is_expired(self, row) -> bool:
+        raw = ''
+        try:
+            raw = str(row['expires_at'] or '')
+        except (KeyError, IndexError):
+            raw = ''
+        if not raw:
+            created = str(row['created_at'] or '')
+            if not created:
+                return True
+            try:
+                start = datetime.fromisoformat(created.replace('Z', ''))
+            except ValueError:
+                return True
+            deadline = start + timedelta(hours=24)
+        else:
+            try:
+                deadline = datetime.fromisoformat(raw.replace('Z', ''))
+            except ValueError:
+                return True
+        return datetime.now() > deadline
+
+    def _approval_pin_error(self, db, pin: str, approval_id: int, pin_username: str = ''):
+        if (self._role or '').lower() == 'superadmin':
+            _audit(
+                self._user_id, self._username, 'SUPERADMIN_SESSION_AUTH', 'security',
+                f'approval id={approval_id} pin_skipped=session',
+            )
+            return None
+        from desktop.utils.security import _pin_hash
+        blocked, retry_after = _pin_failures_blocked(self._user_id)
+        if blocked:
+            return {
+                'error': 'Too many PIN attempts. Wait and try again.',
+                'status': 429,
+                'retry_after': retry_after,
+            }
+        from desktop.utils.superadmin_pin import gate_personal_pin
+        gate = gate_personal_pin(
+            db, '' if pin is None else str(pin),
+            pin_username or getattr(self, '_authoriser_username', '') or '',
+        )
+        if gate:
+            try:
+                db.commit()
+            except sqlite3.Error:
+                pass
+            try:
+                _pin_failure_record(self._user_id)
+            except sqlite3.Error:
+                logger.exception('could not record the PIN attempt')
+            _audit(
+                self._user_id, self._username, 'SUPERADMIN_PIN_FAIL', 'security',
+                f'approval id={approval_id} result=fail',
+            )
+            return gate
+        return None
+
+    def _run_approved_action(self, atype: str, meta: dict, note: str, pin: str = '',
+                             approval_id: int = 0, confirm_credit_payments: bool = False) -> dict:
+        if atype == 'refund' and meta.get('sale_id'):
+            return self.return_sale(
+                int(meta.get('sale_id') or 0),
+                meta.get('items') or [],
+                meta.get('reason') or note or 'Approved return',
+                refund_method=meta.get('refund_method') or 'cash',
+                client_token=f"approval-{int(approval_id or 0)}",
+                condition=meta.get('condition') or 'sellable',
+            )
+        if atype == 'void':
+            try:
+                sale_id = int(meta.get('sale_id') or 0)
+            except (TypeError, ValueError):
+                return {'error': 'The void request has no sale.'}
+            if sale_id <= 0:
+                return {'error': 'The void request has no sale.'}
+            outcome = self.void_sale(
+                sale_id, note or meta.get('reason') or 'Approved void',
+                force_with_payments=bool(confirm_credit_payments),
+            )
+            if outcome.get('error') == 'credit_payments_exist':
+                return {
+                    'error': outcome.get('message') or (
+                        'This credit sale already has payments. '
+                        'A superadmin must confirm before it can be voided.'
+                    ),
+                    'credit_payments_exist': True,
+                    'status': 409,
+                }
+            if outcome.get('success'):
+                return outcome
+            if 'already voided' in str(outcome.get('error') or '').lower():
+                return {'success': True, 'duplicate': True}
+            return outcome
+        if atype == 'consumption_void':
+            try:
+                consumption_id = int(meta.get('consumption_id') or 0)
+            except (TypeError, ValueError):
+                return {'error': 'The void request has no consumption record.'}
+            if consumption_id <= 0:
+                return {'error': 'The void request has no consumption record.'}
+            outcome = self.void_consumption(
+                consumption_id, note or meta.get('reason') or 'Approved consumption void',
+            )
+            if outcome.get('success'):
+                return outcome
+            if 'already voided' in str(outcome.get('error') or '').lower():
+                return {'success': True, 'duplicate': True}
+            return outcome
+        if atype in ('product_publish', 'product_change'):
+            from backend.product_requests import apply_approved
+            return apply_approved(self, int(approval_id or 0), atype, meta or {})
+        if atype == 'stock_adjust':
+            try:
+                product_id = int(meta.get('product_id') or 0)
+            except (TypeError, ValueError):
+                return {'error': 'The stock request has no product.'}
+            direction = str(meta.get('direction') or 'set')
+            quantity = meta.get('quantity', meta.get('new_qty'))
+            reason = str(meta.get('reason') or note or 'Stock Count Correction')
+            expected = meta.get('expected_stock')
+            outcome = self.adjust_stock(
+                product_id, direction, quantity, reason,
+                pin=pin,
+                expected_stock=expected,
+                idempotency_key=f'APPROVAL:{int(approval_id)}',
+            )
+            return outcome
+        return {'error': 'This request type cannot be executed.'}
+
+    def _finish_approval(self, approval_id: int, result: dict) -> dict:
+        db = _db()
+        try:
+            ok = bool(result.get('success') or result.get('duplicate'))
+            now = datetime.now().isoformat()
+            if ok:
+                changed = db.execute(
+                    "UPDATE cc_approvals SET status='approved', execution_json=?, updated_at=? "
+                    "WHERE id=? AND status IN ('executing','pending','escalated')",
+                    (json.dumps({'ok': True, 'duplicate': bool(result.get('duplicate'))}),
+                     now, approval_id),
+                )
+                db.commit()
+                if changed.rowcount != 1:
+                    current = db.execute(
+                        "SELECT status FROM cc_approvals WHERE id=?", (approval_id,)
+                    ).fetchone()
+                    if current and (current['status'] or '').lower() == 'approved':
+                        return {'success': True, 'duplicate': True, 'status': 'approved'}
+                    return {
+                        'error': 'The approval changed before the result could be saved.',
+                        'status': 409,
+                    }
+                return {'success': True, 'status': 'approved', 'duplicate': bool(result.get('duplicate'))}
+            db.execute(
+                "UPDATE cc_approvals SET status='pending', review_note=?, updated_at=? "
+                "WHERE id=? AND status='executing'",
+                (str(result.get('error') or 'Could not complete the approval.'), now, approval_id),
+            )
+            db.commit()
+            return {
+                'error': str(result.get('error') or 'Could not complete the approval.'),
+                'status': int(result.get('status') or 409),
+            }
+        finally:
+            db.close()
+
+    def review_stock_adjustment(self, request_id: int, decision: str, note: str = '',
+                                pin: str = '') -> dict:
+        """Administrator approves or rejects. Approval is the only stock write."""
+        if (self._role or '').lower() != 'superadmin':
+            return {'error': 'Only Super-Admin can decide a stock adjustment.', 'status': 403}
+        decision = (decision or '').strip().lower()
+        if decision not in ('approved', 'rejected'):
+            return {'error': 'Choose approve or reject.'}
+        db = _db()
+        try:
+            req = db.execute(
+                "SELECT * FROM stock_adjustment_requests WHERE id=?", (int(request_id),)
+            ).fetchone()
+            if not req:
+                return {'error': 'Request not found'}
+            if req['user_id'] and int(req['user_id']) == int(self._user_id or 0):
+                return {'error': 'You cannot approve your own stock adjustment.', 'status': 403}
+            if (req['status'] or '') != 'pending':
+                return {'success': True, 'status': req['status'], 'duplicate': True}
+            now = datetime.now().isoformat()
+            if decision == 'rejected':
+                db.execute(
+                    "UPDATE stock_adjustment_requests SET status='rejected', reviewer_id=?,"
+                    "reviewer_name=?, review_note=?, reviewed_at=? WHERE id=? AND status='pending'",
+                    (self._user_id, self._username or 'superadmin', (note or '').strip(), now, req['id']),
+                )
+                db.commit()
+                return {'success': True, 'status': 'rejected'}
+            import math
+            try:
+                new_qty = round(float(req['requested_qty']), 4)
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid stock quantity.'}
+            if not math.isfinite(new_qty) or not 0 <= new_qty <= 999999:
+                return {'error': 'Stock quantity is outside the allowed range.'}
+            preview = db.execute(
+                "SELECT stock FROM products WHERE id=?", (int(req['product_id']),)
+            ).fetchone()
+            if preview and new_qty < round(float(preview['stock'] or 0), 4):
+                pin_error = self._approval_pin_error(db, pin, int(req['id']))
+                if pin_error:
+                    return pin_error
+            db.execute("BEGIN IMMEDIATE")
+            fresh = db.execute(
+                "SELECT * FROM stock_adjustment_requests WHERE id=?", (req['id'],)
+            ).fetchone()
+            if not fresh or (fresh['status'] or '') != 'pending':
+                db.rollback()
+                return {
+                    'success': True,
+                    'status': (fresh['status'] if fresh else 'pending'),
+                    'duplicate': True,
+                }
+            row = db.execute(
+                "SELECT id, name, stock, cost_price FROM products WHERE id=?",
+                (int(fresh['product_id']),),
+            ).fetchone()
+            if not row:
+                db.rollback()
+                return {'error': 'Product not found'}
+            old_stock = round(float(row['stock'] or 0), 4)
+            expected = round(float(fresh['current_stock'] or 0), 4)
+            if expected != old_stock:
+                db.rollback()
+                return {
+                    'error': 'Stock changed. Refresh and review the latest quantity.',
+                    'current_stock': old_stock,
+                }
+            qty_change = round(new_qty - old_stock, 4)
+            changed = db.execute(
+                "UPDATE products SET stock=?, updated_at=? "
+                "WHERE id=? AND COALESCE(stock,0)=?",
+                (new_qty, now, row['id'], old_stock),
+            )
+            if changed.rowcount != 1:
+                db.rollback()
+                return {'error': 'Stock changed. Refresh and try again.'}
+            reason = f"Approved {fresh['request_number']}: {fresh['reason']}"
+            db.execute(
+                "INSERT INTO stock_movements "
+                "(product_id,product_name,movement_type,qty_before,qty_change,"
+                "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (row['id'], row['name'], 'SUPERADMIN_ADJUST',
+                 old_stock, qty_change, new_qty,
+                 f"ADJUST_pid={row['id']}", reason,
+                 self._user_id, self._username or 'superadmin'),
+            )
+            mov_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            from desktop.utils.stock_layers import add_layer, consume_available_cost
+            if qty_change > 0:
+                known_cost = float(row['cost_price'] or 0)
+                layer = (
+                    add_layer(
+                        db, row['id'], qty_change, known_cost, 'adjust', str(mov_id),
+                    )
+                    if known_cost > 0
+                    else {'success': True, 'uncosted': qty_change}
+                )
+            elif qty_change < 0:
+                layer = consume_available_cost(
+                    db, row['id'], abs(qty_change),
+                    reference=f"ADJUST_pid={row['id']}",
+                )
+            else:
+                layer = {}
+            if layer.get('error'):
+                db.rollback()
+                return {'error': layer['error']}
+            try:
+                from desktop.utils.accounting_hooks import post_stock_adjust_journal
+                posted = post_stock_adjust_journal(
+                    db, product_id=row['id'], product_name=row['name'],
+                    qty_change=qty_change, unit_cost=float(row['cost_price'] or 0),
+                    reason=reason, movement_id=mov_id, user_id=self._user_id,
+                    username=self._username or 'superadmin', safe=False)
+            except Exception as _je:
+                logger.error('stock adjust accounting: %s', _je, exc_info=True)
+                db.rollback()
+                return {'error': 'Could not post the stock adjustment.'}
+            if (
+                isinstance(posted, dict)
+                and posted.get('error')
+                and not posted.get('success')
+                and not posted.get('skipped')
+            ):
+                db.rollback()
+                return {'error': 'Could not post the stock adjustment.'}
+            updated = db.execute(
+                "UPDATE stock_adjustment_requests SET status='approved', reviewer_id=?,"
+                "reviewer_name=?, review_note=?, reviewed_at=? WHERE id=? AND status='pending'",
+                (self._user_id, self._username or 'superadmin', (note or '').strip(), now, fresh['id']),
+            )
+            if updated.rowcount != 1:
+                db.rollback()
+                return {'error': 'Stock changed. Refresh and try again.'}
+            db.commit()
+            _audit(self._user_id, self._username,
+                   'STOCK_ADJUSTED', 'inventory',
+                   f"pid={row['id']} name={row['name']} {old_stock}→{new_qty} reason={reason}")
+            return {'success': True, 'status': 'approved', 'new_stock': new_qty}
+        finally:
+            db.close()
+
+    def delete_product(self, pid: int) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known or not has_permission(client_actor(self), 'inventory.delete'):
+            return {'error': 'Only an administrator can remove a product.', 'status': 403}
+        db = _db()
+        try:
+            row = db.execute("SELECT id, name, stock FROM products WHERE id=?", (pid,)).fetchone()
+            if not row:
+                return {'error': 'Product not found.', 'status': 404}
+            name = row['name'] if isinstance(row, dict) or hasattr(row, 'keys') else row[1]
+            stock = float((row['stock'] if hasattr(row, 'keys') else row[2]) or 0)
+            has_history = abs(stock) > 0.0001
+            if not has_history:
+                for sql in (
+                    "SELECT 1 FROM sale_items WHERE product_id=? LIMIT 1",
+                    "SELECT 1 FROM stock_movements WHERE product_id=? LIMIT 1",
+                    "SELECT 1 FROM cost_layers WHERE product_id=? LIMIT 1",
+                    "SELECT 1 FROM cost_layer_uses WHERE product_id=? LIMIT 1",
+                ):
+                    try:
+                        if db.execute(sql, (pid,)).fetchone():
+                            has_history = True
+                            break
+                    except Exception:
+                        continue
+            if has_history:
+                db.execute("UPDATE products SET is_active=0 WHERE id=?", (pid,))
+                db.commit()
+                _audit(self._user_id, self._username, 'ARCHIVE_PRODUCT', 'inventory', f'pid={pid}')
+                return {
+                    'success': True,
+                    'mode': 'archived',
+                    'message': (
+                        f'{name} left the selling list. It has stock or history, '
+                        'so old receipts still keep it.'
+                    ),
+                }
+            db.execute("DELETE FROM products WHERE id=?", (pid,))
+            db.commit()
+            _audit(self._user_id, self._username, 'DELETE_PRODUCT', 'inventory', f'pid={pid}')
+            return {
+                'success': True,
+                'mode': 'deleted',
+                'message': f'{name} had no stock or history and was deleted.',
+            }
         finally:
             db.close()
 
@@ -2036,8 +5603,9 @@ class APIClient:
             raise ValueError('Invalid sale_date — use YYYY-MM-DD.')
         if requested > today:
             raise ValueError('Sale date cannot be in the future.')
+        from desktop.utils.security import client_actor, has_permission
         role = (self._role or '').strip().lower()
-        can_backdate = role in ('manager', 'admin', 'superadmin')
+        can_backdate = has_permission(client_actor(self), 'sales.business_day')
         if requested != today and not can_backdate:
             _audit(
                 self._user_id, self._username or 'staff',
@@ -2053,18 +5621,53 @@ class APIClient:
         return sale_date_s, is_backdated, created_at
 
     def create_sale(self, data: dict) -> dict:
+        from desktop.utils.security import client_actor, has_permission
+        if (self._role or '').lower() == 'viewer' or not has_permission(client_actor(self), 'sales.create'):
+            return {'error': 'You cannot take a payment.', 'status': 403}
         items = data.get('items') or []
         if not items:
             return {'error': 'Cart is empty — add at least one product before charging.'}
+        if any(item.get('layer_id') or item.get('fifo_override') for item in items):
+            if not has_permission(client_actor(self), 'inventory.sales.override_fifo'):
+                return {'error': 'You cannot choose a batch. The sale was not recorded.', 'status': 403}
+            for item in items:
+                if not (item.get('layer_id') or item.get('fifo_override')):
+                    continue
+                if not item.get('layer_id'):
+                    return {'error': 'Choose the batch to sell. The sale was not recorded.'}
+                if len(str(item.get('override_reason') or '').strip()) < 3:
+                    return {'error': 'Enter a reason for selling a chosen batch. The sale was not recorded.'}
         try:
             sale_date_s, is_backdated, created_at_s = self._resolve_sale_date(data)
         except ValueError as e:
             return {'error': str(e)}
         db = _db()
         try:
+            from desktop.utils.stock_layers import batch_price_sale_review
+            review = batch_price_sale_review(db, items)
+            if review:
+                return review
             db.execute("BEGIN IMMEDIATE")
             # Allow sale line items even if a product was later removed from inventory.
             db.execute("PRAGMA foreign_keys=OFF")
+            sale_token = (data.get('client_token') or '').strip()
+            if sale_token:
+                existing = db.execute(
+                    "SELECT id, receipt_number, total, sale_date, created_at "
+                    "FROM sales WHERE client_token=?",
+                    (sale_token,),
+                ).fetchone()
+                if existing:
+                    db.rollback()
+                    return {
+                        'success': True,
+                        'duplicate': True,
+                        'sale_id': existing['id'],
+                        'receipt_number': existing['receipt_number'],
+                        'total': existing['total'],
+                        'sale_date': existing['sale_date'],
+                        'created_at': existing['created_at'],
+                    }
 
             rn = _next_receipt(db, business_day=sale_date_s)
             total = float(data.get('total') or 0)
@@ -2085,10 +5688,37 @@ class APIClient:
             if abs(cash_rounding_adj) > 0.009 and abs(total - original_total) < 0.009:
                 total = round(original_total + cash_rounding_adj, 2)
 
+            from desktop.utils.payment_tenders import allocate_sale, sale_collection_error
+            pay_error = sale_collection_error({**data, 'total': total})
+            if pay_error:
+                db.rollback()
+                return {'error': pay_error}
+            raw_tenders = data.get('payment_tenders')
+            if isinstance(raw_tenders, list) and raw_tenders:
+                allocation = allocate_sale(total, raw_tenders)
+                if allocation.get('error'):
+                    db.rollback()
+                    return {'error': allocation['error']}
+                amount_paid = allocation['collected']
+                change_amount = allocation['change']
+                electronic_paid = allocation['electronic']
+                from desktop.utils.payment_tenders import electronic_method_label
+                derived_method = electronic_method_label(
+                    allocation.get('tenders'), data.get('electronic_method') or '',
+                )
+                data = {
+                    **data,
+                    'cash_paid': allocation['cash'],
+                    'electronic_paid': electronic_paid,
+                    'amount_paid': amount_paid,
+                    'change_amount': change_amount,
+                    'electronic_method': derived_method or data.get('electronic_method') or '',
+                }
+                if allocation['credit'] > 0.009:
+                    data['payment_method'] = 'Part Payment'
+
             notes = data.get('notes', '') or ''
             mpesa_ref = (data.get('mpesa_ref') or '').strip()
-            if mpesa_ref and 'mpesa ref' not in notes.lower():
-                notes = (notes + f' | M-Pesa ref: {mpesa_ref}').strip(' |')
             if variance_handling:
                 notes = (notes + f' | Variance: {variance_handling}').strip(' |')
             if abs(cash_rounding_adj) > 0.009:
@@ -2108,13 +5738,32 @@ class APIClient:
                     electronic_method=emethod,
                     store_credit=credit_applied,
                 ))
-            if electronic_paid > 0.009 and emethod and 'split:' not in notes.lower():
-                cash_bit = round(float(data.get('cash_paid') or (amount_paid - electronic_paid)), 2)
-                notes = (
-                    notes + f' | Split: {emethod} {electronic_paid:,.2f} + Cash {cash_bit:,.2f}'
-                ).strip(' |')
+            if (
+                electronic_paid > 0.009 and emethod
+                and 'split:' not in notes.lower()
+                and 'paid:' not in notes.lower()
+            ):
+                cash_bit = round(float(data.get('cash_paid') or 0), 2)
+                if cash_bit > 0.009:
+                    notes = (
+                        notes + f' | Split: {emethod} {electronic_paid:,.2f} + Cash {cash_bit:,.2f}'
+                    ).strip(' |')
             if is_backdated and 'business day' not in notes.lower():
                 notes = (notes + f' | Business day: {sale_date_s}').strip(' |')
+            from backend.mpesa_service import attach_sale_mpesa, prepare_sale_mpesa, sale_uses_mpesa
+            mpesa_prepared = prepare_sale_mpesa(
+                db, data, data.get('payment_method', 'cash'), electronic_paid,
+            )
+            if mpesa_prepared.get('mpesa_ref'):
+                mpesa_ref = mpesa_prepared['mpesa_ref']
+            elif not sale_uses_mpesa(
+                data.get('payment_method', 'cash'), emethod, data.get('payment_tenders'),
+            ):
+                mpesa_ref = ''
+            if mpesa_ref and 'mpesa ref' not in notes.lower():
+                notes = (notes + f' | M-Pesa ref: {mpesa_ref}').strip(' |')
+            if mpesa_prepared.get('note') and mpesa_prepared['note'] not in notes:
+                notes = (notes + ' | ' + mpesa_prepared['note']).strip(' |')
 
             db.execute(
                 "INSERT INTO sales (receipt_number,cashier_id,cashier_name,subtotal,"
@@ -2122,8 +5771,8 @@ class APIClient:
                 "credit_applied,customer_id,variance_handling,"
                 "original_total,cash_rounding_adj,electronic_paid,"
                 "electronic_method,cash_paid,payment_tenders,"
-                "sale_date,created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "sale_date,created_at,client_token)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rn,
                  self._user_id,
                  self._username or 'staff',
@@ -2146,24 +5795,22 @@ class APIClient:
                  cash_paid_col,
                  tenders_json,
                  sale_date_s,
-                 created_at_s)
+                 created_at_s,
+                 sale_token or None)
             )
             sale_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            attach_sale_mpesa(db, sale_id, mpesa_prepared)
 
             for item in data.get('items', []):
-                pid = item.get('product_id')
+                from backend.sale_lines import fill_sale_line
+                line = fill_sale_line(db, item)
+                pid = line['product_id']
                 db.execute(
                     "INSERT INTO sale_items"
                     " (sale_id,product_id,product_name,sku,quantity,unit_price,discount,total)"
                     " VALUES (?,?,?,?,?,?,?,?)",
-                    (sale_id,
-                     pid,
-                     item.get('product_name', ''),
-                     item.get('sku', '') or '',
-                     float(item.get('quantity') or 1),
-                     float(item.get('unit_price') or 0),
-                     float(item.get('discount') or 0),
-                     float(item.get('total') or 0))
+                    (sale_id, pid, line['product_name'], line['sku'], line['quantity'],
+                     line['unit_price'], line['discount'], line['total'])
                 )
                 # Stock enforcement — block sale if insufficient stock
                 if pid:
@@ -2171,7 +5818,7 @@ class APIClient:
                         "SELECT id, name, stock FROM products WHERE id=?", (pid,)
                     ).fetchone()
                     if prod_row:
-                        qty_requested = float(item.get('quantity') or 1)
+                        qty_requested = float(line['quantity'])
                         current_stock = float(prod_row['stock'])
                         if current_stock < qty_requested:
                             db.rollback()
@@ -2194,6 +5841,22 @@ class APIClient:
                              rn, f"Sale: {rn}",
                              self._user_id, self._username or 'staff')
                         )
+                        from desktop.utils.stock_layers import record_sale_cost
+                        layer = record_sale_cost(
+                            db, pid, qty_requested, sale_id=sale_id, reference=rn,
+                            layer_id=item.get('layer_id'),
+                        )
+                        if item.get('layer_id'):
+                            _audit(
+                                self._user_id, self._username or 'staff',
+                                'FIFO_OVERRIDE', 'sales',
+                                f"receipt pending batch {item.get('layer_id')} "
+                                f"qty {qty_requested} reason {item.get('override_reason') or ''}",
+                                conn=db,
+                            )
+                        if layer.get('error'):
+                            db.rollback()
+                            raise ValueError(layer['error'])
 
             # Apply store credit against this sale (reduces amount due; not product revenue)
             wallet_balance_after = None
@@ -2255,6 +5918,47 @@ class APIClient:
                     safe=True)
             except Exception as _je:
                 logger.error('sale accounting post: %s', _je, exc_info=True)
+
+            pay_method = (data.get('payment_method') or '').strip()
+            pay_l = pay_method.lower()
+            credit_due = 0.0
+            tender_rows = data.get('payment_tenders')
+            if isinstance(tender_rows, str) and tender_rows.strip():
+                try:
+                    tender_rows = json.loads(tender_rows)
+                except Exception:
+                    tender_rows = None
+            if isinstance(tender_rows, list):
+                for tender in tender_rows:
+                    if str((tender or {}).get('method') or '').strip().lower() in (
+                        'credit', 'on account', 'customer credit', 'part credit',
+                    ):
+                        credit_due += float((tender or {}).get('amount') or 0)
+            is_debt_sale = pay_l in (
+                'credit sale', 'credit', 'credit account', 'part payment',
+                'part-payment', 'on account',
+            ) or credit_due > 0.009
+            debt_out = None
+            if is_debt_sale:
+                if not customer_id:
+                    db.rollback()
+                    return {'error': 'Choose a customer before a credit or part payment.'}
+                from desktop.utils.payment_tenders import collected_method_label
+                paid_now = round(float(amount_paid or 0) + float(credit_applied or 0), 2)
+                debt_total = round(float(original_total if abs(cash_rounding_adj) < 0.009 else total), 2)
+                debt_out = self.create_debt_invoice({
+                    'customer_id': int(customer_id),
+                    'sale_id': int(sale_id),
+                    'receipt_number': rn,
+                    'total_amount': debt_total,
+                    'amount_paid': paid_now,
+                    'payment_method': collected_method_label(tender_rows, pay_method),
+                    'notes': f'Auto from sale {pay_method}',
+                }, conn=db)
+                if debt_out.get('error') or not (debt_out.get('success') or debt_out.get('invoice_id')):
+                    db.rollback()
+                    return {'error': debt_out.get('error') or 'Debt invoice was not created. The sale was not saved.'}
+
             db.commit()
             _audit(self._user_id, self._username or 'staff',
                    'CREATE_SALE', 'sales',
@@ -2295,44 +5999,30 @@ class APIClient:
                    'total': total,
                    'sale_date': sale_date_s,
                    'created_at': created_at_s}
+            try:
+                from printing.sale_documents import stamp_sale_document
+                from desktop.utils.security import client_actor, has_permission
+                actor = client_actor(self)
+                stamped = stamp_sale_document(
+                    db, sale_id, (data or {}).get('document_kind') or '',
+                    can_edit_settings=has_permission(actor, 'settings.edit'),
+                    can_sell=has_permission(actor, 'sales.create') or not self._role,
+                    commit=True,
+                )
+                if stamped.get('kind'):
+                    out['document_kind'] = stamped.get('kind')
+                    out['document_number'] = stamped.get('number')
+            except Exception as stamp_error:
+                logger.warning('Sale %s saved; document type was not frozen: %s', sale_id, stamp_error)
             if wallet_balance_after is not None:
                 out['wallet_balance'] = wallet_balance_after
             if variance_result:
                 out['variance'] = variance_result
-
-            # Credit / Part Payment: create debt invoice in the same API path so
-            # web POS / API clients cannot leave orphan credit sales without debt.
-            # Desktop UI still calls create_debt_invoice; duplicate is idempotent.
-            pay_method = (data.get('payment_method') or '').strip()
-            pay_l = pay_method.lower()
-            is_debt_sale = pay_l in (
-                'credit sale', 'credit account', 'part payment', 'on account',
-            )
-            if is_debt_sale and customer_id:
-                try:
-                    # amount already applied at till (cash/electronic) + store credit
-                    paid_now = round(float(amount_paid or 0) + float(credit_applied or 0), 2)
-                    debt_total = round(float(original_total if abs(cash_rounding_adj) < 0.009 else total), 2)
-                    inv = self.create_debt_invoice({
-                        'customer_id': int(customer_id),
-                        'sale_id': int(sale_id),
-                        'receipt_number': rn,
-                        'total_amount': debt_total,
-                        'amount_paid': paid_now,
-                        'payment_method': pay_method,
-                        'notes': f'Auto from sale {pay_method}',
-                    })
-                    if inv.get('success') or inv.get('invoice_id'):
-                        out['debt_invoice_id'] = inv.get('invoice_id')
-                        out['debt_invoice_number'] = inv.get('invoice_number')
-                        out['debt_balance'] = inv.get('balance')
-                    else:
-                        out['debt_warning'] = inv.get('error') or 'Debt invoice not created'
-                        logger.error('create_sale auto-debt failed: %s', inv)
-                except Exception as _de:
-                    out['debt_warning'] = str(_de)
-                    logger.error('create_sale auto-debt exception: %s', _de, exc_info=True)
-
+            if debt_out and (debt_out.get('success') or debt_out.get('invoice_id')):
+                out['debt_invoice_id'] = debt_out.get('invoice_id')
+                out['debt_invoice_number'] = debt_out.get('invoice_number')
+                out['debt_balance'] = debt_out.get('balance')
+                out['debt'] = debt_out
             return out
 
         except Exception as e:
@@ -2505,6 +6195,54 @@ class APIClient:
         finally:
             db.close()
 
+    def list_centre_receipts(self, start='', end='', kind='', status='', query='',
+                             limit=200, offset=0) -> dict:
+        """Receipts the signed-in role is allowed to open. Read only."""
+        from backend.receipts_centre import list_receipts
+        from desktop.utils.security import client_actor, has_permission, sees_management_figures
+        actor = client_actor(self)
+        db = _db()
+        try:
+            return list_receipts(
+                db,
+                can_sales=has_permission(actor, 'sales.view_own') or has_permission(actor, 'sales.view_all'),
+                can_consumption=has_permission(actor, 'consumption.create') or has_permission(actor, 'consumption.view_report'),
+                can_inventory=has_permission(actor, 'inventory.view'),
+                can_adjustments=has_permission(actor, 'inventory.adjust_stock') or has_permission(actor, 'inventory.receive'),
+                can_debt=has_permission(actor, 'debt.view') or has_permission(actor, 'debt.view_own'),
+                can_finance=sees_management_figures(actor),
+                can_approvals=has_permission(actor, 'sales.request_void') or has_permission(actor, 'sales.void'),
+                username=self._username or '',
+                kind=kind or '',
+                status=status or '',
+                query=query or '',
+                start=start or '',
+                end=end or '',
+                limit=int(limit or 200),
+                offset=int(offset or 0),
+            )
+        except Exception as exc:
+            return {'error': str(exc), 'receipts': [], 'total': 0}
+        finally:
+            db.close()
+
+    def centre_receipt(self, kind, record_id) -> dict:
+        from backend.receipts_centre import receipt_detail
+        from desktop.utils.security import client_actor, sees_product_cost
+        db = _db()
+        try:
+            detail = receipt_detail(
+                db, str(kind or ''), int(record_id or 0),
+                show_cost=sees_product_cost(client_actor(self)),
+            )
+        except Exception as exc:
+            return {'error': str(exc)}
+        finally:
+            db.close()
+        if not detail:
+            return {'error': 'That receipt could not be opened.'}
+        return detail
+
     def get_sale(self, sale_id: int) -> dict:
         db = _db()
         try:
@@ -2559,6 +6297,93 @@ class APIClient:
             except Exception:
                 pass
             return sale
+        finally:
+            db.close()
+
+    def _document_permissions(self):
+        from desktop.utils.security import client_actor, has_permission
+        actor = client_actor(self)
+        can_edit = has_permission(actor, 'settings.edit') if self._role else True
+        can_sell = has_permission(actor, 'sales.create') if self._role else True
+        return can_edit, can_sell
+
+    def sale_document(self, sale_id: int, kind: str = '', reprint: bool = False) -> dict:
+        db = _db()
+        try:
+            from printing.sale_documents import build_sale_document, load_settings, override_allowed
+            doc = build_sale_document(db, int(sale_id), kind=kind or '', reprint=reprint)
+            if doc.get('error'):
+                return doc
+            cfg = load_settings(db)
+            can_edit, can_sell = self._document_permissions()
+            doc['can_override'] = override_allowed(cfg, can_edit_settings=can_edit, can_sell=can_sell)
+            return doc
+        finally:
+            db.close()
+
+    def preview_saved_document(self, kind, record_id) -> dict:
+        """Receipt text for the screen. Nothing is sent to a printer."""
+        from printing.direct import render_text
+        db = _db()
+        try:
+            return render_text(db, kind, record_id, self._print_actor())
+        finally:
+            db.close()
+
+    def print_saved_document(self, kind, record_id, reprint: bool = False) -> dict:
+        """Direct print of a saved document. No Windows dialog and no new sale."""
+        from printing.direct import submit
+        db = _db()
+        try:
+            return submit(db, kind, record_id, self._print_actor(), reprint=bool(reprint))
+        finally:
+            db.close()
+
+    def _print_actor(self) -> dict:
+        from desktop.utils.security import client_actor
+        actor = client_actor(self)
+        if not actor.get('role'):
+            actor['role'] = (self._role or '').lower()
+        return actor
+
+    def print_sale_document(self, sale_id: int, automatic: bool = False, reprint: bool = False) -> dict:
+        """Reprint or print the saved document. Does not create a sale."""
+        db = _db()
+        try:
+            from printing.sale_documents import print_existing_sale
+            before = db.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+            outcome = print_existing_sale(db, int(sale_id), automatic=automatic, reprint=reprint)
+            after = db.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+            outcome['sales_unchanged'] = before == after
+            return outcome
+        finally:
+            db.close()
+
+    def set_sale_document_kind(self, sale_id: int, kind: str) -> dict:
+        db = _db()
+        try:
+            from printing.sale_documents import change_document_kind, load_settings, override_allowed
+            cfg = load_settings(db)
+            can_edit, can_sell = self._document_permissions()
+            result = change_document_kind(
+                db, int(sale_id), kind,
+                allowed=override_allowed(cfg, can_edit_settings=can_edit, can_sell=can_sell),
+            )
+            if result.get('changed'):
+                _audit(
+                    self._user_id, self._username, 'DOCUMENT_TYPE', 'sales',
+                    f"sale={sale_id} {result.get('old_kind')} -> {result.get('kind')} "
+                    f"number={result.get('number')}",
+                )
+            return result
+        finally:
+            db.close()
+
+    def payment_document(self, payment_receipt: str, reprint: bool = False) -> dict:
+        db = _db()
+        try:
+            from printing.sale_documents import build_payment_document
+            return build_payment_document(db, payment_receipt, reprint=reprint)
         finally:
             db.close()
 
@@ -2698,8 +6523,13 @@ class APIClient:
                  f"Sale edit deduct: {rn}",
                  self._user_id, self._username or 'admin')
             )
+            from desktop.utils.stock_layers import record_sale_cost
+            layer = record_sale_cost(db, int(pid), qty, sale_id=sale_id, reference=rn)
+            if layer.get('error'):
+                raise ValueError(layer['error'])
 
-    def void_sale(self, sale_id: int, reason: str, *, force_with_payments: bool = False) -> dict:
+    def void_sale(self, sale_id: int, reason: str, *, force_with_payments: bool = False,
+                  pin: str = '') -> dict:
         """
         Void a completed sale. Manager / admin / superadmin.
         Restores stock for all items. Full audit trail.
@@ -2759,6 +6589,8 @@ class APIClient:
                 movement_type='VOID_RESTORE',
                 skip_if_restored=True,
             )
+            from desktop.utils.stock_layers import restore_sale_layers
+            restore_sale_layers(db, sale_id)
 
             # Cancel linked debt invoices for this sale (keep payment history)
             debt_rows = db.execute(
@@ -2891,6 +6723,248 @@ class APIClient:
         finally:
             db.close()
 
+    def unvoid_sale(self, sale_id: int, reason: str) -> dict:
+        """Restore one voided sale. Super Admin session only. Effects apply once."""
+        reason = (reason or '').strip()
+        if (self._role or '').lower() != 'superadmin':
+            _audit(self._user_id, self._username, 'UNVOID_SALE_DENIED', 'sales',
+                   f"sale_id={sale_id} role={self._role}")
+            return {'error': 'Only a signed-in Super Admin can restore a receipt.', 'status': 403}
+        if not reason:
+            return {'error': 'Enter a reason for restoring this receipt.', 'status': 400}
+
+        db = _db()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            sale = db.execute("SELECT * FROM sales WHERE id=?", (int(sale_id),)).fetchone()
+            if not sale:
+                db.rollback()
+                return {'error': 'Sale not found.', 'status': 404}
+            status = (sale['status'] or '').lower()
+            if status == 'completed':
+                db.rollback()
+                return {'success': True, 'duplicate': True, 'status': 'completed'}
+            if status != 'voided':
+                db.rollback()
+                return {'error': 'Only a voided sale can be restored.', 'status': 409}
+
+            items = db.execute(
+                "SELECT product_id, product_name, quantity FROM sale_items WHERE sale_id=?",
+                (int(sale_id),),
+            ).fetchall()
+            now = datetime.now().isoformat()
+            stock_changes = []
+            for item in items:
+                pid = item['product_id']
+                qty = round(float(item['quantity'] or 0), 4)
+                if not pid or qty <= 0:
+                    continue
+                prod = db.execute(
+                    "SELECT name, COALESCE(stock,0) AS stock FROM products WHERE id=?",
+                    (int(pid),),
+                ).fetchone()
+                if not prod:
+                    db.rollback()
+                    return {
+                        'error': f"{item['product_name'] or 'A product'} on this receipt no longer exists.",
+                        'status': 409,
+                    }
+                old_stock = round(float(prod['stock'] or 0), 4)
+                if old_stock + 1e-9 < qty:
+                    db.rollback()
+                    return {
+                        'error': (
+                            f"Not enough {prod['name']} on hand ({old_stock:g}) to restore "
+                            f"this sale ({qty:g}). Receive stock, then restore the receipt."
+                        ),
+                        'status': 409,
+                    }
+                new_stock = round(old_stock - qty, 4)
+                changed = db.execute(
+                    "UPDATE products SET stock=?, updated_at=? "
+                    "WHERE id=? AND ROUND(COALESCE(stock,0),4)>=?",
+                    (new_stock, now, int(pid), qty),
+                )
+                if changed.rowcount != 1:
+                    db.rollback()
+                    return {
+                        'error': f"Stock for {prod['name']} changed before the receipt could be restored.",
+                        'status': 409,
+                    }
+                db.execute(
+                    "INSERT INTO stock_movements "
+                    "(product_id,product_name,movement_type,qty_before,qty_change,"
+                    "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (int(pid), prod['name'], 'UNVOID_DEDUCT', old_stock, -qty, new_stock,
+                     f"UNVOID_sale={int(sale_id)}",
+                     f"Restore voided sale {sale['receipt_number']}: {reason}",
+                     self._user_id, self._username or 'superadmin'),
+                )
+                stock_changes.append(f"{prod['name']} {old_stock}->{new_stock}")
+
+            self._reapply_voided_layers(db, int(sale_id))
+
+            sale_keys = set(sale.keys())
+            rn = sale['receipt_number']
+            cust_id = sale['customer_id'] if 'customer_id' in sale_keys else None
+            credit_applied = float(sale['credit_applied'] or 0) if 'credit_applied' in sale_keys else 0.0
+            if cust_id and credit_applied > 0.009:
+                self._wallet_adjust(
+                    db, int(cust_id), -credit_applied, 'unvoid_reapply_credit',
+                    sale_id=int(sale_id), receipt_number=rn,
+                    notes=f'Restore credit applied on {rn}',
+                )
+            try:
+                var = db.execute(
+                    "SELECT * FROM payment_variances WHERE sale_id=? ORDER BY id DESC LIMIT 1",
+                    (int(sale_id),),
+                ).fetchone()
+            except Exception:
+                var = None
+            if var:
+                v_cust = cust_id or (var['customer_id'] if var['customer_id'] else None)
+                dep = float(var['deposit_amount'] or 0) + float(var['advance_amount'] or 0)
+                if v_cust and dep > 0.009:
+                    self._wallet_adjust(
+                        db, int(v_cust), dep, 'unvoid_restore_deposit',
+                        sale_id=int(sale_id), receipt_number=rn,
+                        notes=f'Restore deposit reversed by the void of {rn}',
+                    )
+
+            invoices = db.execute(
+                "SELECT id, invoice_number, total_amount, amount_paid, notes "
+                "FROM debt_invoices WHERE sale_id=? AND status='cancelled'",
+                (int(sale_id),),
+            ).fetchall()
+            for inv in invoices:
+                note = (inv['notes'] or '')
+                if 'voided' not in note.lower():
+                    continue
+                total = float(inv['total_amount'] or 0)
+                paid = float(inv['amount_paid'] or 0)
+                balance = round(max(0.0, total - paid), 2)
+                next_status = 'paid' if balance <= 0.009 else 'open'
+                db.execute(
+                    "UPDATE debt_invoices SET status=?, balance=?, notes=?, updated_at=? WHERE id=?",
+                    (next_status, balance,
+                     note + f" | RESTORED by {self._username or 'superadmin'}: {reason}",
+                     now, inv['id']),
+                )
+
+            prior = db.execute(
+                "SELECT id FROM cash_rounding_adjustments "
+                "WHERE sale_id=? AND notes LIKE 'UNVOID restore%' LIMIT 1",
+                (int(sale_id),),
+            ).fetchone()
+            if not prior:
+                void_rows = db.execute(
+                    "SELECT adjustment FROM cash_rounding_adjustments "
+                    "WHERE sale_id=? AND notes LIKE 'VOID reverse%' ORDER BY id",
+                    (int(sale_id),),
+                ).fetchall()
+                for row in void_rows:
+                    db.execute(
+                        "INSERT INTO cash_rounding_adjustments "
+                        "(sale_id,receipt_number,original_amount,rounded_amount,adjustment,"
+                        "payment_method,cashier_id,cashier_name,voided,notes) "
+                        "VALUES (?,?,?,?,?,?,?,?,0,?)",
+                        (int(sale_id), rn, float(sale['total'] or 0), float(sale['total'] or 0),
+                         -float(row['adjustment'] or 0),
+                         sale['payment_method'] if 'payment_method' in sale_keys else 'cash',
+                         self._user_id, self._username or 'superadmin',
+                         f'UNVOID restore cash rounding for {rn}'),
+                    )
+
+            previous_notes = sale['notes'] if 'notes' in sale_keys and sale['notes'] else ''
+            db.execute(
+                "UPDATE sales SET status='completed', notes=? WHERE id=? AND status='voided'",
+                (f"{previous_notes} | RESTORED by {self._username or 'superadmin'}: {reason}".strip(' |'),
+                 int(sale_id)),
+            )
+            db.execute(
+                "INSERT INTO sale_edits "
+                "(sale_id,edited_by_id,edited_by_name,edit_type,"
+                "field_name,old_value,new_value,reason) VALUES (?,?,?,?,?,?,?,?)",
+                (int(sale_id), self._user_id, self._username or 'superadmin',
+                 'UNVOID', 'status', 'voided', 'completed', reason),
+            )
+            self._reverse_void_journal(db, int(sale_id), reason)
+            db.commit()
+            _audit(
+                self._user_id, self._username, 'UNVOID_SALE', 'sales',
+                f"sale_id={sale_id} receipt={rn} reason={reason} "
+                f"before=voided after=completed stock={'; '.join(stock_changes)}",
+            )
+            return {'success': True, 'status': 'completed', 'receipt_number': rn}
+        except ValueError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': str(exc), 'status': 409}
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('unvoid_sale failed')
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def _reapply_voided_layers(self, db, sale_id: int) -> None:
+        try:
+            uses = db.execute(
+                "SELECT id, layer_id, quantity FROM cost_layer_uses "
+                "WHERE sale_id=? AND reversed=1",
+                (int(sale_id),),
+            ).fetchall()
+        except Exception:
+            return
+        for use in uses:
+            layer = db.execute(
+                "SELECT remaining_qty FROM cost_layers WHERE id=?", (use['layer_id'],)
+            ).fetchone()
+            if not layer or float(layer['remaining_qty'] or 0) + 1e-9 < float(use['quantity'] or 0):
+                raise ValueError(
+                    'A later stock movement used the quantity this void returned. '
+                    'The receipt was not restored.'
+                )
+        for use in uses:
+            changed = db.execute(
+                "UPDATE cost_layers SET remaining_qty=remaining_qty-? "
+                "WHERE id=? AND remaining_qty>=?",
+                (float(use['quantity'] or 0), use['layer_id'], float(use['quantity'] or 0)),
+            )
+            if changed.rowcount != 1:
+                raise ValueError(
+                    'A later stock movement used the quantity this void returned. '
+                    'The receipt was not restored.'
+                )
+            db.execute("UPDATE cost_layer_uses SET reversed=0 WHERE id=?", (use['id'],))
+
+    def _reverse_void_journal(self, db, sale_id: int, reason: str) -> None:
+        try:
+            row = db.execute(
+                "SELECT id FROM journal_entries WHERE source_module='sales' AND source_id=? "
+                "AND entry_type='sale_void' AND status='posted' AND deleted_at IS NULL "
+                "AND reversed_by_id IS NULL ORDER BY id DESC LIMIT 1",
+                (str(int(sale_id)),),
+            ).fetchone()
+        except Exception:
+            return
+        if not row:
+            return
+        from desktop.utils.accounting_engine import reverse_journal
+        result = reverse_journal(
+            db, row['id'], reason=f'Unvoid: {reason}',
+            user_id=self._user_id, username=self._username or 'superadmin',
+            source_module='sales', source_id=str(int(sale_id)),
+            entry_type='sale_unvoid',
+        )
+        if result.get('error') and 'already reversed' not in str(result.get('error')).lower():
+            raise ValueError(result['error'])
+
     def get_sale_for_return(self, receipt: str) -> dict:
         """Lookup a completed sale with returnable line quantities."""
         receipt = (receipt or '').strip()
@@ -2925,24 +6999,203 @@ class APIClient:
         finally:
             db.close()
 
+    def _submit_return_request(self, sale_id: int, items: list, reason: str,
+                               refund_method: str, condition: str) -> dict:
+        """Record a return request. Stock, money, and the original receipt stay as they are."""
+        db = _db()
+        try:
+            self._ensure_approval_table(db)
+            sale = db.execute("SELECT * FROM sales WHERE id=?", (int(sale_id),)).fetchone()
+            if not sale:
+                return {'error': 'Sale not found', 'status': 404, 'executed': False}
+            if (sale['status'] or '').lower() != 'completed':
+                return {
+                    'error': f'Cannot return sale with status "{sale["status"]}".',
+                    'status': 400,
+                    'executed': False,
+                }
+            refund_total = 0.0
+            described = []
+            for spec in items:
+                line = db.execute(
+                    "SELECT * FROM sale_items WHERE id=? AND sale_id=?",
+                    (int(spec['sale_item_id']), int(sale_id)),
+                ).fetchone()
+                if not line:
+                    return {
+                        'error': f'Sale line #{spec["sale_item_id"]} not found on this receipt.',
+                        'status': 400,
+                        'executed': False,
+                    }
+                sold = float(line['quantity'] or 0)
+                already = float(line['returned_qty'] or 0) if 'returned_qty' in line.keys() else 0.0
+                qty = float(spec['quantity'])
+                if qty > round(sold - already, 4) + 0.0001:
+                    return {
+                        'error': (
+                            f'Cannot return {qty} of {line["product_name"]} — '
+                            f'only {round(sold - already, 4)} remaining.'
+                        ),
+                        'status': 400,
+                        'executed': False,
+                    }
+                disc_share = round(float(line['discount'] or 0) * (qty / sold), 2) if sold else 0.0
+                line_total = round(qty * float(line['unit_price'] or 0) - disc_share, 2)
+                refund_total = round(refund_total + line_total, 2)
+                described.append(f"{qty:g} {line['product_name']}")
+            reference = f"RETREQ-{datetime.now().strftime('%Y%m%d%H%M%S')}-{int(sale_id)}"
+            meta = {
+                'sale_id': int(sale_id),
+                'receipt_number': sale['receipt_number'],
+                'items': items,
+                'reason': reason,
+                'refund_method': refund_method,
+                'condition': condition,
+                'reference': reference,
+            }
+            db.execute(
+                "INSERT INTO cc_approvals "
+                "(type, title, details, amount, status, requested_by, requested_by_id, meta_json) "
+                "VALUES ('refund', ?, ?, ?, 'pending', ?, ?, ?)",
+                (
+                    f"Return {sale['receipt_number']}",
+                    f"{reason}. {', '.join(described)}. Goods: {condition}.",
+                    refund_total,
+                    self._username or '',
+                    self._user_id,
+                    json.dumps(meta),
+                ),
+            )
+            approval_id = int(db.execute("SELECT last_insert_rowid()").fetchone()[0])
+            _audit(
+                self._user_id, self._username, 'RETURN_REQUEST', 'sales',
+                f"sale_id={sale_id} approval={approval_id} reference={reference} "
+                f"refund={refund_total} executed=no",
+                conn=db,
+            )
+            db.commit()
+            return {
+                'success': True,
+                'pending_approval': True,
+                'executed': False,
+                'id': approval_id,
+                'reference': reference,
+                'refund_total': refund_total,
+                'message': 'Return request sent. Stock and money are unchanged.',
+            }
+        finally:
+            db.close()
+
     def return_sale(self, sale_id: int, items: list, reason: str,
-                    *, refund_method: str = 'cash') -> dict:
+                    *, refund_method: str = 'cash', client_token: str = '',
+                    business_date: str = '', offline: bool = False,
+                    backdate_reason: str = '', pin: str = '',
+                    pin_username: str = '', condition: str = 'sellable') -> dict:
         """
         Partial product return against a completed sale.
-        Restocks inventory, records a status='return' sale (negative totals),
-        and bumps sale_items.returned_qty on the original.
+        Restocks sellable goods, records a status='return' sale (negative totals),
+        and bumps sale_items.returned_qty on the original. Damaged goods are
+        recorded and refunded without going back on the shelf.
+        A cashier without a Super Admin PIN sends a request and changes nothing.
         """
-        if self._role not in ('admin', 'superadmin', 'manager'):
-            return {'error': 'Insufficient permissions to process returns.'}
+        condition = (condition or 'sellable').strip().lower()
+        if condition not in ('sellable', 'damaged'):
+            return {
+                'error': 'Say whether the goods can be sold again or are damaged.',
+                'status': 400,
+            }
         reason = (reason or '').strip()
         if not reason:
             return {'error': 'A return reason is required.'}
         if not items:
             return {'error': 'Select at least one item to return.'}
+        method = (refund_method or 'cash').strip() or 'cash'
+        token = (client_token or '').strip()
+        norm_items = []
+        seen_lines = set()
+        for spec in items:
+            try:
+                si_id = int(spec.get('sale_item_id') or 0)
+                from desktop.utils.quantities import QuantityError, parse_quantity
+                qty = parse_quantity(spec.get('quantity'), allow_zero=False)
+            except QuantityError as exc:
+                return {'error': str(exc), 'status': 400}
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid return quantity.', 'status': 400}
+            if si_id <= 0 or qty <= 0:
+                return {'error': 'Enter a valid return quantity.', 'status': 400}
+            if si_id in seen_lines:
+                return {'error': 'Enter each sale line once on this return.', 'status': 400}
+            seen_lines.add(si_id)
+            norm_items.append({'sale_item_id': si_id, 'quantity': qty})
+        norm_items.sort(key=lambda row: row['sale_item_id'])
+        role = (self._role or '').lower()
+        authoriser = ''
+        if role not in ('admin', 'superadmin', 'manager'):
+            if str(pin or '').strip() or str(pin_username or '').strip():
+                pin_db = _db()
+                try:
+                    from desktop.utils.superadmin_pin import verify_superadmin_user_pin
+                    checked = verify_superadmin_user_pin(
+                        pin_db, pin_username, str(pin or ''),
+                    )
+                    if not checked.get('success'):
+                        _audit(
+                            self._user_id, self._username, 'AUTHORISE_PIN_FAILED', 'security',
+                            f"action=return sale_id={sale_id} authoriser={pin_username}",
+                            conn=pin_db,
+                        )
+                        pin_db.commit()
+                        return {
+                            'error': checked.get('error') or 'That Super Admin PIN was not accepted.',
+                            'status': 429 if checked.get('locked') else 403,
+                            'executed': False,
+                        }
+                    authoriser = checked.get('authoriser_username') or str(pin_username or '')
+                    _audit(
+                        self._user_id, self._username, 'AUTHORISE_PIN', 'security',
+                        f"action=return sale_id={sale_id} authoriser={authoriser} executed=pending",
+                        conn=pin_db,
+                    )
+                    pin_db.commit()
+                finally:
+                    pin_db.close()
+            else:
+                return self._submit_return_request(
+                    int(sale_id), norm_items, reason, method, condition,
+                )
+        from desktop.utils.shop_time import shop_today
+        return_day = (business_date or shop_today().isoformat())[:10]
+        held = self._maybe_hold_backdate('customer_return', return_day, {
+            'sale_id': int(sale_id),
+            'items': norm_items,
+            'reason': reason,
+            'refund_method': method,
+            'client_token': token,
+            'business_date': return_day,
+            'backdate_reason': (backdate_reason or '').strip(),
+            'offline': offline,
+        })
+        if held:
+            return held
+        request_body = {
+            'sale_id': int(sale_id),
+            'items': norm_items,
+            'reason': reason,
+            'refund_method': method,
+        }
 
         db = _db()
         try:
             db.execute("BEGIN IMMEDIATE")
+            claim = _read_request_receipt(db, token, 'return_sale', request_body)
+            if claim and claim.get('error'):
+                db.rollback()
+                return claim
+            if claim and claim.get('duplicate'):
+                db.rollback()
+                return claim
+            digest = (claim or {}).get('hash') or ''
             sale = db.execute(
                 "SELECT * FROM sales WHERE id=?", (sale_id,)
             ).fetchone()
@@ -2956,26 +7209,14 @@ class APIClient:
             orig_rn = sale['receipt_number'] or str(sale_id)
             refund_total = 0.0
             restock_lines = []
-            from desktop.utils.shop_time import business_day_iso, sale_created_at_for_day
-            orig_day = ''
-            try:
-                orig_day = (sale['sale_date'] or '') if 'sale_date' in sale.keys() else ''
-            except Exception:
-                orig_day = ''
-            if not orig_day:
-                try:
-                    orig_day = str(sale['created_at'] or '')[:10]
-                except Exception:
-                    orig_day = ''
-            sale_date_s = business_day_iso(orig_day or None)
-            created_at_s = sale_created_at_for_day(sale_date_s)
+            from desktop.utils.shop_time import business_day_iso, sale_created_at_for_day, shop_today
+            sale_date_s = business_day_iso(return_day)
+            created_at_s = sale_created_at_for_day(shop_today())
             now = created_at_s
 
-            for spec in items:
-                si_id = int(spec.get('sale_item_id') or 0)
-                qty = round(float(spec.get('quantity') or 0), 4)
-                if si_id <= 0 or qty <= 0:
-                    continue
+            for spec in norm_items:
+                si_id = int(spec['sale_item_id'])
+                qty = float(spec['quantity'])
                 line = db.execute(
                     "SELECT * FROM sale_items WHERE id=? AND sale_id=?",
                     (si_id, sale_id),
@@ -3017,6 +7258,7 @@ class APIClient:
                 return {'error': 'No valid return quantities.'}
 
             # Restock
+            restored_cost = 0.0
             for rl in restock_lines:
                 pid = rl['product_id']
                 qty = rl['quantity']
@@ -3028,29 +7270,66 @@ class APIClient:
                 if not prod:
                     continue
                 old_stock = float(prod['stock'] or 0)
-                new_stock = round(old_stock + qty, 4)
-                db.execute(
-                    "UPDATE products SET stock=?, updated_at=? WHERE id=?",
-                    (new_stock, now, pid),
-                )
-                db.execute(
-                    "INSERT INTO stock_movements "
-                    "(product_id,product_name,movement_type,qty_before,qty_change,"
-                    "qty_after,reference,reason,user_id,username) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (pid, prod['name'], 'RETURN_RESTORE',
-                     old_stock, qty, new_stock,
-                     f"RETURN_sale={sale_id}_item={rl['sale_item_id']}",
-                     f"Return from {orig_rn}: {reason}",
-                     self._user_id, self._username or 'staff'),
-                )
+                if condition == 'damaged':
+                    db.execute(
+                        "INSERT INTO stock_movements "
+                        "(product_id,product_name,movement_type,qty_before,qty_change,"
+                        "qty_after,reference,reason,user_id,username) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (pid, prod['name'], 'RETURN_DAMAGED',
+                         old_stock, 0, old_stock,
+                         f"RETURN_sale={sale_id}_item={rl['sale_item_id']}",
+                         f"Damaged return from {orig_rn}: {qty:g} not restocked. {reason}",
+                         self._user_id, self._username or 'staff'),
+                    )
+                else:
+                    new_stock = round(old_stock + qty, 4)
+                    db.execute(
+                        "UPDATE products SET stock=?, updated_at=? WHERE id=?",
+                        (new_stock, now, pid),
+                    )
+                    db.execute(
+                        "INSERT INTO stock_movements "
+                        "(product_id,product_name,movement_type,qty_before,qty_change,"
+                        "qty_after,reference,reason,user_id,username) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (pid, prod['name'], 'RETURN_RESTORE',
+                         old_stock, qty, new_stock,
+                         f"RETURN_sale={sale_id}_item={rl['sale_item_id']}",
+                         f"Return from {orig_rn}: {reason}",
+                         self._user_id, self._username or 'staff'),
+                    )
+                    from desktop.utils.stock_layers import restore_sale_product_qty
+                    restored = restore_sale_product_qty(db, sale_id, pid, qty)
+                    if restored.get('error'):
+                        db.rollback()
+                        return {'error': restored['error']}
+                    restored_cost = round(restored_cost + float(restored.get('cost') or 0), 2)
                 db.execute(
                     "UPDATE sale_items SET returned_qty=? WHERE id=?",
                     (round(rl['already'] + qty, 4), rl['sale_item_id']),
                 )
+            from desktop.utils.stock_layers import stamp_sale_costs
+            stamp_sale_costs(db, sale_id)
 
-            ret_rn = f"RET-{datetime.now().strftime('%Y%m%d%H%M%S')}-{sale_id}"
-            method = (refund_method or 'cash').strip() or 'cash'
+            debt_applied = 0.0
+            inv = db.execute(
+                "SELECT id, balance, total_amount FROM debt_invoices WHERE sale_id=? "
+                "AND COALESCE(status, '') NOT IN ('void', 'cancelled') "
+                "ORDER BY id DESC LIMIT 1",
+                (sale_id,),
+            ).fetchone()
+            if inv and float(inv['balance'] or 0) > 0.009:
+                debt_applied = round(min(float(inv['balance']), refund_total), 2)
+                new_bal = round(float(inv['balance']) - debt_applied, 2)
+                new_total = round(max(0.0, float(inv['total_amount'] or 0) - debt_applied), 2)
+                db.execute(
+                    "UPDATE debt_invoices SET balance=?, total_amount=?, status=?, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (new_bal, new_total, 'paid' if new_bal <= 0.009 else 'partial', inv['id']),
+                )
+            cash_refund = round(refund_total - debt_applied, 2)
+            ret_rn = f"RET-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{sale_id}"
             db.execute(
                 "INSERT INTO sales (receipt_number,cashier_id,cashier_name,subtotal,"
                 "discount,tax,total,payment_method,amount_paid,change_amount,notes,"
@@ -3058,8 +7337,9 @@ class APIClient:
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (ret_rn, self._user_id, self._username or 'staff',
                  -refund_total, 0, 0, -refund_total, method,
-                 -refund_total, 0,
-                 f"RETURN of {orig_rn}: {reason}",
+                 -cash_refund, 0,
+                 f"RETURN of {orig_rn}: {reason}"
+                 + (f" | debt reduced {debt_applied:.2f}" if debt_applied else ""),
                  'return', sale_id, sale['customer_id'] if 'customer_id' in sale.keys() else None,
                  sale_date_s, created_at_s),
             )
@@ -3080,25 +7360,43 @@ class APIClient:
                 (sale_id, self._user_id, self._username or 'staff',
                  'RETURN', 'return', orig_rn, ret_rn, reason),
             )
-            try:
-                from desktop.utils.accounting_hooks import reverse_sale_journal
-                # Soft: reverse journal against original is wrong for partial —
-                # log only; full journal optional
-                pass
-            except Exception:
-                pass
+            from desktop.utils.accounting_hooks import post_return_journal
+            posted = post_return_journal(
+                db, ret_id,
+                refund_total=refund_total,
+                cash_refund=cash_refund,
+                debt_reduced=debt_applied,
+                cost=restored_cost,
+                method=method,
+                receipt=ret_rn,
+                entry_date=sale_date_s,
+                user_id=self._user_id,
+                username=self._username or 'staff',
+                safe=False,
+            )
+            if posted.get('error'):
+                db.rollback()
+                return {'error': posted['error'], 'status': 400}
 
-            db.commit()
-            _audit(self._user_id, self._username, 'RETURN_SALE', 'sales',
-                   f"sale_id={sale_id} return_id={ret_id} receipt={ret_rn} "
-                   f"refund={refund_total} reason={reason}")
-            return {
+            result = {
                 'success': True,
                 'return_sale_id': ret_id,
                 'receipt_number': ret_rn,
                 'refund_total': refund_total,
+                'cash_refund': cash_refund,
+                'debt_reduced': debt_applied,
                 'original_receipt': orig_rn,
+                'executed': True,
+                'condition': condition,
+                'authoriser': authoriser,
             }
+            _save_request_receipt(db, token, 'return_sale', digest, result)
+            db.commit()
+            _audit(self._user_id, self._username, 'RETURN_SALE', 'sales',
+                   f"sale_id={sale_id} return_id={ret_id} receipt={ret_rn} "
+                   f"refund={refund_total} condition={condition} "
+                   f"authoriser={authoriser or 'self'} reason={reason}")
+            return result
         except Exception as e:
             db.rollback()
             logger.error(f"return_sale: {e}", exc_info=True)
@@ -3122,6 +7420,18 @@ class APIClient:
         reason = (data.get('reason') or '').strip()
         if not reason:
             return {'error': 'An edit reason is required.'}
+        token = str(data.get('client_token') or '').strip()
+        edit_body = {
+            'sale_id': int(sale_id),
+            'reason': reason,
+            'items': data.get('items'),
+            'discount': data.get('discount'),
+            'tax': data.get('tax'),
+            'total': data.get('total'),
+            'payment_method': data.get('payment_method'),
+            'customer_id': data.get('customer_id'),
+            'amount_paid': data.get('amount_paid'),
+        }
 
         new_items = data.get('items')
         if new_items is not None:
@@ -3131,6 +7441,14 @@ class APIClient:
         db = _db()
         try:
             db.execute("BEGIN IMMEDIATE")
+            claim = _read_request_receipt(db, token, 'edit_sale', edit_body)
+            if claim and claim.get('error'):
+                db.rollback()
+                return claim
+            if claim and claim.get('duplicate'):
+                db.rollback()
+                return claim
+            digest = (claim or {}).get('hash') or ''
             sale = db.execute(
                 "SELECT * FROM sales WHERE id=?", (sale_id,)
             ).fetchone()
@@ -3261,6 +7579,8 @@ class APIClient:
                     movement_type='SALE_EDIT_RESTORE',
                     skip_if_restored=False,
                 )
+                from desktop.utils.stock_layers import restore_sale_layers
+                restore_sale_layers(db, sale_id)
             db.execute("DELETE FROM sale_items WHERE sale_id=?", (sale_id,))
             for it in normalized:
                 db.execute(
@@ -3400,14 +7720,7 @@ class APIClient:
             except Exception as _je:
                 logger.error('edit_sale accounting: %s', _je, exc_info=True)
 
-            db.commit()
-            action = 'REINSTATE_EDIT_SALE' if reinstate else 'EDIT_SALE'
-            _audit(
-                self._user_id, self._username, action, 'sales',
-                f"sale_id={sale_id} receipt={rn} total={old_snap['total']}→{total} "
-                f"method={payment_method} reinstate={reinstate} reason={reason}"
-            )
-            return {
+            result = {
                 'success': True,
                 'sale_id': sale_id,
                 'receipt_number': rn,
@@ -3415,6 +7728,15 @@ class APIClient:
                 'items': normalized,
                 'reinstated': reinstate,
             }
+            _save_request_receipt(db, token, 'edit_sale', digest, result)
+            db.commit()
+            action = 'REINSTATE_EDIT_SALE' if reinstate else 'EDIT_SALE'
+            _audit(
+                self._user_id, self._username, action, 'sales',
+                f"sale_id={sale_id} receipt={rn} total={old_snap['total']}→{total} "
+                f"method={payment_method} reinstate={reinstate} reason={reason}"
+            )
+            return result
         except ValueError as e:
             db.rollback()
             return {'error': str(e)}
@@ -3441,6 +7763,14 @@ class APIClient:
         finally:
             db.close()
 
+    def inventory_value(self) -> dict:
+        db = _db()
+        try:
+            from desktop.utils.stock_layers import inventory_valuation
+            return inventory_valuation(db)
+        finally:
+            db.close()
+
     def get_product_history(self, product_id: int, limit: int = 300) -> dict:
         """Full product timeline: profile + stock adjustments + sales lines."""
         db = _db()
@@ -3463,11 +7793,154 @@ class APIClient:
                 ORDER BY s.created_at DESC
                 LIMIT ?
             """, (product_id, limit)))
+            from desktop.utils.security import client_actor, sees_product_cost
+            from desktop.utils.stock_layers import product_batch_view
+            see_cost = sees_product_cost(client_actor(self))
+            if not see_cost:
+                prod.pop('cost_price', None)
+            view = product_batch_view(db, int(product_id), see_cost)
+            from desktop.utils.security import has_permission
             return {
                 'product': prod,
                 'movements': movements,
                 'sales': sales,
+                'batches': view['batches'],
+                'batch_summary': view['batch_summary'],
+                'see_cost': see_cost,
+                'can_set_batch_price': has_permission(client_actor(self), 'inventory.batch_price'),
             }
+        finally:
+            db.close()
+
+    def set_my_superadmin_pin(self, pin: str) -> dict:
+        from desktop.utils.superadmin_pin import set_superadmin_user_pin
+        db = _db()
+        try:
+            result = set_superadmin_user_pin(db, self._user_id, pin)
+            if result.get('error'):
+                return result
+            _audit(
+                self._user_id, self._username, 'SET_SUPERADMIN_PIN', 'security',
+                'Super Admin PIN was replaced.', conn=db,
+            )
+            db.commit()
+            return result
+        finally:
+            db.close()
+
+    def authorise_with_superadmin_pin(self, username: str, pin: str, action: str) -> dict:
+        """Confirm one Super Admin's PIN for the action on screen. Does not run the action."""
+        from desktop.utils.superadmin_pin import verify_superadmin_user_pin
+        action_name = str(action or '').strip()
+        if len(action_name) < 3:
+            return {'error': 'The action to authorise is missing.'}
+        db = _db()
+        try:
+            result = verify_superadmin_user_pin(db, username, pin)
+            outcome = 'AUTHORISE_PIN' if result.get('success') else 'AUTHORISE_PIN_FAILED'
+            _audit(
+                self._user_id, self._username, outcome, 'security',
+                f"action={action_name} authoriser={result.get('authoriser_username') or username}",
+                conn=db,
+            )
+            db.commit()
+            if result.get('success'):
+                result.pop('success', None)
+                result['verified'] = True
+                result['executed'] = False
+                result['action'] = action_name
+                result['error'] = (
+                    'The PIN matched, but this call does not perform the action. '
+                    'Send the action itself with the PIN.'
+                )
+                result['status'] = 409
+            return result
+        finally:
+            db.close()
+
+    def pending_reviews(self) -> dict:
+        from backend.requests_centre import list_centre
+        from desktop.utils.security import client_actor
+        actor = client_actor(self)
+        if str(actor.get('role') or '').lower() not in ('manager', 'admin', 'superadmin'):
+            return {'pending': 0}
+        db = _db()
+        try:
+            data = list_centre(db, actor, {'limit': 1})
+            return {'pending': int((data.get('counts') or {}).get('pending') or 0)}
+        finally:
+            db.close()
+
+    def quote_batch_override(self, product_id, picks, reason: str = '') -> dict:
+        """Preview a chosen-batch sale. Does not take stock."""
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stock_layers import quote_chosen_batches
+        if not has_permission(client_actor(self), 'inventory.sales.override_fifo'):
+            return {'error': 'You cannot choose a batch.'}
+        if len(str(reason or '').strip()) < 3:
+            return {'error': 'Enter a reason for selling a chosen batch.'}
+        db = _db()
+        try:
+            row = _row(db.execute(
+                "SELECT name, price FROM products WHERE id=?", (int(product_id),),
+            ))
+            if not row:
+                return {'error': 'Product was not found.'}
+            result = quote_chosen_batches(
+                db, int(product_id), picks, row.get('price') or 0, row.get('name') or '',
+            )
+            if not result.get('error'):
+                result['reason'] = str(reason).strip()
+            return result
+        finally:
+            db.close()
+
+    def quote_product_sale(self, product_id, quantity) -> dict:
+        """Batch prices for a quantity, before the cashier takes payment."""
+        db = _db()
+        try:
+            row = _row(db.execute(
+                "SELECT name, price FROM products WHERE id=?", (int(product_id),),
+            ))
+            if not row:
+                return {'error': 'Product was not found.'}
+            from desktop.utils.stock_layers import quote_customer_lines
+            return quote_customer_lines(
+                db, int(product_id), quantity, row.get('price') or 0, row.get('name') or '',
+            )
+        finally:
+            db.close()
+
+    def list_batches(self, search: str = '') -> dict:
+        from desktop.utils.security import client_actor, sees_product_cost
+        db = _db()
+        try:
+            from desktop.utils.stock_layers import list_batches
+            see_cost = sees_product_cost(client_actor(self))
+            return {'batches': list_batches(db, search, see_cost), 'see_cost': see_cost}
+        finally:
+            db.close()
+
+    def set_batch_selling_price(self, layer_id, sell_price) -> dict:
+        """Set or clear one batch selling price. Cashiers do not have this permission."""
+        from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.stock_layers import set_batch_sell_price
+        if (self._role or '').lower() == 'viewer' or not has_permission(client_actor(self), 'inventory.batch_price'):
+            return {'error': 'You cannot change a batch selling price.', 'status': 403}
+        db = _db()
+        try:
+            result = set_batch_sell_price(
+                db, int(layer_id), sell_price, username=self._username or self._role or '',
+            )
+            if result.get('error'):
+                return result
+            _audit(
+                self._user_id, self._username, 'BATCH_SELL_PRICE', 'inventory',
+                f"batch {layer_id} selling price {result.get('old_sell_price')} -> {result.get('sell_price')}",
+                conn=db,
+            )
+            db.commit()
+            return result
         finally:
             db.close()
 
@@ -3510,7 +7983,12 @@ class APIClient:
                                   ('credit sale','credit')
                                   AND COALESCE(amount_paid,0) < 0.01
                              THEN 0
-                             ELSE COALESCE(amount_paid,0) - COALESCE(change_amount,0)
+                             /* amount_paid is money kept. Change is extra cash
+                                handed back. Subtract change only when the stored
+                                amount still includes that extra cash. */
+                             WHEN COALESCE(amount_paid,0) > COALESCE(total,0) + 0.02
+                             THEN COALESCE(amount_paid,0) - COALESCE(change_amount,0)
+                             ELSE COALESCE(amount_paid,0)
                            END
                        ),0) as collected_from_sales,
                        COALESCE(SUM(CASE
@@ -3524,7 +8002,10 @@ class APIClient:
                          THEN total ELSE 0 END),0) as credit_sales_outstanding,
                        COALESCE(SUM(CASE
                          WHEN LOWER(COALESCE(payment_method,''))='cash'
+                          AND COALESCE(amount_paid,0) > COALESCE(total,0) + 0.02
                          THEN COALESCE(amount_paid,0) - COALESCE(change_amount,0)
+                         WHEN LOWER(COALESCE(payment_method,''))='cash'
+                         THEN COALESCE(amount_paid,0)
                          ELSE 0 END),0) as cash_sales_collected,
                        COALESCE(SUM(CASE
                          WHEN LOWER(COALESCE(payment_method,'')) IN
@@ -3542,18 +8023,88 @@ class APIClient:
             """, (start, end)))
 
             debt_collected_row = _row(db.execute("""
-                SELECT COALESCE(SUM(amount),0) as debt_collected
+                SELECT COALESCE(SUM(amount),0) as debt_collected,
+                       COALESCE(SUM(CASE
+                         WHEN COALESCE(notes,'') LIKE 'Initial payment%' THEN 0
+                         ELSE amount END),0) as later_collected
                 FROM debt_payments
                 WHERE date(created_at) BETWEEN ? AND ?
+                  AND COALESCE(reversed,0)=0
             """, (start, end)))
             debt_collected = float((debt_collected_row or {}).get('debt_collected') or 0)
+            later_collected = float((debt_collected_row or {}).get('later_collected') or 0)
 
             summary = dict(summary or {})
+            # One formula for the till and the dashboard. A mixed sale's cash
+            # is not in the cash-only SQL total, and its change must not be
+            # counted as money kept.
+            from desktop.utils.payment_tenders import collected_from_sales
+            rolled_rows = _rows(db.execute(f"""
+                SELECT payment_method, total, amount_paid, change_amount, payment_tenders
+                FROM sales
+                WHERE {_sale_day_expr()} BETWEEN ? AND ?
+                  AND status IN ('completed','return')
+            """, (start, end)))
+            rolled = collected_from_sales(rolled_rows)
+            summary['cash_sales_collected'] = rolled['cash_collected']
+            summary['cash_collected'] = rolled['cash_collected']
+            summary['mpesa_collected'] = rolled['mpesa_collected']
+            summary['card_collected'] = rolled['card_collected']
+            summary['bank_collected'] = rolled['bank_collected']
+            summary['other_collected'] = rolled['other_collected']
             collected_sales = float(summary.get('collected_from_sales') or 0)
-            # Today's Revenue (Collected) = tender received on sales + debt collections
+            # Opening tender is already in the sale's amount_paid. Add only later collections.
             summary['debt_collected'] = debt_collected
-            summary['collected_revenue'] = round(collected_sales + debt_collected, 2)
-            summary['total_sales'] = float(summary.get('total_revenue') or 0)
+            from desktop.utils.financials import compute_financials, public_financials
+            figures = compute_financials(db, start, end)
+            summary['collected_revenue'] = figures['total_collected']
+            summary['total_sales'] = figures['total_sales']
+            summary['total_revenue'] = figures['total_sales']
+            summary['paid_sales'] = figures['paid_sales']
+            summary['new_credit'] = figures['new_credit']
+            summary['debt_repayments'] = figures['debt_repayments']
+            summary['gross_profit'] = figures['gross_profit']
+            summary['realized_gross_profit'] = figures['realized_gross_profit']
+            summary['unrealized_gross_profit'] = figures['unrealized_gross_profit']
+            summary['cogs'] = figures['cogs']
+            summary['uncosted_sales'] = figures['uncosted_sales']
+            summary['uncosted_lines'] = figures['uncosted_lines']
+            summary['uncosted_units'] = figures.get('uncosted_units', 0)
+            summary['uncosted_products'] = figures.get('uncosted_products', 0)
+            summary['profit_note'] = figures['profit_note']
+            for key in (
+                'cash_collected', 'mpesa_collected', 'card_collected',
+                'bank_collected', 'other_collected',
+            ):
+                summary[key] = figures.get(key) or 0
+            summary['collected'] = figures['total_collected']
+            summary['expenses'] = figures['expenses']
+            summary['net_operating_result'] = figures['net_operating_result']
+            summary['outstanding_debt'] = figures['outstanding_debt']
+            summary['supplier_outstanding'] = figures['supplier_outstanding']
+            summary['supplier_paid'] = figures['supplier_paid']
+            summary['supplier_invoiced'] = figures['supplier_invoiced']
+            summary['supplier_overdue'] = figures['supplier_overdue']
+            summary['inventory_cost_value'] = figures['inventory_cost_value']
+            summary['finance'] = figures
+            role = (getattr(self, '_role', '') or '').lower()
+            if role == 'cashier':
+                if str(start)[:10] != str(end)[:10]:
+                    return {
+                        'error': 'A cashier can open one day, not a date range.',
+                        'status': 403,
+                    }
+                safe = public_financials(figures, 'cashier')
+                return {
+                    'summary': {
+                        'total_transactions': figures['completed_sale_count'],
+                        'total_revenue': figures['total_sales'],
+                        'total_sales': figures['total_sales'],
+                    },
+                    'top_products': [],
+                    'by_payment': [],
+                    'finance': safe,
+                }
 
             top_products = _rows(db.execute(f"""
                 SELECT si.product_name,
@@ -3566,11 +8117,23 @@ class APIClient:
                 GROUP BY si.product_name ORDER BY revenue DESC LIMIT 20
             """, (start, end)))
 
-            by_payment = _rows(db.execute(f"""
-                SELECT payment_method,COUNT(*) as count,SUM(total) as total
-                FROM sales WHERE {_sale_day_expr()} BETWEEN ? AND ?
-                AND status IN ('completed','return') GROUP BY payment_method
-            """, (start, end)))
+            from desktop.utils.payment_tenders import add_collected_amounts, collection_by_method
+            extra = {
+                key: round(
+                    float(figures.get(f'{key}_collected') or 0)
+                    - float(rolled.get(f'{key}_collected') or 0),
+                    2,
+                )
+                for key in ('cash', 'mpesa', 'card', 'bank', 'other')
+            }
+            by_payment = [
+                {
+                    'payment_method': row['method'],
+                    'count': row['count'],
+                    'total': row['collected'],
+                }
+                for row in add_collected_amounts(collection_by_method(rolled_rows), extra)
+            ]
 
             return {
                 'summary':      summary or {},
@@ -3580,22 +8143,32 @@ class APIClient:
         finally:
             db.close()
 
-    def get_sales_trend(self, days: int = 7) -> list:
-        """Daily completed revenue for the last N days (inclusive of today)."""
+    def get_sales_trend(self, days: int = 7, start=None, end=None) -> list:
+        """Daily completed revenue. Pass start and end for a chosen range."""
         from datetime import date, timedelta
-        days = max(1, min(int(days or 7), 31))
-        end = date.today()
-        start = end - timedelta(days=days - 1)
+        if start and end:
+            start = date.fromisoformat(str(start)[:10])
+            end = date.fromisoformat(str(end)[:10])
+            if end < start:
+                start, end = end, start
+            if (end - start).days > 92:
+                start = end - timedelta(days=92)
+        else:
+            days = max(1, min(int(days or 7), 62))
+            end = date.today()
+            start = end - timedelta(days=days - 1)
         db = _db()
         try:
-            rows = _rows(db.execute("""
-                SELECT date(created_at) as d,
+            from desktop.utils.financials import sale_day_sql
+            day = sale_day_sql()
+            rows = _rows(db.execute(f"""
+                SELECT {day} as d,
                        COUNT(*) as txn_count,
                        COALESCE(SUM(total), 0) as revenue
                 FROM sales
-                WHERE date(created_at) BETWEEN ? AND ?
-                  AND LOWER(COALESCE(status,'')) IN ('completed','paid','')
-                GROUP BY date(created_at)
+                WHERE {day} BETWEEN ? AND ?
+                  AND status IN ('completed','return')
+                GROUP BY {day}
             """, (start.isoformat(), end.isoformat())))
             by_day = {r['d']: r for r in rows}
             out = []
@@ -3672,14 +8245,73 @@ class APIClient:
 
     # ── AUDIT LOG ─────────────────────────────────────────────────────────────────
 
-    def get_audit_log(self) -> list:
+    def can_view_audit(self) -> bool:
+        from desktop.utils.security import client_actor, has_permission
+        actor = client_actor(self)
+        return (not actor.get('role')) or has_permission(actor, 'audit.view')
+
+    def get_audit_log(self, q: str = '', limit: int = 500, offset: int = 0) -> list:
+        from desktop.utils.security import client_actor, has_permission
+        from backend.audit_detail import like_pattern, redact
+        actor = client_actor(self)
+        if actor.get('role') and not has_permission(actor, 'audit.view'):
+            return []
+        needle = (q or '').strip().lower()
+        try:
+            limit = min(20000, max(1, int(limit)))
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            limit, offset = 50, 0
         db = _db()
         try:
-            return _rows(db.execute(
-                "SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 500"
-            ))
+            if needle:
+                like = like_pattern(needle)
+                rows = _rows(db.execute(
+                    "SELECT * FROM audit_log "
+                    "WHERE lower(COALESCE(action,'')) LIKE ? ESCAPE '\\' "
+                    "OR lower(COALESCE(username,'')) LIKE ? ESCAPE '\\' "
+                    "OR lower(COALESCE(module,'')) LIKE ? ESCAPE '\\' "
+                    "OR lower(COALESCE(details,'')) LIKE ? ESCAPE '\\' "
+                    "OR lower(COALESCE(outcome,'')) LIKE ? ESCAPE '\\' "
+                    "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (like, like, like, like, like, limit, offset),
+                ))
+            else:
+                rows = _rows(db.execute(
+                    "SELECT * FROM audit_log ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (limit, offset),
+                ))
         finally:
             db.close()
+        for row in rows:
+            row['details'] = redact(row.get('details') or '')
+        return rows
+
+    def export_audit_csv(self, path: str, q: str = '') -> int:
+        """Write every matching event, not only the page on screen."""
+        import csv
+        page_size = 1000
+        offset = 0
+        written = 0
+        with open(path, 'w', newline='', encoding='utf-8-sig') as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                'id', 'created_at', 'username', 'role_at_event', 'action',
+                'module', 'outcome', 'source', 'details',
+            ])
+            while True:
+                rows = self.get_audit_log(q=q, limit=page_size, offset=offset)
+                for item in rows:
+                    writer.writerow([
+                        item.get('id'), item.get('created_at'), item.get('username'),
+                        item.get('role_at_event'), item.get('action'), item.get('module'),
+                        item.get('outcome'), item.get('source'), item.get('details'),
+                    ])
+                written += len(rows)
+                if len(rows) < page_size:
+                    break
+                offset += page_size
+        return written
 
     # ── CUSTOMERS ─────────────────────────────────────────────────────────────
 
@@ -3699,7 +8331,26 @@ class APIClient:
         finally:
             db.close()
 
+    def _customer_write_denied(self, data: dict, *, creating: bool):
+        """Domain-layer customer permission (MBT-003). Unknown/blank roles are
+        refused like create_product; known roles follow security.py."""
+        from desktop.utils.security import client_actor, customer_write_denial
+        role = (self._role or '').lower()
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known:
+            return {'error': 'Your account cannot change customers.', 'status': 403}
+        message = customer_write_denial(client_actor(self), data, creating=creating)
+        if message:
+            return {'error': message, 'status': 403}
+        return None
+
     def create_customer(self, data: dict) -> dict:
+        denied = self._customer_write_denied(data, creating=True)
+        if denied:
+            return denied
+        from backend.num_input import non_finite_field
+        if non_finite_field(data, ('credit_limit',)):
+            return {'error': 'Credit limit must be a number.'}  # MBT-028: no NaN/Infinity
         db = _db()
         try:
             name = (data.get('name') or '').strip()
@@ -3757,6 +8408,12 @@ class APIClient:
             db.close()
 
     def update_customer(self, cid: int, data: dict) -> dict:
+        denied = self._customer_write_denied(data, creating=False)
+        if denied:
+            return denied
+        from backend.num_input import non_finite_field
+        if non_finite_field(data, ('credit_limit',)):
+            return {'error': 'Credit limit must be a number.'}  # MBT-028: no NaN/Infinity
         db = _db()
         try:
             fields, values = [], []
@@ -3796,16 +8453,23 @@ class APIClient:
                 "SELECT * FROM debt_invoices WHERE customer_id=? ORDER BY created_at DESC", (cid,)
             ))
             payments = _rows(db.execute(
-                "SELECT dp.* FROM debt_payments dp "
+                "SELECT dp.*, di.invoice_number, di.receipt_number FROM debt_payments dp "
                 "JOIN debt_invoices di ON dp.invoice_id=di.id "
                 "WHERE di.customer_id=? ORDER BY dp.created_at DESC", (cid,)
             ))
             total_owed = sum(i['balance'] for i in invoices if i['status'] not in ('paid','cancelled'))
-            total_paid = sum(p['amount'] for p in payments)
+            total_paid = sum(
+                float(p['amount'] or 0) for p in payments if int(p.get('reversed') or 0) != 1
+            )
+            wallet = db.execute(
+                "SELECT balance FROM customer_wallet WHERE customer_id=?", (cid,)
+            ).fetchone()
             c['invoices'] = invoices
             c['payments'] = payments
-            c['total_outstanding'] = total_owed
-            c['total_paid'] = total_paid
+            c['total_outstanding'] = round(float(total_owed or 0), 2)
+            c['total_paid'] = round(total_paid, 2)
+            c['unapplied_credit'] = round(float(wallet[0] or 0), 2) if wallet else 0.0
+            c['open_invoices'] = len([i for i in invoices if i['status'] not in ('paid', 'cancelled')])
             return c
         finally:
             db.close()
@@ -3825,25 +8489,42 @@ class APIClient:
 
     def _next_invoice_number(self, db) -> str:
         today = datetime.now().strftime('%Y%m%d')
-        count = db.execute(
-            "SELECT COUNT(*) FROM debt_invoices WHERE date(created_at)=date('now')"
-        ).fetchone()[0]
-        return f"INV-{today}-{count+1:04d}"
+        return self._next_day_number(db, "INV", today, "invoice_number", "debt_invoices")
 
     def _next_payment_receipt(self, db) -> str:
-        today = datetime.now().strftime('%Y%m%d')
-        count = db.execute(
-            "SELECT COUNT(*) FROM debt_payments WHERE date(created_at)=date('now')"
-        ).fetchone()[0]
-        return f"PAY-{today}-{count+1:04d}"
+        from desktop.utils.shop_time import shop_now
+        today = shop_now().strftime('%Y%m%d')
+        return self._next_day_number(db, "PAY", today, "payment_receipt", "debt_payments")
 
-    def create_debt_invoice(self, data: dict) -> dict:
+    def _next_day_number(self, db, prefix: str, today: str, column: str, table: str) -> str:
+        """Next number is one past the highest suffix already used today.
+
+        A count is wrong when an earlier number was skipped. Reusing that
+        suffix hits the unique constraint and the sale is rolled back.
+        """
+        rows = db.execute(
+            f"SELECT {column} FROM {table} WHERE {column} LIKE ?",
+            (f"{prefix}-{today}-%",),
+        ).fetchall()
+        highest = 0
+        for row in rows:
+            value = row[column] if hasattr(row, "keys") else row[0]
+            suffix = str(value or "").rsplit("-", 1)[-1]
+            if suffix.isdigit():
+                highest = max(highest, int(suffix))
+        return f"{prefix}-{today}-{highest + 1:04d}"
+
+    def create_debt_invoice(self, data: dict, conn=None) -> dict:
         """
         Create a debt invoice linked to a completed sale.
         Required: customer_id, sale_id, receipt_number, total_amount.
         Orphan debts (no sale / no invoice) are rejected.
+
+        Pass ``conn`` to write inside the caller's open transaction. The caller
+        commits or rolls back. A standalone call commits its own connection.
         """
-        db = _db()
+        own = conn is None
+        db = conn if conn is not None else _db()
         try:
             customer_id = data.get('customer_id')
             sale_id = data.get('sale_id')
@@ -3910,6 +8591,8 @@ class APIClient:
 
             inv_num = self._next_invoice_number(db)
             status = 'paid' if balance == 0 else ('partial' if paid > 0 else 'pending')
+            if getattr(APIClient, '_test_fault', None) == 'debt-insert':
+                raise RuntimeError('injected debt failure')
 
             db.execute(
                 "INSERT INTO debt_invoices (invoice_number,sale_id,receipt_number,"
@@ -3953,10 +8636,16 @@ class APIClient:
                          f"Initial payment on invoice {inv_num}")
                     )
 
-            db.commit()
-            _audit(self._user_id, self._username, 'CREATE_INVOICE', 'debt',
-                   f"inv={inv_num} sale={sale_id} receipt={receipt_number} "
-                   f"customer={cust['name']} total={total} paid={paid} balance={balance}")
+            if own:
+                db.commit()
+                _audit(self._user_id, self._username, 'CREATE_INVOICE', 'debt',
+                       f"inv={inv_num} sale={sale_id} receipt={receipt_number} "
+                       f"customer={cust['name']} total={total} paid={paid} balance={balance}")
+            else:
+                _audit(self._user_id, self._username, 'CREATE_INVOICE', 'debt',
+                       f"inv={inv_num} sale={sale_id} receipt={receipt_number} "
+                       f"customer={cust['name']} total={total} paid={paid} balance={balance}",
+                       conn=db)
             return {
                 'success': True,
                 'invoice_number': inv_num,
@@ -3966,11 +8655,14 @@ class APIClient:
                 'receipt_number': receipt_number,
             }
         except Exception as e:
-            db.rollback()
-            logger.error(f"create_debt_invoice: {e}", exc_info=True)
-            return {'error': str(e)}
+            if own:
+                db.rollback()
+                logger.error(f"create_debt_invoice: {e}", exc_info=True)
+                return {'error': str(e)}
+            raise
         finally:
-            db.close()
+            if own:
+                db.close()
 
     def get_debt_invoice(self, invoice_id: int) -> dict:
         db = _db()
@@ -4039,8 +8731,28 @@ class APIClient:
 
     def record_debt_payment(self, invoice_id: int, amount: float,
                             payment_method: str = 'cash', notes: str = '',
-                            payment_reference: str = '') -> dict:
+                            payment_reference: str = '', *,
+                            payment_date: str = '', offline: bool = False,
+                            backdate_reason: str = '') -> dict:
         """Collect a payment against an existing invoice. Rejects invalid / orphan debts."""
+        from desktop.utils.security import client_actor, has_permission
+        role = (self._role or '').lower()
+        if role and not has_permission(client_actor(self), 'debt.collect'):
+            return {'error': 'You cannot collect a debt payment.', 'status': 403}
+        from desktop.utils.shop_time import shop_today
+        pay_day = (str(payment_date or '').strip()[:10] or shop_today().isoformat())
+        held = self._maybe_hold_backdate('debt_payment', pay_day, {
+            'invoice_id': invoice_id,
+            'amount': amount,
+            'payment_method': payment_method,
+            'notes': notes,
+            'payment_reference': payment_reference,
+            'payment_date': pay_day,
+            'backdate_reason': (backdate_reason or '').strip(),
+            'offline': bool(offline),
+        })
+        if held:
+            return held
         db = _db()
         try:
             if not invoice_id:
@@ -4077,8 +8789,52 @@ class APIClient:
             if amount <= 0:
                 return {'error': 'Payment amount must be greater than zero.'}
 
+            ref = (payment_reference or '').strip()
+            dp_cols = {r[1] for r in db.execute("PRAGMA table_info(debt_payments)").fetchall()}
+            if ref and 'payment_reference' in dp_cols:
+                prev = db.execute(
+                    "SELECT payment_receipt, balance_before, balance_after "
+                    "FROM debt_payments WHERE invoice_id=? AND payment_reference=?",
+                    (invoice_id, ref),
+                ).fetchone()
+                if prev:
+                    return {
+                        'success': True,
+                        'duplicate': True,
+                        'payment_receipt': prev['payment_receipt'],
+                        'balance_before': prev['balance_before'],
+                        'balance_after': prev['balance_after'],
+                        'status': inv['status'],
+                        'invoice_number': inv['invoice_number'],
+                        'customer_id': inv['customer_id'],
+                    }
+
+            db.execute("BEGIN IMMEDIATE")
+            inv = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (invoice_id,)))
+            if not inv or inv['status'] in ('paid', 'cancelled') or float(inv.get('balance') or 0) <= 0.009:
+                db.rollback()
+                return {'error': 'Invoice is already fully paid.'}
+            if ref and 'payment_reference' in dp_cols:
+                prev = db.execute(
+                    "SELECT payment_receipt, balance_before, balance_after "
+                    "FROM debt_payments WHERE invoice_id=? AND payment_reference=?",
+                    (invoice_id, ref),
+                ).fetchone()
+                if prev:
+                    db.rollback()
+                    return {
+                        'success': True,
+                        'duplicate': True,
+                        'payment_receipt': prev['payment_receipt'],
+                        'balance_before': prev['balance_before'],
+                        'balance_after': prev['balance_after'],
+                        'status': inv['status'],
+                        'invoice_number': inv['invoice_number'],
+                        'customer_id': inv['customer_id'],
+                    }
             balance_before = round(float(inv['balance']), 2)
             if amount > balance_before + 0.009:
+                db.rollback()
                 return {
                     'error': f"Payment ({amount:,.2f}) exceeds outstanding balance "
                              f"({balance_before:,.2f})"
@@ -4091,32 +8847,41 @@ class APIClient:
                 balance_after = 0.0
 
             pay_receipt = self._next_payment_receipt(db)
-            dp_cols = {r[1] for r in db.execute("PRAGMA table_info(debt_payments)").fetchall()}
-            ref = (payment_reference or '').strip()
+            from desktop.utils.shop_time import shop_now
+            paid_at = shop_now().strftime('%Y-%m-%d %H:%M:%S')
+            if 'payment_date' not in dp_cols:
+                db.execute("ALTER TABLE debt_payments ADD COLUMN payment_date TEXT")
+                dp_cols.add('payment_date')
 
             if 'payment_reference' in dp_cols:
                 db.execute(
                     "INSERT INTO debt_payments (payment_receipt,invoice_id,customer_id,"
                     "amount,payment_method,payment_reference,balance_before,balance_after,"
-                    "cashier_id,cashier_name,notes) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "cashier_id,cashier_name,notes,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (pay_receipt, invoice_id, inv['customer_id'],
                      amount, payment_method, ref, balance_before, balance_after,
-                     self._user_id, self._username or 'staff', notes)
+                     self._user_id, self._username or 'staff', notes, paid_at)
                 )
             else:
                 db.execute(
                     "INSERT INTO debt_payments (payment_receipt,invoice_id,customer_id,"
-                    "amount,payment_method,balance_before,balance_after,cashier_id,cashier_name,notes) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "amount,payment_method,balance_before,balance_after,cashier_id,cashier_name,notes,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (pay_receipt, invoice_id, inv['customer_id'],
                      amount, payment_method, balance_before, balance_after,
-                     self._user_id, self._username or 'staff', notes)
+                     self._user_id, self._username or 'staff', notes, paid_at)
                 )
-            db.execute(
-                "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? WHERE id=?",
-                (new_paid, balance_after, new_status, datetime.now().isoformat(), invoice_id)
+            claimed = db.execute(
+                "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? "
+                "WHERE id=? AND status NOT IN ('paid','cancelled') AND balance + 0.009 >= ?",
+                (new_paid, balance_after, new_status, datetime.now().isoformat(), invoice_id, amount)
             )
+            if claimed.rowcount != 1:
+                db.rollback()
+                return {'error': 'That balance changed. Refresh and try the payment again.'}
+            if getattr(APIClient, '_test_fault', None) == 'payment-commit':
+                raise RuntimeError('injected payment failure')
             try:
                 from desktop.utils.accounting_hooks import post_debt_payment_journal
                 pay_row = db.execute(
@@ -4132,9 +8897,15 @@ class APIClient:
                     payment_receipt=pay_receipt,
                     user_id=self._user_id,
                     username=self._username or 'staff',
+                    entry_date=pay_day,
                     safe=True)
             except Exception as _je:
                 logger.error('debt payment accounting: %s', _je, exc_info=True)
+            if 'payment_date' in dp_cols:
+                db.execute(
+                    "UPDATE debt_payments SET payment_date=? WHERE payment_receipt=?",
+                    (pay_day, pay_receipt),
+                )
             db.commit()
             _audit(self._user_id, self._username, 'DEBT_PAYMENT', 'debt',
                    f"inv={inv['invoice_number']} sale={inv.get('sale_id')} "
@@ -4153,6 +8924,540 @@ class APIClient:
             db.rollback()
             logger.error(f"record_debt_payment: {e}", exc_info=True)
             return {'error': str(e)}
+        finally:
+            db.close()
+
+    def _ensure_collection_tables(self, db):
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS debt_collections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection_receipt TEXT UNIQUE NOT NULL,
+                customer_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                allocated REAL NOT NULL,
+                unapplied REAL NOT NULL DEFAULT 0,
+                payment_method TEXT,
+                methods_json TEXT,
+                allocation_mode TEXT,
+                client_token TEXT,
+                reversed INTEGER DEFAULT 0,
+                reversed_at TEXT,
+                reversal_reason TEXT,
+                cashier_id INTEGER,
+                cashier_name TEXT,
+                notes TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_debt_collection_token "
+            "ON debt_collections(client_token) WHERE client_token IS NOT NULL AND client_token != ''"
+        )
+        cols = {r[1] for r in db.execute("PRAGMA table_info(debt_payments)").fetchall()}
+        if 'collection_id' not in cols:
+            db.execute("ALTER TABLE debt_payments ADD COLUMN collection_id INTEGER")
+
+    def _eligible_customer_debts(self, db, customer_id: int) -> list:
+        rows = _rows(db.execute(
+            "SELECT * FROM debt_invoices "
+            "WHERE customer_id=? AND status NOT IN ('paid','cancelled') AND balance > 0.009 "
+            "ORDER BY created_at ASC, id ASC",
+            (int(customer_id),),
+        ))
+        eligible = []
+        for inv in rows:
+            if not inv.get('sale_id') or not (inv.get('receipt_number') or '').strip():
+                continue
+            sale = _row(db.execute(
+                "SELECT id, status FROM sales WHERE id=?", (inv['sale_id'],),
+            ))
+            if not sale or (sale.get('status') or 'completed') == 'voided':
+                continue
+            eligible.append(inv)
+        return eligible
+
+    def _plan_debt_allocation(self, debts: list, amount: float, mode: str, requested: list):
+        """Oldest debt first, or the cashier's chosen receipts. Extra money is unapplied credit."""
+        amount = round(float(amount or 0), 2)
+        mode = (mode or 'auto').strip().lower()
+        if mode not in ('auto', 'manual'):
+            return None, None, 'Choose automatic or manual allocation.'
+        if amount <= 0:
+            return None, None, 'Payment amount must be greater than zero.'
+        by_id = {int(inv['id']): inv for inv in debts}
+        planned = []
+        if mode == 'auto':
+            left = amount
+            for inv in debts:
+                if left <= 0.009:
+                    break
+                room = round(float(inv['balance'] or 0), 2)
+                take = round(min(left, room), 2)
+                if take <= 0:
+                    continue
+                planned.append({'invoice_id': int(inv['id']), 'amount': take, 'invoice': inv})
+                left = round(left - take, 2)
+            return planned, left, None
+        seen = set()
+        for item in requested or []:
+            try:
+                invoice_id = int(item.get('invoice_id') or 0)
+                take = round(float(item.get('amount') or 0), 2)
+            except (TypeError, ValueError):
+                return None, None, 'Each allocation needs a receipt and an amount.'
+            if take <= 0:
+                continue
+            if invoice_id in seen:
+                return None, None, 'A receipt can only appear once in this payment.'
+            seen.add(invoice_id)
+            inv = by_id.get(invoice_id)
+            if not inv:
+                return None, None, 'One of the selected receipts is not an open debt for this customer.'
+            room = round(float(inv['balance'] or 0), 2)
+            if take > room + 0.009:
+                return None, None, (
+                    f"Allocation of {take:,.2f} is more than {inv.get('invoice_number') or 'that receipt'} "
+                    f"still owes ({room:,.2f})."
+                )
+            planned.append({'invoice_id': invoice_id, 'amount': take, 'invoice': inv})
+        allocated = round(sum(item['amount'] for item in planned), 2)
+        if allocated > amount + 0.009:
+            return None, None, 'The allocations add up to more than the money received.'
+        unapplied = round(amount - allocated, 2)
+        if unapplied > 0.009:
+            remaining_room = 0.0
+            for inv in debts:
+                used = next((item['amount'] for item in planned if item['invoice_id'] == int(inv['id'])), 0.0)
+                remaining_room += max(0.0, round(float(inv['balance'] or 0) - used, 2))
+            if remaining_room > 0.009:
+                return None, None, (
+                    f"{unapplied:,.2f} is not allocated, and {remaining_room:,.2f} of debt is still open. "
+                    "Allocate the full payment, or reduce the amount."
+                )
+        return planned, unapplied, None
+
+    def preview_customer_payment(self, customer_id: int, amount: float, mode: str = 'auto',
+                                 allocations: list = None, methods: list = None) -> dict:
+        db = _db()
+        try:
+            cust = _row(db.execute("SELECT id, name, phone FROM customers WHERE id=?", (int(customer_id),)))
+            if not cust:
+                return {'error': 'Customer not found'}
+            debts = self._eligible_customer_debts(db, int(customer_id))
+            planned, unapplied, err = self._plan_debt_allocation(debts, amount, mode, allocations or [])
+            if err:
+                return {'error': err}
+            wallet = db.execute(
+                "SELECT balance FROM customer_wallet WHERE customer_id=?", (int(customer_id),),
+            ).fetchone()
+            lines = []
+            for inv in debts:
+                take = next((item['amount'] for item in planned if item['invoice_id'] == int(inv['id'])), 0.0)
+                before = round(float(inv['balance'] or 0), 2)
+                lines.append({
+                    'invoice_id': inv['id'],
+                    'invoice_number': inv.get('invoice_number'),
+                    'receipt_number': inv.get('receipt_number'),
+                    'created_at': inv.get('created_at'),
+                    'original': round(float(inv.get('total_amount') or 0), 2),
+                    'paid': round(float(inv.get('amount_paid') or 0), 2),
+                    'outstanding': before,
+                    'allocate': round(float(take), 2),
+                    'remaining': round(before - float(take), 2),
+                    'status': 'paid' if before - float(take) <= 0.009 else ('partial' if take > 0 or float(inv.get('amount_paid') or 0) > 0 else 'pending'),
+                })
+            method_rows = self._normalise_tenders(amount, methods)
+            if isinstance(method_rows, dict):
+                return method_rows
+            return {
+                'customer': cust,
+                'amount': round(float(amount or 0), 2),
+                'allocated': round(sum(item['amount'] for item in planned), 2),
+                'unapplied': round(float(unapplied or 0), 2),
+                'outstanding_before': round(sum(float(inv['balance'] or 0) for inv in debts), 2),
+                'outstanding_after': round(
+                    sum(float(inv['balance'] or 0) for inv in debts) - sum(item['amount'] for item in planned), 2
+                ),
+                'unapplied_credit_before': round(float(wallet[0] or 0), 2) if wallet else 0.0,
+                'lines': lines,
+                'methods': method_rows,
+                'mode': (mode or 'auto').strip().lower(),
+            }
+        finally:
+            db.close()
+
+    def _normalise_tenders(self, amount: float, methods: list):
+        amount = round(float(amount or 0), 2)
+        rows = []
+        for item in methods or []:
+            if isinstance(item, str):
+                rows.append({'method': item.strip().lower() or 'cash', 'amount': amount})
+                continue
+            try:
+                part = round(float(item.get('amount') or 0), 2)
+            except (TypeError, ValueError):
+                return {'error': 'Each payment method needs an amount.'}
+            name = str(item.get('method') or 'cash').strip().lower() or 'cash'
+            if part <= 0:
+                continue
+            rows.append({'method': name, 'amount': part})
+        if not rows:
+            rows = [{'method': 'cash', 'amount': amount}]
+        total = round(sum(item['amount'] for item in rows), 2)
+        if abs(total - amount) > 0.009:
+            return {'error': f"Payment methods add up to {total:,.2f}, not the {amount:,.2f} received."}
+        return rows
+
+    def collect_customer_payment(self, customer_id: int, amount: float, *,
+                                 mode: str = 'auto', allocations: list = None,
+                                 methods: list = None, notes: str = '',
+                                 client_token: str = '',
+                                 from_credit: bool = False) -> dict:
+        """One collection. Oldest-debt-first or the chosen receipts. Extra becomes store credit."""
+        db = _db()
+        try:
+            self._ensure_collection_tables(db)
+            cust = _row(db.execute("SELECT id, name FROM customers WHERE id=?", (int(customer_id),)))
+            if not cust:
+                return {'error': 'Customer not found'}
+            amount = round(float(amount or 0), 2)
+            tenders = self._normalise_tenders(amount, methods)
+            if isinstance(tenders, dict):
+                return tenders
+            token = (client_token or '').strip()
+            db.execute("BEGIN IMMEDIATE")
+            if token:
+                prior = _row(db.execute(
+                    "SELECT * FROM debt_collections WHERE client_token=?", (token,),
+                ))
+                if prior:
+                    saved = self._collection_payload(db, prior)
+                    db.commit()
+                    saved['duplicate'] = True
+                    saved['success'] = True
+                    return saved
+            if from_credit:
+                wallet = db.execute(
+                    "SELECT balance FROM customer_wallet WHERE customer_id=?", (int(customer_id),),
+                ).fetchone()
+                available = round(float(wallet[0] or 0), 2) if wallet else 0.0
+                if amount > available + 0.009:
+                    db.rollback()
+                    return {'error': f"Only {available:,.2f} of customer credit is available."}
+            debts = self._eligible_customer_debts(db, int(customer_id))
+            planned, unapplied, err = self._plan_debt_allocation(debts, amount, mode, allocations or [])
+            if err:
+                db.rollback()
+                return {'error': err}
+            if from_credit and unapplied > 0.009:
+                db.rollback()
+                return {'error': 'Customer credit can only be applied to open debts.'}
+            method_label = tenders[0]['method'] if len(tenders) == 1 else 'split'
+            if from_credit:
+                method_label = 'customer_credit'
+                tenders = [{'method': 'customer_credit', 'amount': amount}]
+            now = datetime.now().isoformat()
+            today = datetime.now().strftime('%Y%m%d')
+            prefix = f"COL-{today}-"
+            collection_id = None
+            collection_receipt = ''
+            for _attempt in range(5):
+                last = db.execute(
+                    "SELECT collection_receipt FROM debt_collections "
+                    "WHERE collection_receipt LIKE ? ORDER BY collection_receipt DESC LIMIT 1",
+                    (prefix + '%',),
+                ).fetchone()
+                seq = 1
+                if last and last[0]:
+                    try:
+                        seq = int(str(last[0]).rsplit('-', 1)[-1]) + 1
+                    except ValueError:
+                        seq = 1
+                collection_receipt = f"{prefix}{seq:04d}"
+                try:
+                    cur = db.execute(
+                        "INSERT INTO debt_collections (collection_receipt, customer_id, amount, allocated, "
+                        "unapplied, payment_method, methods_json, allocation_mode, client_token, "
+                        "cashier_id, cashier_name, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (collection_receipt, int(customer_id), amount,
+                         round(sum(item['amount'] for item in planned), 2), round(float(unapplied or 0), 2),
+                         method_label, json.dumps(tenders), (mode or 'auto').strip().lower(), token or None,
+                         self._user_id, self._username or 'staff', notes or '', now),
+                    )
+                    collection_id = cur.lastrowid
+                    break
+                except sqlite3.IntegrityError:
+                    collection_id = None
+            if not collection_id:
+                db.rollback()
+                return {'error': 'Could not assign a payment receipt. Try again.'}
+            applied = []
+            for item in planned:
+                result = self._apply_collection_allocation(
+                    db, item['invoice'], item['amount'], method_label, notes,
+                    collection_receipt, collection_id,
+                )
+                if result.get('error'):
+                    db.rollback()
+                    return result
+                applied.append(result)
+            if unapplied > 0.009 and not from_credit:
+                self._wallet_adjust(
+                    db, int(customer_id), unapplied, 'unapplied_credit',
+                    receipt_number=collection_receipt,
+                    notes=f"Overpayment on {collection_receipt}",
+                )
+            if from_credit:
+                self._wallet_adjust(
+                    db, int(customer_id), -amount, 'apply_credit',
+                    receipt_number=collection_receipt,
+                    notes=f"Applied to debts on {collection_receipt}",
+                )
+            db.commit()
+            _audit(self._user_id, self._username, 'DEBT_COLLECTION', 'debt',
+                   f"customer={customer_id} receipt={collection_receipt} amount={amount} "
+                   f"allocated={sum(item['amount'] for item in planned)} unapplied={unapplied} mode={mode}")
+            payload = self._collection_payload(db, _row(db.execute(
+                "SELECT * FROM debt_collections WHERE id=?", (collection_id,),
+            )))
+            payload['success'] = True
+            payload['allocations'] = applied
+            return payload
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error("collect_customer_payment: %s", e, exc_info=True)
+            return {'error': str(e)}
+        finally:
+            db.close()
+
+    def _apply_collection_allocation(self, db, inv, amount, payment_method, notes,
+                                     collection_receipt, collection_id) -> dict:
+        invoice_id = int(inv['id'])
+        fresh = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (invoice_id,)))
+        if not fresh or fresh['status'] in ('paid', 'cancelled'):
+            return {'error': 'A receipt was paid or cancelled while this payment was being saved.'}
+        balance_before = round(float(fresh['balance'] or 0), 2)
+        amount = round(float(amount), 2)
+        if amount > balance_before + 0.009:
+            return {'error': 'That balance changed. Refresh and try the payment again.'}
+        balance_after = round(max(0.0, balance_before - amount), 2)
+        new_paid = round(float(fresh['amount_paid'] or 0) + amount, 2)
+        new_status = 'paid' if balance_after <= 0.009 else 'partial'
+        pay_receipt = self._next_payment_receipt(db)
+        from desktop.utils.shop_time import shop_now
+        paid_at = shop_now().strftime('%Y-%m-%d %H:%M:%S')
+        cols = {r[1] for r in db.execute("PRAGMA table_info(debt_payments)").fetchall()}
+        fields = [
+            "payment_receipt", "invoice_id", "customer_id", "amount", "payment_method",
+            "balance_before", "balance_after", "cashier_id", "cashier_name", "notes",
+            "created_at",
+        ]
+        values = [
+            pay_receipt, invoice_id, fresh['customer_id'], amount, payment_method,
+            balance_before, balance_after, self._user_id, self._username or 'staff',
+            notes or '', paid_at,
+        ]
+        if 'payment_reference' in cols:
+            fields.append("payment_reference")
+            values.append(collection_receipt)
+        if 'collection_id' in cols:
+            fields.append("collection_id")
+            values.append(int(collection_id))
+        db.execute(
+            f"INSERT INTO debt_payments ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})",
+            values,
+        )
+        claimed = db.execute(
+            "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? "
+            "WHERE id=? AND status NOT IN ('paid','cancelled') AND balance + 0.009 >= ?",
+            (new_paid, balance_after, new_status, datetime.now().isoformat(), invoice_id, amount),
+        )
+        if claimed.rowcount != 1:
+            return {'error': 'That balance changed. Refresh and try the payment again.'}
+        return {
+            'payment_receipt': pay_receipt,
+            'invoice_id': invoice_id,
+            'invoice_number': fresh.get('invoice_number'),
+            'receipt_number': fresh.get('receipt_number'),
+            'amount': amount,
+            'balance_before': balance_before,
+            'balance_after': balance_after,
+            'status': new_status,
+        }
+
+    def _collection_payload(self, db, row) -> dict:
+        if not row:
+            return {}
+        allocations = _rows(db.execute(
+            "SELECT dp.*, di.invoice_number, di.receipt_number, di.balance, di.status "
+            "FROM debt_payments dp JOIN debt_invoices di ON di.id=dp.invoice_id "
+            "WHERE dp.collection_id=? ORDER BY dp.id",
+            (row['id'],),
+        ))
+        try:
+            methods = json.loads(row.get('methods_json') or '[]')
+        except Exception:
+            methods = []
+        return {
+            'collection_id': row['id'],
+            'collection_receipt': row.get('collection_receipt'),
+            'customer_id': row.get('customer_id'),
+            'amount': row.get('amount'),
+            'allocated': row.get('allocated'),
+            'unapplied': row.get('unapplied'),
+            'payment_method': row.get('payment_method'),
+            'methods': methods,
+            'allocation_mode': row.get('allocation_mode'),
+            'reversed': int(row.get('reversed') or 0),
+            'created_at': row.get('created_at'),
+            'allocations': allocations,
+        }
+
+    def reverse_debt_collection(self, collection_id: int, reason: str, *,
+                                client_token: str = '') -> dict:
+        """Reverse one collection and every allocation it made. The sales stay."""
+        if (self._role or '').lower() not in ('admin', 'superadmin'):
+            return {'error': 'Only an admin can reverse a debt payment.', 'status': 403}
+        reason = (reason or '').strip()
+        if len(reason) < 3:
+            return {'error': 'Enter why this payment is being reversed.', 'status': 400}
+        db = _db()
+        try:
+            self._ensure_collection_tables(db)
+            self._ensure_resolution_tables(db)
+            db.execute('BEGIN IMMEDIATE')
+            col = _row(db.execute(
+                "SELECT * FROM debt_collections WHERE id=?", (int(collection_id),),
+            ))
+            if not col:
+                db.rollback()
+                return {'error': 'Payment was not found.', 'status': 404}
+            if int(col.get('reversed') or 0) == 1:
+                db.rollback()
+                return {'error': 'This payment is already reversed.', 'status': 409, 'already': True}
+            payments = _rows(db.execute(
+                "SELECT * FROM debt_payments WHERE collection_id=? AND COALESCE(reversed,0)=0 ORDER BY id DESC",
+                (int(collection_id),),
+            ))
+            restored = []
+            for pay in payments:
+                outcome = self._restore_payment_balance(db, pay, reason, client_token='')
+                if outcome.get('error'):
+                    db.rollback()
+                    return outcome
+                restored.append(outcome)
+            unapplied = round(float(col.get('unapplied') or 0), 2)
+            if unapplied > 0.009:
+                self._wallet_adjust(
+                    db, int(col['customer_id']), -unapplied, 'unapplied_reversal',
+                    receipt_number=col.get('collection_receipt'),
+                    notes=reason,
+                )
+            claimed = db.execute(
+                "UPDATE debt_collections SET reversed=1, reversed_at=?, reversal_reason=? "
+                "WHERE id=? AND COALESCE(reversed,0)=0",
+                (datetime.now().isoformat(), reason, int(collection_id)),
+            )
+            if claimed.rowcount != 1:
+                db.rollback()
+                return {'error': 'This payment is already reversed.', 'status': 409, 'already': True}
+            db.commit()
+            _audit(self._user_id, self._username, 'DEBT_COLLECTION_REVERSAL', 'debt',
+                   f"collection={col.get('collection_receipt')} reason={reason}")
+            return {
+                'success': True,
+                'collection_receipt': col.get('collection_receipt'),
+                'restored': restored,
+                'unapplied_reversed': unapplied,
+            }
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.error("reverse_debt_collection: %s", e, exc_info=True)
+            return {'error': str(e)}
+        finally:
+            db.close()
+
+    def _restore_payment_balance(self, db, pay, reason: str, client_token: str = '') -> dict:
+        if int(pay.get('reversed') or 0) == 1:
+            return {'error': 'This payment is already reversed.', 'status': 409, 'already': True}
+        inv = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (pay['invoice_id'],)))
+        if not inv or inv['status'] == 'cancelled':
+            return {'error': 'That debt is cancelled. Reverse the sale separately.', 'status': 409}
+        amount = round(float(pay['amount'] or 0), 2)
+        balance = round(float(inv['balance'] or 0), 2)
+        paid = round(float(inv['amount_paid'] or 0), 2)
+        new_balance = round(balance + amount, 2)
+        new_paid = round(max(0.0, paid - amount), 2)
+        due = str(inv.get('due_date') or '')[:10]
+        today = datetime.now().strftime('%Y-%m-%d')
+        if new_paid > 0.009:
+            new_status = 'overdue' if due and due < today else 'partial'
+        else:
+            new_status = 'overdue' if due and due < today else 'pending'
+        claimed = db.execute(
+            "UPDATE debt_payments SET reversed=1, reversed_at=?, reversal_reason=? "
+            "WHERE id=? AND COALESCE(reversed,0)=0",
+            (datetime.now().isoformat(), reason, int(pay['id'])),
+        )
+        if claimed.rowcount != 1:
+            return {'error': 'This payment is already reversed.', 'status': 409, 'already': True}
+        updated = db.execute(
+            "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? "
+            "WHERE id=? AND balance=?",
+            (new_paid, new_balance, new_status, datetime.now().isoformat(), int(inv['id']), balance),
+        )
+        if updated.rowcount != 1:
+            return {'error': 'The balance changed. Reload and try again.', 'status': 409}
+        db.execute(
+            "INSERT INTO debt_payment_reversals "
+            "(payment_id, invoice_id, amount, reason, money_outcome, client_token, user_id, username) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (int(pay['id']), int(inv['id']), amount, reason, 'never_received',
+             client_token or None, self._user_id, self._username or 'staff'),
+        )
+        return {
+            'invoice_id': inv['id'],
+            'invoice_number': inv.get('invoice_number'),
+            'amount': amount,
+            'balance': new_balance,
+            'status': new_status,
+        }
+
+    def get_customer_statement(self, customer_id: int) -> dict:
+        db = _db()
+        try:
+            self._ensure_collection_tables(db)
+            customer = self.get_customer(int(customer_id))
+            if not customer:
+                return {'error': 'Customer not found'}
+            collections = _rows(db.execute(
+                "SELECT * FROM debt_collections WHERE customer_id=? ORDER BY id",
+                (int(customer_id),),
+            ))
+            detailed = [self._collection_payload(db, row) for row in collections]
+            wallet_txns = _rows(db.execute(
+                "SELECT * FROM wallet_transactions WHERE customer_id=? ORDER BY id",
+                (int(customer_id),),
+            ))
+            return {
+                'customer': {
+                    'id': customer.get('id'),
+                    'name': customer.get('name'),
+                    'phone': customer.get('phone'),
+                },
+                'outstanding': customer.get('total_outstanding'),
+                'total_paid': customer.get('total_paid'),
+                'unapplied_credit': customer.get('unapplied_credit'),
+                'invoices': customer.get('invoices') or [],
+                'collections': detailed,
+                'wallet_transactions': wallet_txns,
+            }
         finally:
             db.close()
 
@@ -4185,35 +9490,40 @@ class APIClient:
         finally:
             db.close()
 
-    def get_debt_summary(self) -> dict:
+    def get_debt_summary(self, start=None, end=None) -> dict:
         """Dashboard widget data for debt management."""
         db = _db()
         try:
             today = str(date.today())
+            range_start = str(start or today)[:10]
+            range_end = str(end or today)[:10]
             outstanding = _row(db.execute(
                 "SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count "
-                "FROM debt_invoices WHERE status NOT IN ('paid','cancelled')"
+                "FROM debt_invoices WHERE status NOT IN ('paid','cancelled','written_off')"
             ))
             overdue = _row(db.execute(
                 "SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count "
-                "FROM debt_invoices WHERE status NOT IN ('paid','cancelled') "
+                "FROM debt_invoices WHERE status NOT IN ('paid','cancelled','written_off') "
                 "AND due_date IS NOT NULL AND due_date < date('now')"
             ))
             today_collected = _row(db.execute(
                 "SELECT COALESCE(SUM(amount),0) as total, COUNT(*) as count "
-                "FROM debt_payments WHERE date(created_at)=?", (today,)
+                "FROM debt_payments WHERE date(created_at) BETWEEN ? AND ? "
+                "AND COALESCE(reversed,0)=0",
+                (range_start, range_end),
             ))
             credit_today = _row(db.execute(
                 "SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count "
-                "FROM debt_invoices WHERE date(created_at)=?", (today,)
+                "FROM debt_invoices WHERE date(created_at) BETWEEN ? AND ?",
+                (range_start, range_end),
             ))
             customers_with_debt = db.execute(
                 "SELECT COUNT(DISTINCT customer_id) FROM debt_invoices "
-                "WHERE status NOT IN ('paid','cancelled')"
+                "WHERE status NOT IN ('paid','cancelled','written_off')"
             ).fetchone()[0]
             top_debtors = _rows(db.execute(
                 "SELECT customer_name, COALESCE(SUM(balance),0) as total_balance "
-                "FROM debt_invoices WHERE status NOT IN ('paid','cancelled') "
+                "FROM debt_invoices WHERE status NOT IN ('paid','cancelled','written_off') "
                 "GROUP BY customer_id ORDER BY total_balance DESC LIMIT 5"
             ))
             return {
@@ -4224,6 +9534,701 @@ class APIClient:
                 'customers_with_debt': customers_with_debt,
                 'top_debtors': top_debtors,
             }
+        finally:
+            db.close()
+
+    def _ensure_resolution_tables(self, db):
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS debt_payment_reversals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id INTEGER NOT NULL UNIQUE,
+                invoice_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                reason TEXT NOT NULL,
+                money_outcome TEXT NOT NULL,
+                client_token TEXT UNIQUE,
+                user_id INTEGER,
+                username TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS debt_refunds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id INTEGER,
+                invoice_id INTEGER,
+                sale_id INTEGER,
+                amount REAL NOT NULL,
+                method TEXT,
+                reference TEXT,
+                reason TEXT NOT NULL,
+                client_token TEXT UNIQUE,
+                user_id INTEGER,
+                username TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS debt_allocation_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payment_id INTEGER NOT NULL,
+                from_invoice_id INTEGER NOT NULL,
+                to_invoice_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                reason TEXT NOT NULL,
+                client_token TEXT UNIQUE,
+                user_id INTEGER,
+                username TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        cols = {r[1] for r in db.execute("PRAGMA table_info(debt_payments)").fetchall()}
+        if 'reversed' not in cols:
+            db.execute("ALTER TABLE debt_payments ADD COLUMN reversed INTEGER DEFAULT 0")
+        refund_cols = {r[1] for r in db.execute("PRAGMA table_info(debt_refunds)").fetchall()}
+        if 'status' not in refund_cols:
+            db.execute("ALTER TABLE debt_refunds ADD COLUMN status TEXT DEFAULT 'completed'")
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS debt_sale_cancellations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id INTEGER NOT NULL UNIQUE,
+                invoice_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                refund_status TEXT NOT NULL,
+                client_token TEXT UNIQUE,
+                user_id INTEGER,
+                username TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+
+    def _sale_stock_lines(self, db, sale_id) -> list:
+        """Sold quantity, earlier returns, and what can still go back to stock."""
+        if not sale_id:
+            return []
+        items = _rows(db.execute(
+            "SELECT product_id, product_name, quantity, COALESCE(returned_qty,0) AS returned_qty "
+            "FROM sale_items WHERE sale_id=?",
+            (int(sale_id),),
+        ))
+        restored = {
+            int(row['product_id']): float(row['qty'] or 0)
+            for row in db.execute(
+                "SELECT product_id, SUM(qty_change) AS qty FROM stock_movements "
+                "WHERE movement_type='VOID_RESTORE' AND (reference=? OR reference LIKE ?) "
+                "GROUP BY product_id",
+                (f"VOID_sale={int(sale_id)}", f"VOID_sale={int(sale_id)}:%"),
+            ).fetchall()
+            if row['product_id']
+        }
+        lines = []
+        for item in items:
+            pid = item.get('product_id')
+            sold = float(item.get('quantity') or 0)
+            returned = float(item.get('returned_qty') or 0)
+            already = restored.get(int(pid), 0.0) if pid else 0.0
+            lines.append({
+                'product_id': int(pid) if pid else None,
+                'product_name': item.get('product_name') or '',
+                'sold': sold,
+                'returned': returned,
+                'already_restored': already,
+                'eligible': round(max(0.0, sold - returned - already), 3),
+            })
+        return lines
+
+    def debt_resolution_preview(self, invoice_id: int) -> dict:
+        """One invoice: sale, repayments, write-offs, and what a reversal would change."""
+        db = _db()
+        try:
+            self._ensure_resolution_tables(db)
+            inv = _row(db.execute(
+                "SELECT di.*, c.name AS customer_name, c.phone AS customer_phone "
+                "FROM debt_invoices di JOIN customers c ON c.id=di.customer_id WHERE di.id=?",
+                (int(invoice_id),),
+            ))
+            if not inv:
+                return {'error': 'Invoice was not found.', 'status': 404}
+            payments = _rows(db.execute(
+                "SELECT id, payment_receipt, amount, payment_method, payment_reference, "
+                "balance_before, balance_after, notes, created_at, "
+                "COALESCE(reversed,0) AS reversed, reversal_reason "
+                "FROM debt_payments WHERE invoice_id=? ORDER BY id",
+                (int(invoice_id),),
+            ))
+            write_offs = _rows(db.execute(
+                "SELECT id, amount, reason, username, created_at FROM debt_write_offs "
+                "WHERE invoice_id=? ORDER BY id",
+                (int(invoice_id),),
+            )) if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='debt_write_offs'"
+            ).fetchone() else []
+            sale = None
+            if inv.get('sale_id'):
+                sale = _row(db.execute(
+                    "SELECT id, receipt_number, total, amount_paid, status, payment_method "
+                    "FROM sales WHERE id=?",
+                    (inv['sale_id'],),
+                ))
+            valid_paid = round(sum(
+                float(row['amount'] or 0) for row in payments if int(row.get('reversed') or 0) != 1
+            ), 2)
+            lines = self._sale_stock_lines(db, inv.get('sale_id'))
+            refunds = _rows(db.execute(
+                "SELECT id, amount, method, reference, reason, COALESCE(status,'completed') AS status, created_at "
+                "FROM debt_refunds WHERE invoice_id=? OR sale_id=? ORDER BY id",
+                (int(invoice_id), inv.get('sale_id')),
+            )) if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='debt_refunds'"
+            ).fetchone() else []
+            return {
+                'invoice': inv,
+                'sale': sale,
+                'payments': payments,
+                'write_offs': write_offs,
+                'refunds': refunds,
+                'lines': lines,
+                'valid_repayments': valid_paid,
+                'money_received': valid_paid,
+                'outstanding': round(float(inv.get('balance') or 0), 2),
+                'sale_remains_valid_on_reversal': True,
+                'stock_changes_on_reversal': False,
+            }
+        finally:
+            db.close()
+
+    def reverse_debt_payment(self, payment_id: int, reason: str,
+                             *, money_outcome: str = 'never_received',
+                             client_token: str = '') -> dict:
+        """Undo one repayment. The sale stays. Stock stays. The payment row stays."""
+        if (self._role or '').lower() not in ('admin', 'superadmin'):
+            return {'error': 'Only an admin can reverse a debt payment.', 'status': 403}
+        reason = (reason or '').strip()
+        if len(reason) < 3:
+            return {'error': 'Enter why this payment is being reversed.', 'status': 400}
+        outcome = (money_outcome or 'never_received').strip()
+        if outcome not in ('never_received', 'refunded'):
+            return {'error': 'Say whether the money was never received or was refunded.', 'status': 400}
+        token = (client_token or '').strip()
+        db = _db()
+        try:
+            self._ensure_resolution_tables(db)
+            db.execute('BEGIN IMMEDIATE')
+            if token:
+                prior = _row(db.execute(
+                    "SELECT id, amount, invoice_id FROM debt_payment_reversals WHERE client_token=?",
+                    (token,),
+                ))
+                if prior:
+                    inv = _row(db.execute(
+                        "SELECT balance, status FROM debt_invoices WHERE id=?",
+                        (prior['invoice_id'],),
+                    ))
+                    db.commit()
+                    return {
+                        'success': True, 'duplicate': True, 'id': prior['id'],
+                        'balance': inv['balance'] if inv else None,
+                        'status': inv['status'] if inv else None,
+                    }
+            pay = _row(db.execute("SELECT * FROM debt_payments WHERE id=?", (int(payment_id),)))
+            if not pay:
+                db.rollback()
+                return {'error': 'Payment was not found.', 'status': 404}
+            if int(pay.get('reversed') or 0) == 1:
+                inv = _row(db.execute(
+                    "SELECT balance FROM debt_invoices WHERE id=?", (pay['invoice_id'],),
+                ))
+                db.rollback()
+                return {
+                    'error': 'This payment is already reversed.',
+                    'status': 409,
+                    'balance': inv['balance'] if inv else None,
+                    'already': True,
+                }
+            inv = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (pay['invoice_id'],)))
+            if not inv or inv['status'] == 'cancelled':
+                db.rollback()
+                return {'error': 'That debt is cancelled. Reverse the sale separately.', 'status': 409}
+            sale = None
+            if inv.get('sale_id'):
+                sale = _row(db.execute("SELECT id, status FROM sales WHERE id=?", (inv['sale_id'],)))
+            if sale and (sale.get('status') or '') == 'voided':
+                db.rollback()
+                return {'error': 'The sale is already cancelled.', 'status': 409}
+            amount = round(float(pay['amount'] or 0), 2)
+            balance = round(float(inv['balance'] or 0), 2)
+            paid = round(float(inv['amount_paid'] or 0), 2)
+            new_balance = round(balance + amount, 2)
+            new_paid = round(max(0.0, paid - amount), 2)
+            due = str(inv.get('due_date') or '')[:10]
+            today = datetime.now().strftime('%Y-%m-%d')
+            if new_paid > 0.009:
+                new_status = 'overdue' if due and due < today else 'partial'
+            else:
+                new_status = 'overdue' if due and due < today else 'pending'
+            claimed = db.execute(
+                "UPDATE debt_payments SET reversed=1, reversed_at=?, reversal_reason=? "
+                "WHERE id=? AND COALESCE(reversed,0)=0",
+                (datetime.now().isoformat(), reason, int(payment_id)),
+            )
+            if claimed.rowcount != 1:
+                db.rollback()
+                return {'error': 'This payment is already reversed.', 'status': 409, 'already': True}
+            updated = db.execute(
+                "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? "
+                "WHERE id=? AND balance=?",
+                (new_paid, new_balance, new_status, datetime.now().isoformat(),
+                 int(inv['id']), balance),
+            )
+            if updated.rowcount != 1:
+                db.rollback()
+                return {'error': 'The balance changed. Reload and try again.', 'status': 409}
+            db.execute(
+                "INSERT INTO debt_payment_reversals "
+                "(payment_id, invoice_id, amount, reason, money_outcome, client_token, user_id, username) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (int(payment_id), int(inv['id']), amount, reason, outcome, token or None,
+                 self._user_id, self._username or ''),
+            )
+            if outcome == 'refunded':
+                db.execute(
+                    "INSERT INTO debt_refunds "
+                    "(payment_id, invoice_id, sale_id, amount, method, reference, reason, user_id, username) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (int(payment_id), int(inv['id']), inv.get('sale_id'), amount,
+                     pay.get('payment_method') or '', pay.get('payment_reference') or '',
+                     reason, self._user_id, self._username or ''),
+                )
+            db.commit()
+            return {
+                'success': True,
+                'balance': new_balance,
+                'previous_balance': balance,
+                'amount': amount,
+                'status': new_status,
+                'sale_status': sale.get('status') if sale else None,
+                'money_outcome': outcome,
+                'stock_changed': False,
+            }
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def reallocate_debt_payment(self, payment_id: int, target_invoice_id: int, reason: str,
+                                *, client_token: str = '') -> dict:
+        """Move one repayment onto another debt of the same customer. No refund."""
+        if (self._role or '').lower() not in ('admin', 'superadmin'):
+            return {'error': 'Only an admin can correct a payment allocation.', 'status': 403}
+        reason = (reason or '').strip()
+        if len(reason) < 3:
+            return {'error': 'Enter why this payment is moving.', 'status': 400}
+        token = (client_token or '').strip()
+        db = _db()
+        try:
+            self._ensure_resolution_tables(db)
+            db.execute('BEGIN IMMEDIATE')
+            if token:
+                prior = _row(db.execute(
+                    "SELECT id FROM debt_allocation_changes WHERE client_token=?", (token,),
+                ))
+                if prior:
+                    db.commit()
+                    return {'success': True, 'duplicate': True, 'id': prior['id']}
+            pay = _row(db.execute("SELECT * FROM debt_payments WHERE id=?", (int(payment_id),)))
+            if not pay or int(pay.get('reversed') or 0) == 1:
+                db.rollback()
+                return {'error': 'That payment cannot be moved.', 'status': 409}
+            source = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (pay['invoice_id'],)))
+            target = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (int(target_invoice_id),)))
+            if not source or not target:
+                db.rollback()
+                return {'error': 'Invoice was not found.', 'status': 404}
+            if int(source['id']) == int(target['id']):
+                db.rollback()
+                return {'error': 'Choose a different debt.', 'status': 400}
+            if int(source['customer_id']) != int(target['customer_id']):
+                db.rollback()
+                return {'error': 'The payment can only move to a debt of the same customer.', 'status': 400}
+            if target['status'] in ('paid', 'cancelled', 'written_off'):
+                db.rollback()
+                return {'error': 'The other debt is not open.', 'status': 409}
+            amount = round(float(pay['amount'] or 0), 2)
+            target_balance = round(float(target['balance'] or 0), 2)
+            if amount > target_balance + 0.001:
+                db.rollback()
+                return {'error': 'That debt cannot take the whole payment.', 'status': 400}
+            source_balance = round(float(source['balance'] or 0), 2)
+            source_paid = round(float(source['amount_paid'] or 0), 2)
+            moved = db.execute(
+                "UPDATE debt_payments SET invoice_id=? WHERE id=? AND invoice_id=? AND COALESCE(reversed,0)=0",
+                (int(target['id']), int(payment_id), int(source['id'])),
+            )
+            if moved.rowcount != 1:
+                db.rollback()
+                return {'error': 'That payment changed. Reload and try again.', 'status': 409}
+            src_ok = db.execute(
+                "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? WHERE id=? AND balance=?",
+                (round(max(0.0, source_paid - amount), 2), round(source_balance + amount, 2),
+                 'partial' if source_paid - amount > 0.009 else 'pending',
+                 datetime.now().isoformat(), int(source['id']), source_balance),
+            )
+            tgt_paid = round(float(target['amount_paid'] or 0) + amount, 2)
+            tgt_balance = round(target_balance - amount, 2)
+            tgt_status = 'paid' if tgt_balance <= 0.009 else 'partial'
+            tgt_ok = db.execute(
+                "UPDATE debt_invoices SET amount_paid=?, balance=?, status=?, updated_at=? WHERE id=? AND balance=?",
+                (tgt_paid, max(0.0, tgt_balance), tgt_status, datetime.now().isoformat(),
+                 int(target['id']), target_balance),
+            )
+            if src_ok.rowcount != 1 or tgt_ok.rowcount != 1:
+                db.rollback()
+                return {'error': 'A balance changed. Reload and try again.', 'status': 409}
+            db.execute(
+                "INSERT INTO debt_allocation_changes "
+                "(payment_id, from_invoice_id, to_invoice_id, amount, reason, client_token, user_id, username) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (int(payment_id), int(source['id']), int(target['id']), amount, reason,
+                 token or None, self._user_id, self._username or ''),
+            )
+            db.commit()
+            return {
+                'success': True,
+                'amount': amount,
+                'from_balance': round(source_balance + amount, 2),
+                'to_balance': max(0.0, tgt_balance),
+                'refund': False,
+            }
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def cancel_sale_resolve_debt(self, invoice_id: int, reason: str,
+                                 *, refund_status: str = 'none',
+                                 refund_method: str = '', refund_reference: str = '',
+                                 refund_amount: float | None = None,
+                                 restore: list | None = None,
+                                 client_token: str = '') -> dict:
+        """Cancel the original sale and clear its debt. Stock returns only for the quantities given."""
+        if (self._role or '').lower() not in ('admin', 'superadmin', 'manager'):
+            return {'error': 'Only a manager or admin can cancel a sale.', 'status': 403}
+        reason = (reason or '').strip()
+        if len(reason) < 3:
+            return {'error': 'Enter why this sale is being cancelled.', 'status': 400}
+        refund_status = (refund_status or 'none').strip()
+        if refund_status not in ('none', 'pending', 'completed'):
+            return {'error': 'Choose whether a refund is due, pending, or already completed.', 'status': 400}
+        token = (client_token or '').strip()
+        db = _db()
+        try:
+            self._ensure_resolution_tables(db)
+            db.execute('BEGIN IMMEDIATE')
+            if token:
+                prior = _row(db.execute(
+                    "SELECT id, sale_id FROM debt_sale_cancellations WHERE client_token=?",
+                    (token,),
+                ))
+                if prior:
+                    db.commit()
+                    return {'success': True, 'duplicate': True, 'id': prior['id'], 'sale_id': prior['sale_id']}
+            inv = _row(db.execute("SELECT * FROM debt_invoices WHERE id=?", (int(invoice_id),)))
+            if not inv or not inv.get('sale_id'):
+                db.rollback()
+                return {'error': 'That debt is not linked to a sale.', 'status': 404}
+            sale = _row(db.execute("SELECT * FROM sales WHERE id=?", (int(inv['sale_id']),)))
+            if not sale:
+                db.rollback()
+                return {'error': 'Sale was not found.', 'status': 404}
+            if (sale.get('status') or '') == 'voided':
+                db.rollback()
+                return {'error': 'This sale is already cancelled.', 'status': 409, 'already': True}
+            payments = _rows(db.execute(
+                "SELECT amount, COALESCE(reversed,0) AS reversed, payment_method, payment_reference "
+                "FROM debt_payments WHERE invoice_id=?",
+                (int(invoice_id),),
+            ))
+            money = round(sum(
+                float(row['amount'] or 0) for row in payments if int(row.get('reversed') or 0) != 1
+            ), 2)
+            if money <= 0.009 and refund_status != 'none':
+                db.rollback()
+                return {'error': 'No money was received, so there is nothing to refund.', 'status': 400}
+            if money > 0.009 and refund_status == 'none':
+                db.rollback()
+                return {
+                    'error': 'Money was received. Record a completed refund or leave it pending.',
+                    'status': 400,
+                    'money_received': money,
+                }
+            lines = self._sale_stock_lines(db, sale['id'])
+            wanted = {}
+            if restore is None:
+                for line in lines:
+                    if line.get('product_id'):
+                        wanted[int(line['product_id'])] = float(line['eligible'] or 0)
+            else:
+                for line in restore:
+                    pid = int(line.get('product_id') or 0)
+                    qty = float(line.get('quantity') or 0)
+                    if pid and qty > 0:
+                        wanted[pid] = wanted.get(pid, 0.0) + qty
+            eligible = {int(line['product_id']): float(line['eligible'] or 0) for line in lines if line.get('product_id')}
+            for pid, qty in wanted.items():
+                if qty - eligible.get(pid, 0.0) > 0.001:
+                    db.rollback()
+                    return {'error': 'A product is being restored for more than was sold.', 'status': 400}
+            now = datetime.now().isoformat()
+            restored = []
+            for pid, qty in wanted.items():
+                if qty <= 0:
+                    continue
+                prod = _row(db.execute("SELECT id, name, stock FROM products WHERE id=?", (pid,)))
+                if not prod:
+                    continue
+                old_stock = float(prod['stock'] or 0)
+                new_stock = old_stock + qty
+                db.execute(
+                    "UPDATE products SET stock=?, updated_at=? WHERE id=?",
+                    (new_stock, now, pid),
+                )
+                db.execute(
+                    "INSERT INTO stock_movements "
+                    "(product_id,product_name,movement_type,qty_before,qty_change,"
+                    "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (pid, prod['name'], 'VOID_RESTORE', old_stock, qty, new_stock,
+                     f"VOID_sale={int(sale['id'])}:p={pid}",
+                     f"Sale {sale.get('receipt_number') or sale['id']} cancelled: {reason}",
+                     self._user_id, self._username or ''),
+                )
+                restored.append({'product_id': pid, 'quantity': qty, 'stock_after': new_stock})
+            if refund_status == 'completed':
+                try:
+                    paid_back = round(float(refund_amount if refund_amount is not None else money), 2)
+                except (TypeError, ValueError):
+                    db.rollback()
+                    return {'error': 'Enter the refund amount.', 'status': 400}
+                method = (refund_method or '').strip()
+                if paid_back <= 0 or not method:
+                    db.rollback()
+                    return {'error': 'A completed refund needs an amount and a method.', 'status': 400}
+                if paid_back - money > 0.001:
+                    db.rollback()
+                    return {'error': 'The refund is larger than the money received.', 'status': 400}
+                db.execute(
+                    "INSERT INTO debt_refunds "
+                    "(invoice_id, sale_id, amount, method, reference, reason, status, client_token, user_id, username) "
+                    "VALUES (?,?,?,?,?,?, 'completed', ?,?,?)",
+                    (int(inv['id']), int(sale['id']), paid_back, method,
+                     (refund_reference or '').strip(), reason, (token + ':refund') if token else None,
+                     self._user_id, self._username or ''),
+                )
+                leftover = round(money - paid_back, 2)
+                if leftover > 0.009:
+                    db.execute(
+                        "INSERT INTO debt_refunds "
+                        "(invoice_id, sale_id, amount, method, reference, reason, status, user_id, username) "
+                        "VALUES (?,?,?,?,?,?, 'pending', ?,?)",
+                        (int(inv['id']), int(sale['id']), leftover, '', '',
+                         'Remainder still to be refunded after ' + reason,
+                         self._user_id, self._username or ''),
+                    )
+            elif refund_status == 'pending':
+                db.execute(
+                    "INSERT INTO debt_refunds "
+                    "(invoice_id, sale_id, amount, method, reference, reason, status, client_token, user_id, username) "
+                    "VALUES (?,?,?,?,?,?, 'pending', ?,?,?)",
+                    (int(inv['id']), int(sale['id']), money, '', '', reason,
+                     (token + ':pending') if token else None,
+                     self._user_id, self._username or ''),
+                )
+            db.execute(
+                "UPDATE debt_invoices SET status='cancelled', balance=0, notes=?, updated_at=? WHERE id=?",
+                (f"CANCELLED with sale {sale.get('receipt_number') or sale['id']}: {reason}. "
+                 f"Money still recorded: {money:.2f}. Refund: {refund_status}.",
+                 now, int(inv['id'])),
+            )
+            db.execute(
+                "UPDATE sales SET status='voided', notes=? WHERE id=? AND status!='voided'",
+                (f"VOIDED by {self._username}: {reason}", int(sale['id'])),
+            )
+            db.execute(
+                "INSERT INTO sale_edits "
+                "(sale_id,edited_by_id,edited_by_name,edit_type,field_name,old_value,new_value,reason) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (int(sale['id']), self._user_id, self._username or 'admin',
+                 'VOID', 'status', sale.get('status') or 'completed', 'voided', reason),
+            )
+            db.execute(
+                "INSERT INTO debt_sale_cancellations "
+                "(sale_id, invoice_id, reason, refund_status, client_token, user_id, username) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (int(sale['id']), int(inv['id']), reason, refund_status, token or None,
+                 self._user_id, self._username or ''),
+            )
+            db.commit()
+            return {
+                'success': True,
+                'sale_status': 'voided',
+                'debt_status': 'cancelled',
+                'outstanding': 0,
+                'money_received': money,
+                'refund_status': refund_status,
+                'stock_restored': restored,
+            }
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def write_off_debt(self, invoice_id: int, amount: float, reason: str = '',
+                       *, pin: str = '', client_token: str = '') -> dict:
+        """Reduce a debt without recording a cash receipt. The invoice row stays."""
+        if (self._role or '').lower() != 'superadmin':
+            return {'error': 'Only a Super-Admin can write off a debt.', 'status': 403}
+        reason = (reason or '').strip()
+        if not reason:
+            return {'error': 'Enter a reason for the write-off.', 'status': 400}
+        try:
+            amount = round(float(amount), 2)
+        except (TypeError, ValueError):
+            return {'error': 'Enter the amount to write off.', 'status': 400}
+        if amount <= 0:
+            return {'error': 'Amount must be greater than zero.', 'status': 400}
+        token = (client_token or '').strip()
+        db = _db()
+        try:
+            from desktop.utils.superadmin_pin import gate_personal_pin
+            gate = gate_personal_pin(
+                db, '' if pin is None else str(pin),
+                getattr(self, '_authoriser_username', '') or '',
+            )
+            if gate:
+                return gate
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS debt_write_offs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    invoice_id INTEGER NOT NULL,
+                    amount REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    client_token TEXT UNIQUE,
+                    user_id INTEGER,
+                    username TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            db.execute('BEGIN IMMEDIATE')
+            if token:
+                prior = _row(db.execute(
+                    "SELECT id, amount FROM debt_write_offs WHERE client_token=?",
+                    (token,),
+                ))
+                if prior:
+                    db.commit()
+                    return {'success': True, 'duplicate': True, 'id': prior['id'],
+                            'amount': prior['amount']}
+            inv = _row(db.execute(
+                "SELECT id, balance, status, total_amount FROM debt_invoices WHERE id=?",
+                (int(invoice_id),),
+            ))
+            if not inv:
+                db.rollback()
+                return {'error': 'Invoice was not found.', 'status': 404}
+            balance = round(float(inv['balance'] or 0), 2)
+            if inv['status'] in ('paid', 'cancelled', 'written_off') or balance <= 0:
+                db.rollback()
+                return {'error': 'This invoice has no balance to write off.', 'status': 409}
+            if amount > balance + 0.001:
+                db.rollback()
+                return {'error': 'Write-off is larger than the balance.', 'status': 400}
+            new_balance = round(balance - amount, 2)
+            status = 'written_off' if new_balance <= 0.009 else inv['status']
+            cur = db.execute(
+                "UPDATE debt_invoices SET balance=?, status=?, updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND balance=?",
+                (new_balance, status, int(invoice_id), balance),
+            )
+            if cur.rowcount != 1:
+                db.rollback()
+                return {'error': 'The balance changed. Reload and try again.', 'status': 409}
+            db.execute(
+                "INSERT INTO debt_write_offs "
+                "(invoice_id, amount, reason, client_token, user_id, username) "
+                "VALUES (?,?,?,?,?,?)",
+                (int(invoice_id), amount, reason, token or None,
+                 self._user_id, self._username or ''),
+            )
+            db.commit()
+            return {'success': True, 'balance': new_balance, 'status': status,
+                    'cash_receipt': False}
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def record_print_attempt(self, sale_id: int, outcome: str, message: str = '') -> dict:
+        """Store a print result on its own. This never creates a sale."""
+        outcome = (outcome or '').strip().lower()
+        if outcome not in ('queued', 'printed', 'failed'):
+            return {'error': 'Print outcome must be queued, printed, or failed.', 'status': 400}
+        db = _db()
+        try:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS print_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sale_id INTEGER,
+                    outcome TEXT NOT NULL,
+                    message TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            before = db.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+            db.execute(
+                "INSERT INTO print_attempts (sale_id, outcome, message) VALUES (?,?,?)",
+                (int(sale_id) if sale_id else None, outcome, message or ''),
+            )
+            after = db.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+            db.commit()
+            attempt_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            return {'success': True, 'id': attempt_id, 'sales_unchanged': before == after}
+        except Exception as exc:
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def print_history(self, sale_id: int) -> list:
+        db = _db()
+        try:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS print_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sale_id INTEGER,
+                    outcome TEXT NOT NULL,
+                    message TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            return _rows(db.execute(
+                "SELECT id, sale_id, outcome, message, created_at "
+                "FROM print_attempts WHERE sale_id=? ORDER BY id",
+                (int(sale_id),),
+            ))
         finally:
             db.close()
 
@@ -4545,12 +10550,8 @@ class APIClient:
     def _device_name(self) -> str:
         try:
             # Prefer env — socket.gethostname() can stall on broken DNS/NetBIOS
-            name = (os.environ.get('COMPUTERNAME') or os.environ.get('HOSTNAME') or '').strip()
-            if name:
-                return name
-            import socket
-            socket.setdefaulttimeout(2.0)
-            return socket.gethostname() or 'unknown'
+            from backend.cloud.net_gate import local_computer_name
+            return local_computer_name()
         except Exception:
             return 'unknown'
 
@@ -4567,6 +10568,27 @@ class APIClient:
                 n = db.execute("SELECT COUNT(*) FROM stock_consumptions").fetchone()[0]
         return f"AUTO-{n + 1:06d}"
 
+    def save_department(self, name: str) -> dict:
+        name = (name or '').strip()
+        if not name:
+            return {'error': 'Enter a department name.', 'status': 400}
+        if (self._role or '').lower() not in ('manager', 'admin', 'superadmin'):
+            return {'error': 'You cannot change departments.', 'status': 403}
+        db = _db()
+        try:
+            existing = db.execute(
+                "SELECT id, active FROM departments WHERE name=?", (name,)
+            ).fetchone()
+            if existing:
+                db.execute("UPDATE departments SET active=1 WHERE id=?", (existing['id'],))
+                db.commit()
+                return {'success': True, 'id': existing['id'], 'duplicate': True}
+            db.execute("INSERT INTO departments (name, active) VALUES (?, 1)", (name,))
+            db.commit()
+            return {'success': True, 'id': db.execute('SELECT last_insert_rowid()').fetchone()[0]}
+        finally:
+            db.close()
+
     def get_departments(self, active_only: bool = True) -> list:
         db = _db()
         try:
@@ -4577,6 +10599,31 @@ class APIClient:
             return _rows(db.execute("SELECT * FROM departments ORDER BY name"))
         finally:
             db.close()
+
+    def _can_see_consumption_cost(self) -> bool:
+        from desktop.utils.security import client_actor, has_permission
+        return has_permission(client_actor(self), 'inventory.view_cost')
+
+    def _hide_consumption_cost(self, row: dict) -> dict:
+        if self._can_see_consumption_cost() or not isinstance(row, dict):
+            return row
+        hidden = dict(row)
+        hidden.pop('total_cost', None)
+        items = []
+        for item in hidden.get('items') or []:
+            if not isinstance(item, dict):
+                items.append(item)
+                continue
+            cleaned = dict(item)
+            for key in (
+                'unit_cost', 'total_cost', 'selling_price',
+                'retail_opportunity', 'foregone_profit',
+            ):
+                cleaned.pop(key, None)
+            items.append(cleaned)
+        if 'items' in hidden:
+            hidden['items'] = items
+        return hidden
 
     def peek_next_consumption_ref(self) -> str:
         db = _db()
@@ -4591,6 +10638,12 @@ class APIClient:
         ledger rows, and full audit. No customer / payment / receipt.
         data: date, department_id, reason, notes, taken_by, items[{product_id, quantity, unit_cost?}]
         """
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'consumption.create'):
+            return {
+                'error': 'You cannot record internal consumption.',
+                'status': 403,
+            }
         items = data.get('items') or []
         if not items:
             return {'error': 'Add at least one product line.'}
@@ -4600,11 +10653,57 @@ class APIClient:
         dept_id = data.get('department_id')
         if not dept_id:
             return {'error': 'Department is required.'}
+        if not getattr(self, '_replaying_dated', False):
+            data.pop('_requester_id', None)
+            data.pop('_requester_name', None)
+            data.pop('_dated_replay', None)
+        from desktop.utils.shop_time import shop_today
+        cons_date = (data.get('date') or shop_today().isoformat()).strip()
+        try:
+            business_day = date.fromisoformat(cons_date[:10])
+        except ValueError:
+            return {'error': 'Enter a valid business date.', 'status': 400}
+        if business_day > shop_today():
+            return {'error': 'Future dates are not allowed.', 'status': 400}
+        held = self._maybe_hold_backdate('consumption', business_day.isoformat(), data)
+        if held:
+            return held
+        from desktop.utils.quantities import QuantityError, parse_quantity
+        for item in items:
+            try:
+                parse_quantity(item.get('quantity'), allow_zero=False)
+            except QuantityError as exc:
+                return {'error': str(exc), 'status': 400}
 
         db = _db()
         device = self._device_name()
         try:
             db.execute("BEGIN IMMEDIATE")
+            token = (data.get('client_token') or '').strip()
+            canonical = {
+                'date': (data.get('date') or str(date.today())).strip(),
+                'department_id': int(dept_id),
+                'reason': reason,
+                'notes': (data.get('notes') or '').strip(),
+                'taken_by': (data.get('taken_by') or '').strip(),
+                'items': sorted(
+                    (
+                        {
+                            'product_id': int(item.get('product_id') or 0),
+                            'quantity': round(float(item.get('quantity') or 0), 4),
+                        }
+                        for item in items
+                    ),
+                    key=lambda row: row['product_id'],
+                ),
+            }
+            receipt = _read_request_receipt(db, token, 'create_consumption', canonical)
+            if receipt and receipt.get('error'):
+                db.rollback()
+                return receipt
+            if receipt and not receipt.get('new'):
+                db.rollback()
+                return receipt
             dept = db.execute(
                 "SELECT id, name FROM departments WHERE id=? AND active=1",
                 (dept_id,)
@@ -4614,22 +10713,57 @@ class APIClient:
                 return {'error': 'Invalid department.'}
 
             ref = self._next_consumption_ref(db)
-            cons_date = (data.get('date') or str(date.today())).strip()
+            cons_date = business_day.isoformat()
+            from desktop.utils.security import can_set_business_day, client_actor
+            if business_day != shop_today() and not can_set_business_day(client_actor(self)):
+                db.rollback()
+                return {
+                    'error': 'You cannot record consumption for another day.',
+                    'status': 403,
+                }
             notes = (data.get('notes') or '').strip()
             taken_by = (data.get('taken_by') or '').strip()
             created_name = self._username or 'staff'
+            created_id = self._user_id
+            if getattr(self, '_replaying_dated', False) and data.get('_requester_id'):
+                created_id = data.get('_requester_id')
+                created_name = data.get('_requester_name') or created_name
             now = datetime.now().isoformat()
 
             line_rows = []
             total_cost = 0.0
+            seen_products = set()
             for item in items:
                 pid = item.get('product_id')
-                qty = round(float(item.get('quantity') or 0), 4)
+                from desktop.utils.quantities import QuantityError, parse_quantity
+                prod_unit = None
+                unit_row = None
+                if pid:
+                    unit_row = db.execute(
+                        "SELECT unit, name, allow_decimal_qty FROM products WHERE id=?", (pid,)
+                    ).fetchone()
+                    if unit_row:
+                        prod_unit = unit_row['unit']
+                try:
+                    qty = parse_quantity(
+                        item.get('quantity'), prod_unit,
+                        decimal_qty=unit_row['allow_decimal_qty'] if unit_row and 'allow_decimal_qty' in unit_row.keys() else None,
+                    )
+                except QuantityError as exc:
+                    db.rollback()
+                    message = str(exc)
+                    if prod_unit is not None and 'whole units' in message and unit_row:
+                        message = f"'{unit_row['name']}' is sold in whole units."
+                    return {'error': message, 'status': 400}
                 if not pid or qty <= 0:
                     db.rollback()
                     return {'error': 'Each line needs a product and quantity > 0.'}
+                if int(pid) in seen_products:
+                    db.rollback()
+                    return {'error': 'Enter each product once on this consumption.'}
+                seen_products.add(int(pid))
                 prod = db.execute(
-                    "SELECT id, name, stock, cost_price FROM products WHERE id=? AND is_active=1",
+                    "SELECT id, name, sku, unit, stock, cost_price, price FROM products WHERE id=? AND is_active=1",
                     (pid,)
                 ).fetchone()
                 if not prod:
@@ -4644,15 +10778,17 @@ class APIClient:
                             f"requested {qty}, available {stock}"
                         )
                     }
-                unit_cost = item.get('unit_cost')
-                if unit_cost is None or unit_cost == '':
-                    unit_cost = float(prod['cost_price'] or 0)
+                supplied = item.get('unit_cost')
+                if supplied is None or supplied == '':
+                    unit_cost = 0.0
                 else:
-                    unit_cost = float(unit_cost)
-                unit_cost = round(unit_cost, 4)
+                    unit_cost = round(float(supplied), 4)
                 line_total = round(qty * unit_cost, 2)
+                selling = round(float(prod['price'] or 0), 4)
+                opportunity = round(qty * selling, 2)
+                foregone = round(opportunity - line_total, 2)
                 total_cost += line_total
-                line_rows.append((prod, qty, unit_cost, line_total, stock))
+                line_rows.append((prod, qty, unit_cost, line_total, stock, selling, opportunity, foregone))
 
             db.execute(
                 "INSERT INTO stock_consumptions "
@@ -4660,23 +10796,59 @@ class APIClient:
                 " created_by, created_by_name, created_at, voided) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,0)",
                 (ref, cons_date, dept_id, reason, notes, taken_by, round(total_cost, 2),
-                 self._user_id, created_name, now)
+                 created_id, created_name, now)
             )
             cons_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             audit_lines = []
+            from desktop.utils.stock_layers import consume_available_cost
+            priced_rows = []
+            total_cost = 0.0
+            for prod, qty, unit_cost, line_total, old_stock, selling, opportunity, foregone in line_rows:
+                layer = consume_available_cost(
+                    db, int(prod['id']), qty,
+                    reference=f"CONSUMPTION:{cons_id}:{prod['id']}",
+                )
+                if layer.get('error'):
+                    db.rollback()
+                    return {'error': layer['error']}
+                known = round(float(layer.get('cogs') or 0), 2)
+                covered = float(layer.get('covered') or 0)
+                if covered > 0:
+                    unit_cost = round(known / covered, 4)
+                    line_total = known
+                else:
+                    unit_cost = 0.0
+                    line_total = 0.0
+                opportunity = round(qty * selling, 2)
+                foregone = round(opportunity - line_total, 2)
+                total_cost += line_total
+                priced_rows.append(
+                    (prod, qty, unit_cost, line_total, old_stock, selling, opportunity, foregone)
+                )
+            db.execute(
+                "UPDATE stock_consumptions SET total_cost=? WHERE id=?",
+                (round(total_cost, 2), cons_id),
+            )
 
-            for prod, qty, unit_cost, line_total, old_stock in line_rows:
+            for prod, qty, unit_cost, line_total, old_stock, selling, opportunity, foregone in priced_rows:
                 new_stock = round(old_stock - qty, 4)
                 db.execute(
                     "INSERT INTO stock_consumption_items "
-                    "(consumption_id, product_id, product_name, quantity, unit_cost, total_cost) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (cons_id, prod['id'], prod['name'], qty, unit_cost, line_total)
+                    "(consumption_id, product_id, product_name, quantity, unit_cost, total_cost,"
+                    " selling_price, retail_opportunity, foregone_profit, unit, stock_before, stock_after) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (cons_id, prod['id'], prod['name'], qty, unit_cost, line_total,
+                     selling, opportunity, foregone, prod['unit'] or 'pcs',
+                     old_stock, round(old_stock - qty, 4))
                 )
-                db.execute(
-                    "UPDATE products SET stock=?, updated_at=? WHERE id=?",
-                    (new_stock, now, prod['id'])
+                changed = db.execute(
+                    "UPDATE products SET stock=?, updated_at=? "
+                    "WHERE id=? AND ROUND(COALESCE(stock,0),4)=?",
+                    (new_stock, now, prod['id'], old_stock),
                 )
+                if changed.rowcount != 1:
+                    db.rollback()
+                    return {'error': 'Stock changed before the consumption could be saved.'}
                 mov_reason = (
                     f"{reason} | Dept: {dept['name']}"
                     + (f" | Taken by: {taken_by}" if taken_by else "")
@@ -4699,17 +10871,33 @@ class APIClient:
                 _audit(
                     self._user_id, created_name, 'INTERNAL_USE', 'inventory',
                     f"ref={ref} product={prod['name']} prev={old_stock} new={new_stock} "
-                    f"qty={qty} reason={reason} notes={notes} device={device}"
+                    f"qty={qty} reason={reason} notes={notes} device={device}",
+                    conn=db,
                 )
 
             try:
                 from desktop.utils.accounting_hooks import post_consumption_journal
-                post_consumption_journal(
+                posted = post_consumption_journal(
                     db, cons_id,
-                    user_id=self._user_id, username=created_name, safe=True)
-            except Exception as _je:
-                logger.error('consumption accounting: %s', _je, exc_info=True)
+                    user_id=self._user_id, username=created_name, safe=False)
+            except Exception as journal_error:
+                db.rollback()
+                return {'error': f'Consumption was not saved: {journal_error}'}
+            if posted.get('error'):
+                db.rollback()
+                return {'error': posted['error']}
 
+            result = {
+                'success': True,
+                'id': cons_id,
+                'reference_no': ref,
+            }
+            if self._can_see_consumption_cost():
+                result['total_cost'] = round(total_cost, 2)
+            if receipt and receipt.get('new'):
+                _save_request_receipt(
+                    db, token, 'create_consumption', receipt['hash'], result,
+                )
             db.commit()
             _audit(
                 self._user_id, created_name, 'CREATE_CONSUMPTION', 'consumption',
@@ -4717,12 +10905,7 @@ class APIClient:
                 f"reason={reason} notes={notes} device={device} | "
                 + '; '.join(audit_lines)
             )
-            return {
-                'success': True,
-                'id': cons_id,
-                'reference_no': ref,
-                'total_cost': round(total_cost, 2),
-            }
+            return result
         except Exception as e:
             try:
                 db.rollback()
@@ -4733,15 +10916,344 @@ class APIClient:
         finally:
             db.close()
 
+    def edit_consumption(self, consumption_id: int, data: dict) -> dict:
+        """Correct a posted consumption by the quantity difference only."""
+        if (self._role or '').lower() not in ('admin', 'superadmin'):
+            return {'error': 'Only an admin can correct internal consumption.', 'status': 403}
+        edit_reason = (data.get('edit_reason') or data.get('reason_for_change') or '').strip()
+        if len(edit_reason) < 3:
+            return {'error': 'Enter why this consumption is being corrected.', 'status': 400}
+        items = data.get('items') or []
+        if not items:
+            return {'error': 'Keep at least one product, or void the consumption.', 'status': 400}
+        db = _db()
+        device = self._device_name()
+        now = datetime.now().isoformat()
+        try:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS stock_consumption_revisions ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, consumption_id INTEGER NOT NULL,"
+                "reason TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL,"
+                "edited_by INTEGER, edited_by_name TEXT, created_at TEXT)"
+            )
+            db.execute("BEGIN IMMEDIATE")
+            token = (data.get('client_token') or '').strip()
+            canonical = {
+                'consumption_id': int(consumption_id),
+                'edit_reason': edit_reason,
+                'items': sorted(
+                    (
+                        {
+                            'product_id': int(item.get('product_id') or 0),
+                            'quantity': round(float(item.get('quantity') or 0), 4),
+                        }
+                        for item in items
+                    ),
+                    key=lambda row: row['product_id'],
+                ),
+            }
+            receipt = _read_request_receipt(db, token, 'edit_consumption', canonical)
+            if receipt and receipt.get('error'):
+                db.rollback()
+                return receipt
+            if receipt and not receipt.get('new'):
+                db.rollback()
+                return receipt
+            cons = db.execute(
+                "SELECT * FROM stock_consumptions WHERE id=?", (int(consumption_id),)
+            ).fetchone()
+            if not cons:
+                db.rollback()
+                return {'error': 'Consumption not found.', 'status': 404}
+            if int(cons['voided'] or 0) == 1:
+                db.rollback()
+                return {'error': 'A voided consumption cannot be edited.', 'status': 409}
+            self._ensure_approval_table(db)
+            open_rows = db.execute(
+                "SELECT meta_json FROM cc_approvals "
+                "WHERE type='consumption_void' AND status IN ('pending','escalated','executing')"
+            ).fetchall()
+            for open_row in open_rows:
+                try:
+                    open_meta = json.loads(open_row['meta_json'] or '{}')
+                except json.JSONDecodeError:
+                    open_meta = {}
+                if int((open_meta or {}).get('consumption_id') or 0) == int(consumption_id):
+                    db.rollback()
+                    return {
+                        'error': 'A void request is open. Finish that request before correcting this consumption.',
+                        'status': 409,
+                    }
+            old_items = db.execute(
+                "SELECT * FROM stock_consumption_items WHERE consumption_id=?",
+                (int(consumption_id),),
+            ).fetchall()
+            old_by_id = {int(item['product_id']): item for item in old_items if item['product_id']}
+            cleaned = []
+            seen = set()
+            for item in items:
+                try:
+                    pid = int(item.get('product_id') or 0)
+                    qty = round(float(item.get('quantity') or 0), 4)
+                except (TypeError, ValueError):
+                    db.rollback()
+                    return {'error': 'Each line needs a product and a quantity.', 'status': 400}
+                if pid <= 0 or qty <= 0:
+                    db.rollback()
+                    return {'error': 'Each line needs a product and quantity > 0.', 'status': 400}
+                if pid in seen:
+                    db.rollback()
+                    return {'error': 'Enter each product once on this consumption.', 'status': 400}
+                seen.add(pid)
+                cleaned.append({'product_id': pid, 'quantity': qty})
+            from desktop.utils.stock_layers import consume_available_cost, restore_reference_quantity
+            created_name = self._username or 'admin'
+            before = [
+                {
+                    'product_id': int(item['product_id']),
+                    'product_name': item['product_name'],
+                    'quantity': float(item['quantity'] or 0),
+                    'unit_cost': float(item['unit_cost'] or 0),
+                }
+                for item in old_items
+            ]
+            after = []
+            total_cost = 0.0
+            movements = []
+            for item in cleaned:
+                pid = item['product_id']
+                qty = item['quantity']
+                prod = db.execute(
+                    "SELECT id, name, sku, unit, stock, cost_price, price, allow_decimal_qty "
+                    "FROM products WHERE id=? AND is_active=1",
+                    (pid,),
+                ).fetchone()
+                if not prod:
+                    db.rollback()
+                    return {'error': f'Product id {pid} not found.', 'status': 404}
+                from desktop.utils.quantities import QuantityError, parse_quantity
+                try:
+                    qty = parse_quantity(
+                        qty, prod['unit'],
+                        decimal_qty=prod['allow_decimal_qty'] if 'allow_decimal_qty' in prod.keys() else None,
+                    )
+                except QuantityError as exc:
+                    db.rollback()
+                    message = str(exc)
+                    if 'whole units' in message:
+                        message = f"'{prod['name']}' is sold in whole units."
+                    return {'error': message, 'status': 400}
+                old = old_by_id.get(pid)
+                old_qty = round(float(old['quantity'] or 0), 4) if old else 0.0
+                old_cost = round(float(old['unit_cost'] or 0), 4) if old else round(float(prod['cost_price'] or 0), 4)
+                delta = round(qty - old_qty, 4)
+                partial_cost = False
+                stock = round(float(prod['stock'] or 0), 4)
+                unit_cost = old_cost
+                if delta > 0:
+                    if stock + 1e-9 < delta:
+                        db.rollback()
+                        return {
+                            'error': (
+                                f"Insufficient stock for '{prod['name']}': "
+                                f"additional {delta}, available {stock}"
+                            ),
+                            'status': 400,
+                        }
+                    layer = consume_available_cost(
+                        db, pid, delta,
+                        reference=f"CONSUMPTION:{int(consumption_id)}:{pid}:REV:{now}",
+                    )
+                    if layer.get('error'):
+                        db.rollback()
+                        return {'error': layer['error'], 'status': 400}
+                    extra = round(float(layer.get('cogs') or 0), 4)
+                    covered = float(layer.get('covered') or 0)
+                    if covered <= 0:
+                        unit_cost = old_cost
+                    elif float(layer.get('uncosted') or 0) > 0.0001:
+                        partial_cost = True
+                        unit_cost = round(extra / covered, 4)
+                    else:
+                        unit_cost = round(((old_qty * old_cost) + extra) / qty, 4)
+                elif delta < 0:
+                    restored = restore_reference_quantity(
+                        db, f"CONSUMPTION:{int(consumption_id)}:{pid}", abs(delta),
+                    )
+                    if restored.get('error'):
+                        db.rollback()
+                        return {'error': restored['error'], 'status': 409}
+                    if not restored.get('skipped') and float(restored.get('restored') or 0) + 1e-9 < abs(delta):
+                        db.rollback()
+                        return {'error': 'The reduced quantity could not be restored.', 'status': 409}
+                if abs(delta) > 1e-9:
+                    new_stock = round(stock - delta, 4)
+                    changed = db.execute(
+                        "UPDATE products SET stock=?, updated_at=? "
+                        "WHERE id=? AND ROUND(COALESCE(stock,0),4)=?",
+                        (new_stock, now, pid, stock),
+                    )
+                    if changed.rowcount != 1:
+                        db.rollback()
+                        return {'error': 'Stock changed before the correction could be saved.', 'status': 409}
+                    movements.append((prod, stock, -delta, new_stock))
+                if partial_cost:
+                    line_total = round((old_qty * old_cost) + extra, 2)
+                else:
+                    line_total = round(qty * float(unit_cost or 0), 2)
+                total_cost += line_total
+                selling = round(float(prod['price'] or 0), 4)
+                stored_before = None
+                if old is not None and 'stock_before' in old.keys() and old['stock_before'] is not None:
+                    stored_before = round(float(old['stock_before']), 4)
+                elif old is not None:
+                    first_move = db.execute(
+                        "SELECT qty_before FROM stock_movements "
+                        "WHERE reference=? AND product_id=? AND movement_type='INTERNAL_USE' "
+                        "ORDER BY id LIMIT 1",
+                        (cons['reference_no'], pid),
+                    ).fetchone()
+                    if first_move and first_move['qty_before'] is not None:
+                        stored_before = round(float(first_move['qty_before']), 4)
+                if old is None:
+                    stock_before = stock
+                    stock_after = round(stock - qty, 4)
+                elif stored_before is None:
+                    stock_before = None
+                    stock_after = None
+                else:
+                    stock_before = stored_before
+                    stock_after = round(stored_before - qty, 4)
+                kept_unit = ''
+                if old is not None and 'unit' in old.keys() and old['unit']:
+                    kept_unit = old['unit']
+                after.append({
+                    'product_id': pid,
+                    'product_name': prod['name'],
+                    'sku': prod['sku'] or '',
+                    'unit': kept_unit or prod['unit'] or 'pcs',
+                    'quantity': qty,
+                    'unit_cost': unit_cost,
+                    'total_cost': line_total,
+                    'selling_price': selling,
+                    'retail_opportunity': round(qty * selling, 2),
+                    'foregone_profit': round(qty * selling - line_total, 2),
+                    'stock_before': stock_before,
+                    'stock_after': stock_after,
+                })
+            removed = [pid for pid in old_by_id if pid not in seen]
+            for pid in removed:
+                old = old_by_id[pid]
+                qty = round(float(old['quantity'] or 0), 4)
+                prod = db.execute(
+                    "SELECT id, name, stock FROM products WHERE id=?", (pid,)
+                ).fetchone()
+                if not prod:
+                    db.rollback()
+                    return {'error': 'A removed product no longer exists.', 'status': 409}
+                restored = restore_reference_quantity(
+                    db, f"CONSUMPTION:{int(consumption_id)}:{pid}", qty,
+                )
+                if restored.get('error'):
+                    db.rollback()
+                    return {'error': restored['error'], 'status': 409}
+                stock = round(float(prod['stock'] or 0), 4)
+                new_stock = round(stock + qty, 4)
+                changed = db.execute(
+                    "UPDATE products SET stock=?, updated_at=? "
+                    "WHERE id=? AND ROUND(COALESCE(stock,0),4)=?",
+                    (new_stock, now, pid, stock),
+                )
+                if changed.rowcount != 1:
+                    db.rollback()
+                    return {'error': 'Stock changed before the correction could be saved.', 'status': 409}
+                movements.append((prod, stock, qty, new_stock))
+            db.execute(
+                "DELETE FROM stock_consumption_items WHERE consumption_id=?",
+                (int(consumption_id),),
+            )
+            for line in after:
+                db.execute(
+                    "INSERT INTO stock_consumption_items "
+                    "(consumption_id, product_id, product_name, quantity, unit_cost, total_cost,"
+                    " selling_price, retail_opportunity, foregone_profit, unit, stock_before, stock_after) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (int(consumption_id), line['product_id'], line['product_name'], line['quantity'],
+                     line['unit_cost'], line['total_cost'], line['selling_price'],
+                     line['retail_opportunity'], line['foregone_profit'],
+                     line.get('unit') or 'pcs', line.get('stock_before'), line.get('stock_after')),
+                )
+            header_reason = (data.get('reason') or cons['reason'] or '').strip()
+            if not header_reason:
+                db.rollback()
+                return {'error': 'Reason is required.', 'status': 400}
+            notes = cons['notes'] if 'notes' not in data else (data.get('notes') or '').strip()
+            taken_by = cons['taken_by'] if 'taken_by' not in data else (data.get('taken_by') or '').strip()
+            dept_id = cons['department_id'] if data.get('department_id') in (None, '') else int(data.get('department_id'))
+            dept = db.execute(
+                "SELECT name FROM departments WHERE id=? AND active=1", (dept_id,)
+            ).fetchone()
+            if not dept:
+                db.rollback()
+                return {'error': 'Invalid department.', 'status': 400}
+            cons_date = (data.get('date') or cons['date'] or '').strip()
+            db.execute(
+                "UPDATE stock_consumptions SET reason=?, notes=?, taken_by=?, department_id=?,"
+                " date=?, total_cost=? WHERE id=?",
+                (header_reason, notes, taken_by, dept_id, cons_date, round(total_cost, 2), int(consumption_id)),
+            )
+            db.execute(
+                "INSERT INTO stock_consumption_revisions "
+                "(consumption_id, reason, before_json, after_json, edited_by, edited_by_name, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (int(consumption_id), edit_reason, json.dumps(before), json.dumps(after),
+                 self._user_id, created_name, now),
+            )
+            for prod, old_stock, qty_change, new_stock in movements:
+                kind = 'INTERNAL_USE' if qty_change < 0 else 'INTERNAL_USE_EDIT'
+                db.execute(
+                    "INSERT INTO stock_movements "
+                    "(product_id,product_name,movement_type,qty_before,qty_change,"
+                    "qty_after,reference,reason,user_id,username,device_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (prod['id'], prod['name'], kind, old_stock, qty_change, new_stock,
+                     cons['reference_no'],
+                     f"Correction: {edit_reason} | Device: {device}",
+                     self._user_id, created_name, device),
+                )
+            result = {
+                'success': True,
+                'id': int(consumption_id),
+                'reference_no': cons['reference_no'],
+                'total_cost': round(total_cost, 2),
+            }
+            if receipt and receipt.get('new'):
+                _save_request_receipt(db, token, 'edit_consumption', receipt['hash'], result)
+            db.commit()
+            _audit(
+                self._user_id, created_name, 'EDIT_CONSUMPTION', 'consumption',
+                f"ref={cons['reference_no']} reason={edit_reason} device={device}",
+            )
+            return result
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('edit_consumption failed')
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
     def void_consumption(self, consumption_id: int, reason: str) -> dict:
         """Soft-void a consumption and restore stock. Admin / superadmin."""
         reason = (reason or '').strip()
         if not reason:
             return {'error': 'Void reason is required.'}
-        if self._role not in ('admin', 'superadmin'):
+        if (self._role or '').lower() not in ('admin', 'superadmin'):
             _audit(self._user_id, self._username, 'VOID_CONSUMPTION_DENIED',
                    'consumption', f"id={consumption_id} role={self._role}")
-            return {'error': 'Insufficient permissions to void consumptions.'}
+            return {'error': 'Insufficient permissions to void consumptions.', 'status': 403}
 
         db = _db()
         device = self._device_name()
@@ -4763,6 +11275,8 @@ class APIClient:
                 (consumption_id,)
             ).fetchall()
 
+            from desktop.utils.stock_layers import restore_reference_layers
+            restore_reference_layers(db, f"CONSUMPTION:{consumption_id}:")
             audit_lines = []
             for item in items:
                 pid = item['product_id']
@@ -4829,6 +11343,135 @@ class APIClient:
         finally:
             db.close()
 
+    def unvoid_consumption(self, consumption_id: int, reason: str) -> dict:
+        """Restore one voided internal-use receipt. Super Admin session only."""
+        reason = (reason or '').strip()
+        if (self._role or '').lower() != 'superadmin':
+            _audit(self._user_id, self._username, 'UNVOID_CONSUMPTION_DENIED',
+                   'consumption', f"id={consumption_id} role={self._role}")
+            return {'error': 'Only a signed-in Super Admin can restore a receipt.', 'status': 403}
+        if not reason:
+            return {'error': 'Enter a reason for restoring this receipt.', 'status': 400}
+        db = _db()
+        now = datetime.now().isoformat()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            cons = db.execute(
+                "SELECT * FROM stock_consumptions WHERE id=?", (int(consumption_id),)
+            ).fetchone()
+            if not cons:
+                db.rollback()
+                return {'error': 'Consumption not found.', 'status': 404}
+            if int(cons['voided'] or 0) != 1:
+                db.rollback()
+                return {'success': True, 'duplicate': True, 'status': 'active'}
+            items = db.execute(
+                "SELECT product_id, quantity FROM stock_consumption_items WHERE consumption_id=?",
+                (int(consumption_id),),
+            ).fetchall()
+            changes = []
+            for item in items:
+                pid = item['product_id']
+                qty = round(float(item['quantity'] or 0), 4)
+                if not pid or qty <= 0:
+                    continue
+                prod = db.execute(
+                    "SELECT name, COALESCE(stock,0) AS stock FROM products WHERE id=?",
+                    (int(pid),),
+                ).fetchone()
+                if not prod:
+                    db.rollback()
+                    return {'error': 'A product on this receipt no longer exists.', 'status': 409}
+                old_stock = round(float(prod['stock'] or 0), 4)
+                if old_stock + 1e-9 < qty:
+                    db.rollback()
+                    return {
+                        'error': (
+                            f"Not enough {prod['name']} on hand ({old_stock:g}) to restore "
+                            f"this consumption ({qty:g})."
+                        ),
+                        'status': 409,
+                    }
+                new_stock = round(old_stock - qty, 4)
+                changed = db.execute(
+                    "UPDATE products SET stock=?, updated_at=? "
+                    "WHERE id=? AND ROUND(COALESCE(stock,0),4)>=?",
+                    (new_stock, now, int(pid), qty),
+                )
+                if changed.rowcount != 1:
+                    db.rollback()
+                    return {'error': 'Stock changed before the receipt could be restored.', 'status': 409}
+                db.execute(
+                    "INSERT INTO stock_movements "
+                    "(product_id,product_name,movement_type,qty_before,qty_change,"
+                    "qty_after,reference,reason,user_id,username,device_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (int(pid), prod['name'], 'INTERNAL_USE_UNVOID',
+                     old_stock, -qty, new_stock, cons['reference_no'],
+                     f"Restore voided consumption: {reason}",
+                     self._user_id, self._username or 'superadmin', self._device_name()),
+                )
+                changes.append(f"{prod['name']} {old_stock}->{new_stock}")
+            self._reapply_reference_layers(db, f"CONSUMPTION:{int(consumption_id)}:")
+            db.execute(
+                "UPDATE stock_consumptions SET voided=0 WHERE id=? AND voided=1",
+                (int(consumption_id),),
+            )
+            db.commit()
+            _audit(
+                self._user_id, self._username, 'UNVOID_CONSUMPTION', 'consumption',
+                f"ref={cons['reference_no']} reason={reason} "
+                f"before=voided after=active stock={'; '.join(changes)} "
+                f"original_void_reason={cons['void_reason'] or ''}",
+            )
+            return {'success': True, 'status': 'active', 'reference': cons['reference_no']}
+        except ValueError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': str(exc), 'status': 409}
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('unvoid_consumption failed')
+            return {'error': str(exc), 'status': 500}
+        finally:
+            db.close()
+
+    def _reapply_reference_layers(self, db, prefix: str) -> None:
+        try:
+            uses = db.execute(
+                "SELECT id, layer_id, quantity FROM cost_layer_uses "
+                "WHERE reference LIKE ? AND reversed=1",
+                (prefix + '%',),
+            ).fetchall()
+        except Exception:
+            return
+        for use in uses:
+            layer = db.execute(
+                "SELECT remaining_qty FROM cost_layers WHERE id=?", (use['layer_id'],)
+            ).fetchone()
+            if not layer or float(layer['remaining_qty'] or 0) + 1e-9 < float(use['quantity'] or 0):
+                raise ValueError(
+                    'A later stock movement used the quantity this void returned. '
+                    'The receipt was not restored.'
+                )
+        for use in uses:
+            changed = db.execute(
+                "UPDATE cost_layers SET remaining_qty=remaining_qty-? "
+                "WHERE id=? AND remaining_qty>=?",
+                (float(use['quantity'] or 0), use['layer_id'], float(use['quantity'] or 0)),
+            )
+            if changed.rowcount != 1:
+                raise ValueError(
+                    'A later stock movement used the quantity this void returned. '
+                    'The receipt was not restored.'
+                )
+            db.execute("UPDATE cost_layer_uses SET reversed=0 WHERE id=?", (use['id'],))
+
     def get_consumption(self, consumption_id: int) -> dict:
         db = _db()
         try:
@@ -4841,15 +11484,78 @@ class APIClient:
             if not cons:
                 return {}
             cons['items'] = _rows(db.execute(
-                "SELECT * FROM stock_consumption_items WHERE consumption_id=? ORDER BY id",
+                "SELECT sci.id, sci.consumption_id, sci.product_id, sci.product_name, "
+                "sci.quantity, sci.unit_cost, sci.total_cost, sci.selling_price, "
+                "sci.stock_before, sci.stock_after, p.sku, p.barcode, "
+                "COALESCE(NULLIF(sci.unit, ''), p.unit, 'pcs') AS unit "
+                "FROM stock_consumption_items sci "
+                "LEFT JOIN products p ON p.id = sci.product_id "
+                "WHERE sci.consumption_id=? ORDER BY sci.id",
                 (consumption_id,)
             ))
-            return cons
+            first_before = {}
+            for move in db.execute(
+                "SELECT product_id, qty_before FROM stock_movements "
+                "WHERE reference=? AND movement_type='INTERNAL_USE' ORDER BY id",
+                (cons.get('reference_no'),),
+            ).fetchall():
+                try:
+                    pid = int(move['product_id'] or 0)
+                except (TypeError, ValueError):
+                    continue
+                if pid and pid not in first_before and move['qty_before'] is not None:
+                    first_before[pid] = float(move['qty_before'])
+            for item in cons['items']:
+                if item.get('stock_before') is None:
+                    try:
+                        pid = int(item.get('product_id') or 0)
+                    except (TypeError, ValueError):
+                        pid = 0
+                    if pid in first_before:
+                        item['stock_before'] = first_before[pid]
+                        item['stock_after'] = round(first_before[pid] - float(item.get('quantity') or 0), 4)
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            cons['revisions'] = _rows(db.execute(
+                "SELECT id, reason, before_json, after_json, edited_by_name, created_at "
+                "FROM stock_consumption_revisions WHERE consumption_id=? ORDER BY id",
+                (consumption_id,),
+            )) if 'stock_consumption_revisions' in tables else []
+            cons['void_requested'] = int(consumption_id) in self._pending_consumption_void_ids(db)
+            shop = db.execute(
+                "SELECT value FROM system_settings WHERE key='shop_name'"
+            ).fetchone()
+            cons['shop_name'] = str(shop[0]).strip() if shop and shop[0] else ''
+            return self._hide_consumption_cost(cons)
         finally:
             db.close()
 
+    def _pending_consumption_void_ids(self, db) -> set:
+        try:
+            open_rows = db.execute(
+                "SELECT meta_json FROM cc_approvals "
+                "WHERE type='consumption_void' AND status IN ('pending','escalated','executing')"
+            ).fetchall()
+        except Exception:
+            return set()
+        found = set()
+        for open_row in open_rows:
+            try:
+                meta = json.loads(open_row['meta_json'] or '{}')
+            except (TypeError, json.JSONDecodeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                continue
+            try:
+                found.add(int(meta.get('consumption_id') or 0))
+            except (TypeError, ValueError):
+                continue
+        found.discard(0)
+        return found
+
     def get_consumptions(self, start=None, end=None, department_id=None,
-                         include_voided=True, limit=500) -> list:
+                         reason=None, include_voided=True, limit=500) -> list:
         start = start or str(date.today())
         end = end or str(date.today())
         db = _db()
@@ -4866,11 +11572,24 @@ class APIClient:
             if department_id:
                 sql += " AND sc.department_id=?"
                 params.append(department_id)
+            if reason:
+                sql += " AND (sc.reason=? OR sc.reason LIKE ?)"
+                params.append(reason)
+                params.append(str(reason) + ':%')
             if not include_voided:
                 sql += " AND COALESCE(sc.voided,0)=0"
             sql += " ORDER BY sc.date DESC, sc.id DESC LIMIT ?"
             params.append(int(limit))
-            return _rows(db.execute(sql, params))
+            rows = _rows(db.execute(sql, params))
+            pending = self._pending_consumption_void_ids(db)
+            from desktop.utils.accounting_hooks import consumption_books_label
+            for row in rows:
+                try:
+                    row['void_requested'] = int(row.get('id') or 0) in pending
+                except (TypeError, ValueError):
+                    row['void_requested'] = False
+                row['ledger_account'] = consumption_books_label(row.get('reason') or '')
+            return [self._hide_consumption_cost(row) for row in rows]
         finally:
             db.close()
 
@@ -4910,39 +11629,56 @@ class APIClient:
             sql += " ORDER BY sc.date DESC, sc.reference_no, sci.id"
 
             rows = _rows(db.execute(sql, params))
+            from desktop.utils.accounting_hooks import consumption_books_label
+            for row in rows:
+                row['ledger_account'] = consumption_books_label(row.get('reason') or '')
             total_qty = sum(float(r.get('quantity') or 0) for r in rows)
             total_cost = sum(float(r.get('total_cost') or 0) for r in rows)
             # Distinct consumptions / products
             cons_ids = {r['consumption_id'] for r in rows}
-            return {
+            voided = db.execute(
+                "SELECT COUNT(*) FROM stock_consumptions "
+                "WHERE date(date) BETWEEN ? AND ? AND COALESCE(voided,0)=1",
+                (start, end),
+            ).fetchone()[0]
+            payload = {
                 'rows': rows,
                 'totals': {
                     'line_count': len(rows),
                     'consumption_count': len(cons_ids),
                     'total_qty': round(total_qty, 4),
                     'total_cost': round(total_cost, 2),
+                    'voided_count': int(voided or 0),
                 },
             }
+            if not self._can_see_consumption_cost():
+                for row in payload['rows']:
+                    row.pop('unit_cost', None)
+                    row.pop('total_cost', None)
+                payload['totals'].pop('total_cost', None)
+            return payload
         finally:
             db.close()
 
-    def get_consumption_today_summary(self) -> dict:
+    def get_consumption_today_summary(self, start=None, end=None) -> dict:
         today = str(date.today())
+        range_start = str(start or today)[:10]
+        range_end = str(end or range_start)[:10]
         db = _db()
         try:
             hdr = _row(db.execute("""
                 SELECT COUNT(*) as consumption_count,
                        COALESCE(SUM(total_cost),0) as total_cost
                 FROM stock_consumptions
-                WHERE date(date)=? AND COALESCE(voided,0)=0
-            """, (today,)))
+                WHERE date(date) BETWEEN ? AND ? AND COALESCE(voided,0)=0
+            """, (range_start, range_end)))
             items = _row(db.execute("""
                 SELECT COALESCE(SUM(sci.quantity),0) as item_qty,
                        COUNT(sci.id) as line_count
                 FROM stock_consumption_items sci
                 JOIN stock_consumptions sc ON sc.id = sci.consumption_id
-                WHERE date(sc.date)=? AND COALESCE(sc.voided,0)=0
-            """, (today,)))
+                WHERE date(sc.date) BETWEEN ? AND ? AND COALESCE(sc.voided,0)=0
+            """, (range_start, range_end)))
             return {
                 'consumption_count': int((hdr or {}).get('consumption_count') or 0),
                 'total_cost': float((hdr or {}).get('total_cost') or 0),
@@ -4956,8 +11692,23 @@ class APIClient:
 
     def _acc_perm(self, action: str) -> bool:
         """Granular accounting permissions by role."""
-        from desktop.utils.security import has_permission
-        return has_permission({'role': self._role}, action)
+        from desktop.utils.security import client_actor, has_permission
+        return has_permission(client_actor(self), action)
+
+    def _repair_sale_journals(self, db) -> dict:
+        if not self._acc_perm('accounting.create_journal'):
+            return {'posted': 0, 'failed': 0, 'skipped': True}
+        from desktop.utils.accounting_hooks import post_missing_sale_journals
+        try:
+            result = post_missing_sale_journals(
+                db, user_id=self._user_id, username=self._username or '',
+            )
+        except Exception as exc:
+            logger.error('sale journal repair: %s', exc, exc_info=True)
+            return {'posted': 0, 'failed': 0, 'error': str(exc)}
+        if result.get('posted'):
+            db.commit()
+        return result
 
     def accounting_dashboard(self) -> dict:
         if not self._acc_perm('accounting.view'):
@@ -4965,7 +11716,11 @@ class APIClient:
         db = _db()
         try:
             from desktop.utils.accounting_engine import dashboard_kpis
-            return dashboard_kpis(db)
+            repair = self._repair_sale_journals(db)
+            kpis = dashboard_kpis(db)
+            kpis['sale_journals_posted'] = int(repair.get('posted') or 0)
+            kpis['sale_journals_failed'] = int(repair.get('failed') or 0)
+            return kpis
         finally:
             db.close()
 
@@ -5017,6 +11772,7 @@ class APIClient:
         db = _db()
         try:
             from desktop.utils.accounting_engine import list_journals
+            self._repair_sale_journals(db)
             return list_journals(db, start=start, end=end,
                                  source_module=source_module)
         finally:
@@ -5035,6 +11791,22 @@ class APIClient:
     def accounting_post_manual(self, data: dict) -> dict:
         if not self._acc_perm('accounting.create_journal'):
             return {'error': 'Insufficient permissions to create journals'}
+        data = dict(data or {})
+        from desktop.utils.shop_time import shop_today
+        day = str(data.get('entry_date') or shop_today().isoformat())[:10]
+        if day < shop_today().isoformat():
+            note = str(data.get('backdate_reason') or '').strip()
+            if len(note) < 3 or note == 'Other':
+                return {
+                    'error': 'Choose a reason for this past journal date. If you choose Other, write what happened.',
+                    'status': 400,
+                }
+            if note not in str(data.get('description') or ''):
+                data['description'] = f"{data.get('description') or 'Manual journal'} — {note}"
+        held = self._maybe_hold_backdate('journal', day, data)
+        if held:
+            return held
+        data['entry_date'] = day
         db = _db()
         try:
             from desktop.utils.accounting_engine import post_journal
@@ -5104,7 +11876,24 @@ class APIClient:
         db = _db()
         try:
             from desktop.utils.accounting_engine import profit_and_loss
-            return profit_and_loss(db, start=start, end=end)
+            self._repair_sale_journals(db)
+            report = profit_and_loss(db, start=start, end=end)
+            try:
+                from desktop.utils.financials import compute_financials
+                figures = compute_financials(
+                    db, report.get('start') or start, report.get('end') or end,
+                )
+                report['register_sales'] = figures['total_sales']
+                report['register_cogs'] = figures['cogs']
+                report['register_gross'] = figures['gross_profit']
+                report['register_uncosted_sales'] = figures['uncosted_sales']
+                report['register_uncosted_lines'] = figures['uncosted_lines']
+                report['register_uncosted_units'] = figures.get('uncosted_units', 0)
+                report['register_uncosted_products'] = figures.get('uncosted_products', 0)
+                report['register_note'] = figures.get('profit_note') or ''
+            except Exception:
+                logger.exception('register profit snapshot failed')
+            return report
         finally:
             db.close()
 
@@ -5149,28 +11938,131 @@ class APIClient:
             db.close()
 
     def accounting_expenses(self, start=None, end=None) -> list:
-        if not self._acc_perm('accounting.view'):
+        see_all = self._acc_perm('accounting.view')
+        own_only = not see_all and self._acc_perm('accounting.create_expenses')
+        if not see_all and not own_only:
             return []
         db = _db()
         try:
             from desktop.utils.accounting_engine import list_expenses
-            return list_expenses(db, start, end)
+            rows = list_expenses(db, start, end)
+            if own_only:
+                uid = int(self._user_id or 0)
+                rows = [row for row in rows if int(row.get('created_by') or 0) == uid]
+            return rows
         finally:
             db.close()
 
     def accounting_create_expense(self, data: dict) -> dict:
-        if not self._acc_perm('accounting.approve_expenses'):
+        if not (
+            self._acc_perm('accounting.create_expenses')
+            or self._acc_perm('accounting.approve_expenses')
+        ):
             return {'error': 'Insufficient permissions to record expenses'}
+        data = dict(data or {})
+        if not getattr(self, '_replaying_dated', False):
+            data.pop('_requester_id', None)
+            data.pop('_requester_name', None)
+        from desktop.utils.shop_time import shop_today
+        exp_day = (str(data.get('expense_date') or shop_today().isoformat()))[:10]
+        held = self._maybe_hold_backdate('expense', exp_day, data)
+        if held:
+            return held
+        data['expense_date'] = exp_day
         db = _db()
         try:
             from desktop.utils.accounting_engine import create_expense
-            r = create_expense(db, data, user_id=self._user_id,
-                               username=self._username or '')
+            token = str(data.get('client_token') or '').strip()
+            cols = {row[1] for row in db.execute("PRAGMA table_info(expense_entries)").fetchall()}
+            if cols and 'client_token' not in cols:
+                db.execute("ALTER TABLE expense_entries ADD COLUMN client_token TEXT")
+                cols.add('client_token')
+            if token and 'client_token' in cols:
+                prior = db.execute(
+                    "SELECT id, expense_number FROM expense_entries WHERE client_token=?",
+                    (token,),
+                ).fetchone()
+                if prior:
+                    return {
+                        'success': True, 'duplicate': True,
+                        'id': prior['id'], 'expense_number': prior['expense_number'],
+                    }
+            user_id = data.get('_requester_id') if getattr(self, '_replaying_dated', False) else self._user_id
+            username = data.get('_requester_name') if getattr(self, '_replaying_dated', False) else (self._username or '')
+            r = create_expense(db, data, user_id=user_id, username=username or '')
+            if r.get('error'):
+                db.rollback()
+                return r
+            if token and r.get('id'):
+                db.execute(
+                    "UPDATE expense_entries SET client_token=? WHERE id=?",
+                    (token, r['id']),
+                )
+            if getattr(self, '_replaying_dated', False) and r.get('id'):
+                db.execute(
+                    "UPDATE expense_entries SET approved_by=?, approved_by_name=? WHERE id=?",
+                    (self._user_id, self._username or '', r['id']),
+                )
             db.commit()
             return r
         except Exception as e:
             db.rollback()
             return {'error': str(e)}
+        finally:
+            db.close()
+
+    def accounting_reverse_expense(self, expense_id: int, reason: str) -> dict:
+        if not self._acc_perm('accounting.approve_expenses'):
+            return {'error': 'Insufficient permissions to reverse expenses'}
+        db = _db()
+        try:
+            from desktop.utils.accounting_engine import reverse_expense
+            r = reverse_expense(
+                db, int(expense_id), reason,
+                user_id=self._user_id, username=self._username or '',
+            )
+            if r.get('error'):
+                db.rollback()
+                return r
+            db.commit()
+            return r
+        except Exception as e:
+            db.rollback()
+            return {'error': str(e)}
+        finally:
+            db.close()
+
+    def accounting_cash_position(self) -> dict:
+        db = _db()
+        try:
+            from desktop.utils.accounting_engine import cash_position
+            return cash_position(db)
+        finally:
+            db.close()
+
+    def accounting_save_expense_category(self, name: str) -> dict:
+        if not (
+            self._acc_perm('accounting.create_expenses')
+            or self._acc_perm('accounting.approve_expenses')
+        ):
+            return {'error': 'Insufficient permissions to record expense categories'}
+        db = _db()
+        try:
+            from desktop.utils.accounting_engine import save_expense_category
+            r = save_expense_category(db, name)
+            db.commit()
+            return r
+        except Exception as e:
+            db.rollback()
+            return {'error': str(e)}
+        finally:
+            db.close()
+
+    def accounting_expense_categories(self) -> list:
+        db = _db()
+        try:
+            from desktop.utils.accounting_engine import list_expense_categories
+            return list_expense_categories(db)
         finally:
             db.close()
 
@@ -5213,6 +12105,22 @@ class APIClient:
     def accounting_create_transfer(self, data: dict) -> dict:
         if not self._acc_perm('accounting.create_journal'):
             return {'error': 'Insufficient permissions'}
+        data = dict(data or {})
+        from desktop.utils.shop_time import shop_today
+        day = str(data.get('transfer_date') or shop_today().isoformat())[:10]
+        if day < shop_today().isoformat():
+            note = str(data.get('backdate_reason') or '').strip()
+            if len(note) < 3 or note == 'Other':
+                return {
+                    'error': 'Choose a reason for this past transfer date. If you choose Other, write what happened.',
+                    'status': 400,
+                }
+            if note not in str(data.get('description') or ''):
+                data['description'] = f"{data.get('description') or 'Cash transfer'} — {note}"
+        held = self._maybe_hold_backdate('cash_transfer', day, data)
+        if held:
+            return held
+        data['transfer_date'] = day
         db = _db()
         try:
             from desktop.utils.accounting_engine import create_transfer
@@ -5268,3 +12176,91 @@ class APIClient:
             return True
         except Exception:
             return False
+
+
+_SHOP_LICENCE_WRITES = (
+    'update_settings',
+    'update_category_visuals',
+    'create_user',
+    'update_user',
+    'delete_user',
+    'create_category',
+    'update_category',
+    'delete_category',
+    'create_product',
+    'save_product_image',
+    'save_product_image_bytes',
+    'update_product',
+    'delete_product',
+    'adjust_stock',
+    'create_supplier',
+    'update_supplier',
+    'receive_stock',
+    'receive_delivery',
+    'record_supplier_payment',
+    'backdate_stock_receipt',
+    'update_stock_receipt_header',
+    'record_stocktake_count',
+    'apply_stocktake',
+    'start_stocktake',
+    'request_stock_adjustment',
+    'review_stock_adjustment',
+    'reverse_stock_receipt',
+    'correct_stock_receipt_line',
+    'return_receipt_line',
+    'request_delivery_action',
+    'review_delivery_request',
+    'clear_product_image',
+    'create_backdate_request',
+    'update_backdate_request',
+    'submit_backdate_request',
+    'withdraw_backdate_request',
+    'return_backdate_request',
+    'reject_backdate_request',
+    'approve_backdate_request',
+    'request_sale_void',
+    'request_consumption_void',
+    'execute_approval',
+    'create_sale',
+    'return_sale',
+    'edit_sale',
+    'void_sale',
+    'unvoid_sale',
+    'create_note',
+    'update_note',
+    'delete_note',
+    'create_customer',
+    'update_customer',
+    'create_debt_invoice',
+    'record_debt_payment',
+    'collect_customer_payment',
+    'reverse_debt_collection',
+    'reverse_debt_payment',
+    'reallocate_debt_payment',
+    'cancel_sale_resolve_debt',
+    'write_off_debt',
+    'cancel_invoice',
+    'delete_debt_invoice',
+    'save_department',
+    'create_consumption',
+    'edit_consumption',
+    'void_consumption',
+    'unvoid_consumption',
+    'accounting_save_account',
+    'accounting_delete_account',
+    'accounting_post_manual',
+    'accounting_reverse',
+    'accounting_create_expense',
+    'accounting_reverse_expense',
+    'accounting_save_expense_category',
+    'accounting_update_expense',
+    'accounting_delete_expense',
+    'accounting_create_transfer',
+    'accounting_close_period',
+)
+for _shop_write_name in _SHOP_LICENCE_WRITES:
+    _shop_write = getattr(APIClient, _shop_write_name, None)
+    if _shop_write is None:
+        raise AttributeError(f'APIClient is missing protected write {_shop_write_name}')
+    setattr(APIClient, _shop_write_name, _requires_shop_licence(_shop_write))
+del _shop_write_name, _shop_write

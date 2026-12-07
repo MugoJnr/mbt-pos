@@ -33,6 +33,16 @@ WIRED_SETTINGS_MATRIX = {
     'receipt_footer': ['desktop/tabs/sales_tab.py'],
     'auto_print': ['desktop/tabs/sales_tab.py'],
     'printer_port': ['printing/printer_engine.py'],
+    'printer_name': ['printing/sale_documents.py'],
+    'printer_connection': ['printing/sale_documents.py'],
+    'printer_host': ['printing/sale_documents.py'],
+    'paper_size': ['printing/sale_documents.py'],
+    'document_policy': ['printing/sale_documents.py'],
+    'print_customer_copy': ['printing/sale_documents.py'],
+    'print_duplicate_copy': ['printing/sale_documents.py'],
+    'show_document_preview': ['printing/sale_documents.py'],
+    'allow_cashier_doc_override': ['printing/sale_documents.py'],
+    'allow_reprint': ['printing/sale_documents.py'],
     'mpesa_till': ['desktop/tabs/sales_tab.py'],
     'mpesa_paybill': ['desktop/tabs/sales_tab.py'],
     'mpesa_business_name': ['desktop/tabs/sales_tab.py'],
@@ -92,6 +102,8 @@ INTENTIONALLY_UNUSED = {
     'sync_interval': 'forced default 30; sync interval UI not wired',
     # STK Push deferred (V05); mode combo hidden and forced to manual.
     'mpesa_mode': 'forced manual; STK/Paybill push not implemented',
+    'daraja_gateway_url': 'saved for a future gateway; checkout does not read it',
+    'daraja_environment': 'forced sandbox; production is disabled in the till',
     # Post-finalize refund checkbox hidden; always persist 0 (P11 returns).
     'variance_allow_refund_after_finalize': (
         'forced 0; post-finalize refund deferred with P11'

@@ -16,15 +16,18 @@ import zipfile
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
-from mbt_paths import configure_sqlite_connection, get_data_dir, get_db_path
+from mbt_paths import get_db_path
 
 from backend.cloud_backup import SCHEMA_VERSION
 from backend.cloud_backup.device_manager import get_or_create_device_id
 from backend.cloud_backup.encryption import (
+    MAGIC2,
     EncryptionError,
-    decrypt_file,
-    derive_candidate_keys,
+    decrypt_bytes,
+    decrypt_bytes_v2,
+    derive_candidate_key_groups,
     ensure_identity_key_material,
+    read_v2_header,
 )
 from backend.cloud_backup.paths import load_identity, save_identity
 from backend.cloud_backup.supabase_client import SupabaseClient, SupabaseError
@@ -34,6 +37,275 @@ logger = logging.getLogger('cloud_backup.restore')
 
 class RestoreError(Exception):
     pass
+
+
+class RestoreConfirmationRequired(RestoreError):
+    """The restore is allowed only after the owner confirms it.
+
+    reason is one of: legacy_format, rollback, foreign_shop.
+    """
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def decrypt_backup_blob(blob: bytes, ident: dict, password: str = '',
+                        client=None, allow_legacy: bool = False) -> bytes:
+    """Decrypt a downloaded backup. Raises RestoreError.
+
+    v2 (random business key): the authenticated header must name this
+    business. Old format: a backup that opens only with the id-derived key
+    needs allow_legacy once this business has a random key, because such a
+    backup can be made by anyone who knows the business and user ids.
+    """
+    if blob.startswith(MAGIC2):
+        from backend.cloud_backup.backup_keys import key_for_restore
+        try:
+            hdr = read_v2_header(blob)
+        except EncryptionError as exc:
+            raise RestoreError('This backup file is damaged. Nothing was changed.') from exc
+        biz = str(ident.get('business_id') or '')
+        if biz and str(hdr.get('business_id') or '') != biz:
+            raise RestoreError(
+                'This backup belongs to a different business. Nothing was changed.')
+        key = key_for_restore(ident, client, str(hdr.get('key_id') or ''))
+        if not key:
+            raise RestoreError(
+                'The backup key for this business is not on this PC. Sign in '
+                'to MugoByte Platform as the shop owner and try again.')
+        try:
+            return decrypt_bytes_v2(blob, key)
+        except EncryptionError as exc:
+            raise RestoreError(
+                'This backup failed its security check (tampered or wrong key). '
+                'Nothing was changed.') from exc
+
+    pw_keys, acct_keys = derive_candidate_key_groups(ident, password=password)
+    last_err: Optional[Exception] = None
+    for cand in pw_keys:
+        try:
+            return decrypt_bytes(blob, cand)
+        except EncryptionError as e:
+            last_err = e
+    for cand in acct_keys:
+        try:
+            plain = decrypt_bytes(blob, cand)
+        except EncryptionError as e:
+            last_err = e
+            continue
+        if not allow_legacy:
+            from backend.cloud_backup.backup_keys import business_has_key
+            if business_has_key(ident, client):
+                raise RestoreConfirmationRequired(
+                    'This backup uses the old key format, which anyone who knows '
+                    'your business id could have made. Restore it only if you are '
+                    'sure it is your own backup.', 'legacy_format')
+        return plain
+    if not pw_keys and not acct_keys:
+        raise RestoreError('No decryption key material available for this account')
+    raise RestoreError(
+        'Decryption failed — wrong key/password for this account '
+        f'({last_err})') from last_err
+
+
+def sqlite_snapshot_ok(path: str) -> bool:
+    """True only when the file is a readable SQLite database that passes its own check."""
+    if not path or not os.path.isfile(path) or os.path.getsize(path) < 512:
+        return False
+    try:
+        conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=5)
+    except sqlite3.Error:
+        return False
+    try:
+        row = conn.execute('PRAGMA integrity_check').fetchone()
+        if not row or str(row[0]).lower() != 'ok':
+            return False
+        conn.execute('SELECT count(*) FROM sqlite_master').fetchone()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+REQUIRED_SHOP_TABLES = ('users', 'products', 'sales', 'audit_log')
+
+
+def _ro(path: str):
+    return sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=5)
+
+
+def _tables(conn) -> set:
+    return {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+
+def _one(conn, sql, default=None):
+    try:
+        row = conn.execute(sql).fetchone()
+    except sqlite3.Error:
+        return default
+    return row[0] if row and row[0] is not None else default
+
+
+def assess_snapshot(live: str, snapshot: str) -> dict:
+    """Compare a snapshot with the shop database it would replace (MBT-027).
+
+    shop_db: the live file is an MBT shop database (has users and sales).
+    in_use: the live shop has recorded sales (not a fresh install).
+    foreign: both carry a shop_instance_id and they differ.
+    rollback_sales: live sales newer than the newest sale in the snapshot.
+    """
+    out = {'shop_db': False, 'in_use': False, 'missing_tables': [], 'foreign': False,
+           'rollback_sales': 0, 'live_shop': '', 'snapshot_shop': '',
+           'snapshot_newest': '', 'live_newest': ''}
+    if not os.path.isfile(live):
+        return out
+    try:
+        lc = _ro(live)
+    except sqlite3.Error:
+        return out
+    try:
+        lt = _tables(lc)
+        if not {'users', 'sales'} <= lt:
+            return out
+        out['shop_db'] = True
+        out['in_use'] = bool(_one(lc, 'SELECT COUNT(*) FROM sales', 0))
+        out['live_shop'] = str(_one(
+            lc, "SELECT value FROM system_settings WHERE key='shop_instance_id'", '') or '')
+        out['live_newest'] = str(_one(lc, 'SELECT MAX(created_at) FROM sales', '') or '')
+        sc = _ro(snapshot)
+        try:
+            st = _tables(sc)
+            out['missing_tables'] = [t for t in REQUIRED_SHOP_TABLES if t not in st]
+            out['snapshot_shop'] = str(_one(
+                sc, "SELECT value FROM system_settings WHERE key='shop_instance_id'", '') or '')
+            out['snapshot_newest'] = str(_one(sc, 'SELECT MAX(created_at) FROM sales', '') or '')
+        finally:
+            sc.close()
+        out['foreign'] = bool(out['live_shop'] and out['snapshot_shop']
+                              and out['live_shop'] != out['snapshot_shop'])
+        if out['in_use']:
+            newest = out['snapshot_newest']
+            try:
+                out['rollback_sales'] = int(lc.execute(
+                    'SELECT COUNT(*) FROM sales WHERE created_at > ?', (newest,)
+                ).fetchone()[0]) if newest else int(_one(lc, 'SELECT COUNT(*) FROM sales', 0))
+            except sqlite3.Error:
+                out['rollback_sales'] = 0
+    finally:
+        lc.close()
+    return out
+
+
+def install_verified_snapshot(live: str, snapshot: str, *, allow_rollback: bool = False,
+                              allow_foreign_shop: bool = False) -> str:
+    """Replace the shop database with a snapshot that has already been checked.
+
+    A damaged or unreadable snapshot raises RestoreError and leaves the shop
+    file where it was. The previous shop file is copied aside before the swap.
+
+    When the live file is a shop database that is in use, the snapshot must
+    be a shop database too, and replacing it with another shop's data or
+    with an older copy (which brings back old users, passwords, prices and
+    removes later sales and audit rows) needs allow_foreign_shop /
+    allow_rollback, which the owner gives after a warning. The restore is
+    written to the restored audit log (MBT-027).
+    """
+    if not sqlite_snapshot_ok(snapshot):
+        raise RestoreError(
+            'This backup is damaged and was not restored. The shop on this computer was not changed.'
+        )
+    facts = assess_snapshot(live, snapshot)
+    if facts['shop_db'] and facts['missing_tables']:
+        raise RestoreError(
+            'This file is not an MBT POS shop database (missing: '
+            + ', '.join(facts['missing_tables']) + '). Nothing was changed.')
+    if facts['in_use'] and facts['foreign'] and not allow_foreign_shop:
+        raise RestoreConfirmationRequired(
+            'This backup is from a different shop database. Restoring it replaces '
+            'every user, sale and setting on this till with that shop\'s data.',
+            'foreign_shop')
+    if facts['in_use'] and facts['rollback_sales'] and not allow_rollback:
+        raise RestoreConfirmationRequired(
+            f"This backup is older than the shop on this till. {facts['rollback_sales']} "
+            'sale(s) recorded after it, and any later user, password, price and audit '
+            'changes, will be removed from this till (a copy of the current database is kept).',
+            'rollback')
+    live = os.path.abspath(live)
+    parent = os.path.dirname(live) or '.'
+    os.makedirs(parent, exist_ok=True)
+    incoming = live + '.incoming'
+    shutil.copy2(snapshot, incoming)
+    pre = ''
+    try:
+        if not sqlite_snapshot_ok(incoming):
+            raise RestoreError(
+                'This backup is damaged and was not restored. The shop on this computer was not changed.'
+            )
+        if os.path.isfile(live):
+            try:
+                conn = sqlite3.connect(live, timeout=5)
+                try:
+                    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                raise RestoreError(
+                    'The shop database is in use. Close it and try the restore again. Nothing was replaced.'
+                ) from exc
+            stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            pre = os.path.join(parent, f'mbt_pos.pre_restore_{stamp}.db')
+            shutil.copy2(live, pre)
+            for suffix in ('-wal', '-shm'):
+                side = live + suffix
+                if os.path.isfile(side):
+                    shutil.copy2(side, pre + suffix)
+        os.replace(incoming, live)
+        incoming = ''
+        for suffix in ('-wal', '-shm'):
+            side = live + suffix
+            if os.path.isfile(side):
+                try:
+                    os.remove(side)
+                except OSError:
+                    pass
+        if facts['shop_db']:
+            _record_restore(live, pre, facts)
+        return pre
+    except RestoreError:
+        raise
+    except Exception as exc:
+        raise RestoreError(
+            'The restore did not finish. The shop on this computer was not changed.'
+        ) from exc
+    finally:
+        if incoming and os.path.isfile(incoming):
+            try:
+                os.remove(incoming)
+            except OSError:
+                pass
+
+
+def _record_restore(live: str, pre: str, facts: dict) -> None:
+    """Write the restore into the restored audit log and re-seal its chain."""
+    details = (
+        f"Database replaced from backup. Previous copy: {os.path.basename(pre) or '-'}. "
+        f"Snapshot newest sale {facts.get('snapshot_newest') or '-'}, "
+        f"live newest sale {facts.get('live_newest') or '-'}, "
+        f"sales rolled back {facts.get('rollback_sales') or 0}, "
+        f"other shop {'yes' if facts.get('foreign') else 'no'}."
+    )
+    try:
+        conn = sqlite3.connect(live, timeout=5)
+        try:
+            from desktop.utils import audit_chain
+            audit_chain.after_restore(conn, details)
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning('restore was not written to the audit log', exc_info=True)
 
 
 def _utc_now() -> str:
@@ -129,6 +401,9 @@ class RestoreManager:
         backup_row: dict,
         password: str = '',
         replace: bool = True,
+        allow_legacy: bool = False,
+        allow_rollback: bool = False,
+        allow_foreign_shop: bool = False,
     ) -> dict:
         """
         Download → decrypt → unzip → replace live DB (with .pre_restore backup).
@@ -154,24 +429,12 @@ class RestoreManager:
 
             zip_path = os.path.join(tmp, 'backup.zip')
             self._emit('Decrypting…', 40)
-            candidates = derive_candidate_keys(ident, password=password)
-            if not candidates:
-                raise RestoreError('No decryption key material available for this account')
-            last_err: Optional[Exception] = None
-            decrypted = False
-            for cand in candidates:
-                try:
-                    decrypt_file(enc_path, zip_path, cand)
-                    decrypted = True
-                    break
-                except EncryptionError as e:
-                    last_err = e
-                    continue
-            if not decrypted:
-                raise RestoreError(
-                    'Decryption failed — wrong key/password for this account '
-                    f'({last_err})'
-                ) from last_err
+            with open(enc_path, 'rb') as f:
+                blob = f.read()
+            plain = decrypt_backup_blob(blob, ident, password=password,
+                                        client=client, allow_legacy=allow_legacy)
+            with open(zip_path, 'wb') as f:
+                f.write(plain)
 
             self._emit('Extracting database…', 60)
             extract_dir = os.path.join(tmp, 'out')
@@ -200,41 +463,11 @@ class RestoreManager:
             if not os.path.isfile(snap):
                 raise RestoreError('Backup archive missing mbt_pos.db')
 
-            # Sanity: open SQLite
-            conn = sqlite3.connect(snap)
-            try:
-                configure_sqlite_connection(conn)
-                conn.execute('SELECT count(*) FROM sqlite_master').fetchone()
-            finally:
-                conn.close()
-
             live = get_db_path()
-            data_dir = get_data_dir()
-            os.makedirs(data_dir, exist_ok=True)
-
             if replace:
                 self._emit('Replacing local database…', 80)
-                stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-                if os.path.isfile(live):
-                    pre = os.path.join(data_dir, f'mbt_pos.pre_restore_{stamp}.db')
-                    shutil.copy2(live, pre)
-                    # Also copy WAL/SHM aside if present
-                    for suffix in ('-wal', '-shm'):
-                        side = live + suffix
-                        if os.path.isfile(side):
-                            try:
-                                shutil.copy2(side, pre + suffix)
-                            except Exception:
-                                pass
-                # Remove WAL so we don't mix journals
-                for suffix in ('-wal', '-shm'):
-                    side = live + suffix
-                    if os.path.isfile(side):
-                        try:
-                            os.remove(side)
-                        except OSError:
-                            pass
-                shutil.copy2(snap, live)
+                install_verified_snapshot(live, snap, allow_rollback=allow_rollback,
+                                          allow_foreign_shop=allow_foreign_shop)
 
             try:
                 client.log_restore({
@@ -266,8 +499,12 @@ class RestoreManager:
             except Exception:
                 pass
 
-    def restore_latest(self, password: str = '') -> dict:
+    def restore_latest(self, password: str = '', allow_legacy: bool = False,
+                       allow_rollback: bool = False, allow_foreign_shop: bool = False) -> dict:
         latest = self.latest_backup()
         if not latest:
             raise RestoreError('No cloud backups found for this business')
-        return self.restore_from_meta(latest, password=password)
+        return self.restore_from_meta(latest, password=password,
+                                      allow_legacy=allow_legacy,
+                                      allow_rollback=allow_rollback,
+                                      allow_foreign_shop=allow_foreign_shop)

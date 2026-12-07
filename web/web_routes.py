@@ -9,16 +9,21 @@ Adds to the existing Flask backend:
   - Adds /api/products/<id>/adjust route
   - All routes use the same token_required from backend/app.py
 """
+import logging
 import os
 import json
-import sqlite3
-import base64
+import re
 import hashlib
 import hmac
+import sqlite3
+import base64
 import time
 import uuid
 from datetime import datetime, date, timedelta
+import backend.cloud_authz as _cloud_authz
 from flask import Blueprint, send_from_directory, jsonify, request, g, current_app, abort, redirect
+from backend.cloud.pgrest import eq_value as _pg_eq
+from backend.num_input import finite_float
 
 web = Blueprint('web', __name__)
 
@@ -37,6 +42,12 @@ _PORTAL_HOSTS = frozenset({
     'portal.mugobyte.com',
     'www.portal.mugobyte.com',
 })
+
+
+def _public_installer_url() -> str:
+    """Setup.exe on the public releases repo. Works with no token."""
+    from backend.release_repos import public_installer_url
+    return public_installer_url()
 
 
 def _request_wants_portal() -> bool:
@@ -100,7 +111,7 @@ def _spa_app_name():
 @web.route('/')
 def index():
     if _dist_ready():
-        return send_from_directory(_active_dist_dir(), 'index.html')
+        return _mark_uncached(send_from_directory(_active_dist_dir(), 'index.html'))
     # Fallback to legacy single-file SPA if React dist not built yet
     if os.path.isfile(_LEGACY):
         return send_from_directory(_TMPL_DIR, 'dashboard.legacy.html')
@@ -112,15 +123,45 @@ def index():
 
 @web.route('/assets/<path:filename>')
 def spa_assets(filename):
-    assets = os.path.join(_active_dist_dir(), 'assets')
-    if not os.path.isdir(assets):
-        abort(404)
-    return send_from_directory(assets, filename)
+    # Hashed bundles differ per app. /assets requests have no ?app=, so look
+    # in the active dist first, then the other SPA.
+    for dist in (_active_dist_dir(), _PLATFORM_DIST, _LEGACY_DIST):
+        assets = os.path.join(dist, 'assets')
+        if os.path.isfile(os.path.join(assets, filename)):
+            return _mark_hashed_asset(send_from_directory(assets, filename), filename)
+    abort(404)
 
 
 @web.route('/static/<path:filename>')
 def static_files(filename):
     return send_from_directory(os.path.join(_HERE, 'static'), filename)
+
+
+def _product_image_dir() -> str:
+    from mbt_paths import get_data_dir
+    folder = os.path.join(get_data_dir(), 'product-images')
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+@web.route('/product-images/<path:filename>')
+@web.route('/api/product-images/<path:filename>')
+def product_image_file(filename):
+    """Local product photograph. The filename is the saved basename only."""
+    from desktop.utils.product_photo import ensure_thumbnail_file, unsafe_filename
+    safe = os.path.basename(str(filename or '').replace('\\', '/'))
+    if not safe or safe != filename or unsafe_filename(safe):
+        abort(404)
+    folder = _product_image_dir()
+    path = os.path.join(folder, safe)
+    if not os.path.isfile(path) and '.thumb.' in safe:
+        ensure_thumbnail_file(folder, safe)
+    if not os.path.isfile(path):
+        abort(404)
+    response = send_from_directory(folder, safe)
+    response.headers['Cache-Control'] = 'public, max-age=86400'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @web.route('/licenses')
@@ -139,9 +180,12 @@ def spa_fallback(spa_path):
     dist_dir = _active_dist_dir()
     candidate = os.path.join(dist_dir, spa_path)
     if _dist_ready() and os.path.isfile(candidate):
-        return send_from_directory(dist_dir, spa_path)
+        response = send_from_directory(dist_dir, spa_path)
+        if spa_path.startswith('assets/'):
+            return _mark_hashed_asset(response, os.path.basename(spa_path))
+        return _mark_uncached(response)
     if _dist_ready():
-        return send_from_directory(_active_dist_dir(), 'index.html')
+        return _mark_uncached(send_from_directory(_active_dist_dir(), 'index.html'))
     abort(404)
 
 
@@ -212,7 +256,7 @@ def _platform_demo_apps(user=None):
             'category': 'Retail',
             'section': 'Point of Sale',
             'version': ver,
-            'download_url': 'https://github.com/MugoJnr/mbt-pos/releases/latest/download/MBT_POS_Setup.exe',
+            'download_url': _public_installer_url(),
         },
         {
             'id': 'pulse',
@@ -484,14 +528,14 @@ def cloud_auth_login():
     password = data.get('password') or ''
     if not email or not password:
         return jsonify({'error': 'Email and password required'}), 400
+    from backend.app import (
+        _login_blocked, _login_failed, _login_keys, _login_succeeded, _too_many_logins,
+    )
+    login_keys = _login_keys(email, scope='cloud')
+    limited, retry_after = _login_blocked(login_keys, email, scope='cloud')
+    if limited:
+        return _too_many_logins(retry_after)
     try:
-        from backend.app import _clear_login_attempts, _login_rate_limited
-        client_key = f"{request.remote_addr or 'unknown'}:{email}"
-        limited, retry_after = _login_rate_limited(client_key)
-        if limited:
-            response = jsonify({'error': 'Too many login attempts. Try again later.'})
-            response.headers['Retry-After'] = str(retry_after)
-            return response, 429
         from backend.cloud.platform_service import cloud_sign_in
         from backend.cloud_backup.paths import is_cloud_configured
         if not is_cloud_configured():
@@ -509,9 +553,27 @@ def cloud_auth_login():
                 max_age=60 * 60 * 24 * 30,
                 path='/api/cloud/auth',
             )
-        _clear_login_attempts(client_key)
+        _login_succeeded(login_keys, email, scope='cloud')
         return response
     except Exception as e:
+        from backend.cloud_backup.supabase_client import SupabaseError
+
+        msg = str(e) or ''
+        low = msg.lower()
+        status = getattr(e, 'status', 0) or 401
+        if isinstance(e, SupabaseError) and 400 <= status < 500 and status != 402:
+            _login_failed(login_keys)  # wrong credentials, not an outage
+        # Infra outages: don't blame credentials, and don't leak vendor/quota details to visitors.
+        if status == 402 or 'exceed_storage' in low or 'payment required' in low or 'restricted' in low:
+            current_app.logger.error('cloud auth login blocked by supabase: %s', msg)
+            return jsonify({
+                'error': 'Sign-in is temporarily unavailable. Please try again shortly.',
+            }), 503
+        if 'email not confirmed' in low or 'not confirmed' in low:
+            return jsonify({'error': 'Email not verified. Open Verify account and resend the link.'}), 401
+        if isinstance(e, SupabaseError) and status in (400, 401):
+            return jsonify({'error': 'Invalid email or password.'}), 401
+        current_app.logger.warning('cloud auth login failed: %s', msg)
         return jsonify({'error': 'Invalid email, password, or unverified account'}), 401
 
 
@@ -584,6 +646,157 @@ def cloud_auth_forgot():
         return jsonify({'ok': True, 'sent': False, 'message': 'If that email exists, a reset link was sent.'})
 
 
+def _recovery_test_developer() -> bool:
+    """Loopback test session for disposable QA. Dead in release builds (MBT-023)."""
+    from backend.dev_auth import test_developer_request_ok
+    if not test_developer_request_ok(request):
+        return False
+    g.current_user = {
+        'id': 'developer',
+        'username': 'developer',
+        'role': 'platform_admin',
+        'email': '',
+    }
+    g.auth_provider = 'test-developer'
+    return True
+
+
+def _recovery_denied():
+    from backend.emergency_recovery import developer_recovery_decision
+    user = getattr(g, 'current_user', None) or {}
+    decision = developer_recovery_decision(
+        str(user.get('role') or ''),
+        str(getattr(g, 'auth_provider', '') or ''),
+    )
+    if decision.get('allowed'):
+        return None
+    return jsonify({'error': decision['error']}), int(decision['status'])
+
+
+def _recovery_developer_call(body):
+    if _recovery_test_developer():
+        return body()
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        return body()
+
+    return _inner()
+
+
+@web.route('/api/cloud/mbt-pos/recovery/lookup', methods=['GET'])
+def developer_recovery_lookup():
+    """MBT POS developer search by the shop's real device identity."""
+    def _body():
+        denied = _recovery_denied()
+        if denied:
+            return denied
+        from backend.emergency_recovery import lookup_recovery_target, public_recovery_profile
+        device_id = (request.args.get('device_id') or '').strip()
+        try:
+            profile = lookup_recovery_target(device_id)
+        except PermissionError as exc:
+            return jsonify({'error': str(exc)}), 403
+        except LookupError as exc:
+            return jsonify({'error': str(exc)}), 404
+        return jsonify(public_recovery_profile(profile, developer=True))
+
+    return _recovery_developer_call(_body)
+
+
+@web.route('/api/cloud/mbt-pos/recovery/issue', methods=['POST'])
+def developer_recovery_issue():
+    """Sign a single-use code. This does not change the shop password."""
+    def _body():
+        denied = _recovery_denied()
+        if denied:
+            return denied
+        from backend.emergency_recovery import (
+            RecoveryError,
+            issue_for_target,
+            lookup_recovery_target,
+        )
+        data = request.json or {}
+        if data.get('confirm') is not True:
+            return jsonify({
+                'error': 'Confirm the shop, device, licence, and Super Admin before generating a code.',
+            }), 400
+        device_id = (data.get('device_id') or '').strip()
+        try:
+            user_id = int(data.get('user_id') or 0)
+        except (TypeError, ValueError):
+            user_id = 0
+        try:
+            profile = lookup_recovery_target(device_id)
+            if str(data.get('shop_id') or '') != str(profile.get('shop_id') or ''):
+                return jsonify({
+                    'error': 'Search this shop again before generating a code.',
+                }), 409
+            issued = issue_for_target(profile, user_id)
+        except PermissionError as exc:
+            return jsonify({'error': str(exc)}), 403
+        except LookupError as exc:
+            return jsonify({'error': str(exc)}), 404
+        except RecoveryError as exc:
+            status = 403 if exc.code == 'key' and 'not configured' in exc.message else 400
+            if exc.code == 'key' and 'not configured' in exc.message:
+                status = 503
+            return jsonify({'error': exc.message}), status
+        return jsonify({
+            'token_id': issued['token_id'],
+            'expires_at': issued['expires_at'],
+            'shop_id': issued['shop_id'],
+            'device_id': issued['device_id'],
+            'username': issued['username'],
+            'shop_name': issued.get('shop_name') or '',
+            'licence_state': issued.get('licence_state') or '',
+            'portal_changes_password': False,
+            'token': issued['token'],
+            'note': (
+                'Read this short code to the shop once. The owner types it on the till or '
+                'Live Dashboard, with or without the dashes. This portal has not changed '
+                'the password. The reference id is not a code and cannot be typed in again.'
+            ),
+        })
+
+    return _recovery_developer_call(_body)
+
+
+@web.route('/api/auth/recovery/context', methods=['GET'])
+def shop_recovery_context():
+    """Public login-screen facts. No passwords, keys, or licence secrets."""
+    from backend.emergency_recovery import local_recovery_profile, public_recovery_profile
+    try:
+        return jsonify(public_recovery_profile(local_recovery_profile(), developer=False))
+    except Exception:
+        current_app.logger.exception('shop recovery context')
+        return jsonify({'error': 'This computer could not show its shop identity.'}), 400
+
+
+@web.route('/api/auth/recovery/redeem', methods=['POST'])
+def shop_recovery_redeem():
+    """Same local check and single-use record as the till. No developer authority."""
+    from backend.app import get_db
+    from backend.emergency_recovery import redeem_superadmin
+    data = request.json or {}
+    result = redeem_superadmin(
+        get_db(),
+        data.get('token') or '',
+        data.get('new_password') or '',
+        data.get('confirm_password') or '',
+        via='web',
+    )
+    if result.get('success'):
+        return jsonify({
+            'success': True,
+            'username': result.get('username') or '',
+            'token_id': result.get('token_id') or '',
+        })
+    code = 400
+    return jsonify({'success': False, 'error': result.get('error') or 'Recovery failed.'}), code
+
+
 @web.route('/api/cloud/auth/resend-verification', methods=['POST'])
 def cloud_auth_resend_verification():
     data = request.json or {}
@@ -642,9 +855,9 @@ def cloud_auth_refresh():
             )
         return response
     except Exception:
-        response = jsonify({'error': 'Session expired'})
-        response.delete_cookie(_REFRESH_COOKIE, path='/api/cloud/auth')
-        return response, 401
+        # A parallel refresh can fail after another request already rotated the
+        # cookie. Deleting it here would sign the browser out of that new session.
+        return jsonify({'error': 'Session expired'}), 401
 
 
 @web.route('/api/cloud/auth/me', methods=['GET'])
@@ -784,22 +997,29 @@ def cloud_auth_update_password():
 
 
 def _cloud_user_id():
-    """Prefer authenticated request user (Supabase UUID), else desktop identity."""
-    user = getattr(g, 'current_user', {}) or {}
-    uid = user.get('id')
-    if uid and not isinstance(uid, int):
-        return str(uid)
-    try:
-        from backend.cloud_backup.paths import load_identity
-        return load_identity().get('user_id') or ''
-    except Exception:
-        return ''
+    """Cloud identity for THIS request's session (MBT-002).
+
+    A Supabase session is its own identity. A local till session borrows the
+    shop's stored cloud identity only if the local account holds an explicit
+    permission (see backend.cloud_authz); a cashier gets no identity at all.
+    """
+    return _cloud_authz.cloud_identity_for_session(g)
+
+
+def _cloud_local_gate(permission: str):
+    """403 response when a LOCAL session lacks `permission`; None otherwise."""
+    message = _cloud_authz.local_action_denied(g, permission)
+    if message:
+        return jsonify({'error': message}), 403
+    return None
 
 
 def _resolve_request_org_id(explicit: str = '', *, admin: bool = False) -> str:
     """Resolve and authorize an org before any service-role Supabase access."""
     uid = _cloud_user_id()
-    platform_role = str((getattr(g, 'current_user', {}) or {}).get('role') or '')
+    platform_role = _cloud_authz.trusted_platform_role(g)
+    if not uid and platform_role.lower() != 'platform_admin':
+        raise PermissionError('Organization access denied')
     if explicit:
         from backend.cloud.platform_service import require_org_access
         require_org_access(uid, explicit, admin=admin, platform_role=platform_role)
@@ -843,17 +1063,37 @@ def _cloud_exception(error: Exception, fallback_status: int = 400):
     return jsonify({'error': message}), status
 
 
-def _analytics_authorize():
-    """Validate org membership and analytics role before any service-role query."""
+def _analytics_authorize(finance: bool = False):
+    """Validate org membership and analytics role before any service-role query.
+
+    A LOCAL session additionally needs reports.view_all (and
+    accounting.view_reports for finance views); cost/profit visibility is
+    limited to accounts that may see product cost (MBT-002).
+    """
     org_id = (request.args.get('org_id') or '').strip()
     if not org_id:
         raise ValueError('org_id is required')
     from backend.cloud.platform_service import analytics_require_role, require_org_access
 
+    return _analytics_check(org_id, finance=finance)
+
+
+def _analytics_check(org_id: str, finance: bool = False):
+    from backend.cloud.platform_service import analytics_require_role, require_org_access
     uid = _cloud_user_id()
-    platform_role = str((getattr(g, 'current_user', {}) or {}).get('role') or '')
+    platform_role = _cloud_authz.trusted_platform_role(g)
+    if not uid and platform_role.lower() != 'platform_admin':
+        raise PermissionError('Organization access denied')
+    local = _cloud_authz.is_local_session(g)
+    if local:
+        if not _perm(_cloud_authz.ANALYTICS_PERMISSION):
+            raise PermissionError('Your account cannot view management analytics')
+        if finance and not _perm(_cloud_authz.FINANCE_ANALYTICS_PERMISSION):
+            raise PermissionError('Your account cannot view finance analytics')
     membership = require_org_access(uid, org_id, platform_role=platform_role)
     role, can_see_finance = analytics_require_role(membership)
+    if local:
+        can_see_finance = bool(can_see_finance and _sees_cost())
     return org_id, role, can_see_finance
 
 
@@ -888,6 +1128,7 @@ def _analytics_common_args():
             or request.args.get('stock_status')
             or ''
         ).strip(),
+        'age': (request.args.get('age') or '').strip().lower(),
         'format': (request.args.get('format') or 'json').strip().lower(),
         'report': (request.args.get('report') or 'sales').strip().lower(),
     }
@@ -904,8 +1145,69 @@ def _authorize_license(license_id: str, *, admin: bool = False) -> str:
 
 
 def _is_platform_admin() -> bool:
-    role = str((getattr(g, 'current_user', {}) or {}).get('role') or '').lower()
-    return role == 'platform_admin'
+    # platform_admin is only trusted from server-validated sessions (MBT-002);
+    # a local account's stored role string can never confer it.
+    return _cloud_authz.trusted_platform_role(g).lower() == 'platform_admin'
+
+
+_LICENCE_ISSUER_DENIED = (
+    'Only MugoByte can issue, extend or restore licences. '
+    'Buy or renew from portal.mugobyte.com, or contact MugoByte support.'
+)
+
+
+# Remote commands that only reduce access or read state; an organisation
+# whose licence has lapsed can still send these to its own tills.
+_COMMANDS_ALLOWED_WITHOUT_ENTITLEMENT = frozenset({
+    'revoke_license', 'suspend_license', 'refresh_license', 'force_validate',
+    'disable_user', 'run_backup', 'collect_logs', 'verify_database',
+})
+
+
+def _cloud_entitlement_denied(org_id: str, device_id: str = ''):
+    """MBT-001: shared server-side entitlement gate for paid cloud writes.
+
+    Decided on the Portal host (service role) from the Portal's own licence
+    rows via org_has_entitlement, never from anything the client sends.
+    Platform admins (vendor support) pass. A shop host has no service role
+    and cannot read other licence rows, so the gate is skipped there and the
+    database (RLS) decides. If the check itself fails, the write is refused.
+    """
+    try:
+        from backend.cloud.platform_service import has_service_role
+        if not has_service_role():
+            return None
+    except Exception:
+        return None
+    if _is_platform_admin():
+        return None
+    try:
+        from backend.cloud.license_server import get_license_server
+        entitled, why = get_license_server().org_has_entitlement(org_id, device_id)
+    except Exception:
+        logging.getLogger('web').warning('entitlement check failed; refusing the write', exc_info=True)
+        return jsonify({'error': 'Could not confirm the licence for this organisation. Try again.',
+                        'code': 'entitlement_unavailable'}), 503
+    if not entitled:
+        return jsonify({'error': why, 'code': 'not_entitled'}), 403
+    return None
+
+
+def _licence_issuer_denied():
+    """MBT-001: creating, renewing, unsuspending licences is vendor-only.
+
+    Needs a server-validated platform_admin session (Supabase app_metadata,
+    which customers cannot edit) on the Portal host (service role). Org owners
+    and admins, and every local till session, get 403.
+    """
+    try:
+        from backend.cloud.platform_service import has_service_role
+        portal_host = has_service_role()
+    except Exception:
+        portal_host = False
+    if _is_platform_admin() and portal_host:
+        return None
+    return jsonify({'error': _LICENCE_ISSUER_DENIED}), 403
 
 
 # Local POS shop roles + cloud org managers who may view license details.
@@ -942,6 +1244,31 @@ def _can_view_license_details() -> bool:
     return False
 
 
+@web.route('/api/cloud/admin/users', methods=['GET'])
+def cloud_admin_users_list():
+    """Portal admin console: every Portal account and its platform role.
+
+    The old admin page called the shop-local /api/users, which lists one
+    shop's till accounts and does not exist on the cloud Portal image.
+    """
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _is_platform_admin():
+            return jsonify({'error': 'Platform admin only'}), 403
+        try:
+            from backend.cloud.platform_service import list_platform_users
+            users = list_platform_users()
+            return jsonify({
+                'users': users,
+                'platform_admin_count': sum(1 for u in users if u.get('platform_role') == 'platform_admin'),
+            })
+        except Exception as e:
+            return _cloud_exception(e, 502)
+    return _inner()
+
+
 @web.route('/api/cloud/licenses', methods=['GET'])
 def cloud_licenses_list():
     from backend.app import token_required
@@ -966,6 +1293,12 @@ def cloud_licenses_create():
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
+        _denied = _licence_issuer_denied()
+        if _denied:
+            return _denied
         data = request.json or {}
         org_id = data.get('org_id') or ''
         plan = data.get('plan') or 'monthly'
@@ -1005,6 +1338,9 @@ def cloud_licenses_activate():
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         license_key = (data.get('license_key') or data.get('key') or '').strip()
         device_id = (data.get('device_id') or '').strip()
@@ -1088,6 +1424,38 @@ def cloud_licenses_activate():
     return _inner()
 
 
+# MBT-015: the public activation endpoint must not tell a stranger whether a
+# key exists or whom it is reserved for, and must slow guessing down.
+_PUBLIC_ACTIVATION_DENIED = (
+    'This key could not be activated with these details. Check the key, or '
+    'sign in with the account it was issued to (Option A).'
+)
+
+
+def _public_activation_rules() -> list:
+    def _env(name, default):
+        try:
+            return max(1, int(os.environ.get(name, str(default))))
+        except ValueError:
+            return default
+    return [
+        ('ipkey', _env('MBT_LICACT_IP_KEY_MAX_FAILURES', 5), 900),
+        ('ip', _env('MBT_LICACT_IP_MAX_FAILURES', 10), 900),
+        ('key', _env('MBT_LICACT_KEY_MAX_FAILURES', 10), 3600),
+    ]
+
+
+def _public_activation_keys(license_key: str) -> dict:
+    from backend.request_ip import client_ip
+    ip = client_ip(request)
+    key_id = hashlib.sha256(license_key.strip().upper().encode()).hexdigest()[:32]
+    return {
+        'ipkey': f'licact:ipkey:{ip}:{key_id}',
+        'ip': f'licact:ip:{ip}',
+        'key': f'licact:key:{key_id}',
+    }
+
+
 @web.route('/api/public/licenses/activate', methods=['POST'])
 def public_licenses_activate():
     """
@@ -1095,6 +1463,8 @@ def public_licenses_activate():
 
     The license key is the credential. When assigned_email is set, the request
     must include that email (or the caller must already be signed in elsewhere).
+    Unknown key and wrong email get the same answer; failures are counted per
+    visitor IP and per key (MBT-015).
     """
     data = request.json or {}
     license_key = (data.get('license_key') or data.get('key') or '').strip()
@@ -1105,8 +1475,26 @@ def public_licenses_activate():
         return jsonify({'error': 'license_key required'}), 400
     if not device_id:
         return jsonify({'error': 'device_id required'}), 400
-    if not license_key.upper().startswith('MBT-'):
+    if not license_key.upper().startswith('MBT-') or len(license_key) > 64:
         return jsonify({'error': 'Online MBT-… license key required'}), 400
+    if len(device_id) > 128 or len(actor_email) > 254:
+        return jsonify({'error': 'Invalid activation details'}), 400
+
+    from backend import login_limiter
+    from backend.app import _login_failures_path
+    limit_path = _login_failures_path()
+    limit_keys = _public_activation_keys(license_key)
+    limit_rules = _public_activation_rules()
+    blocked, retry_after = login_limiter.check(limit_path, limit_keys, limit_rules)
+    if blocked:
+        response = jsonify({'error': 'Too many activation attempts. Try again later.'})
+        response.headers['Retry-After'] = str(retry_after)
+        return response, 429
+
+    def _denied():
+        login_limiter.record_failure(limit_path, limit_keys)
+        return jsonify({'error': _PUBLIC_ACTIVATION_DENIED}), 403
+
     try:
         from backend.cloud.platform_service import (
             activate_license_on_device,
@@ -1131,17 +1519,12 @@ def public_licenses_activate():
                 '&select=id,org_id,assigned_email,status,reserved_device_id&limit=1',
             ) or []
         if not rows:
-            return jsonify({'error': 'License key not found'}), 404
+            return _denied()
         lic = rows[0]
         assigned = str(lic.get('assigned_email') or '').strip().lower()
         actor = actor_email.lower()
-        if assigned and assigned != actor:
-            return jsonify({
-                'error': (
-                    f'This key is reserved for {assigned}. '
-                    'Sign in with that account (Option A) or include that email.'
-                ),
-            }), 403
+        if assigned and not hmac.compare_digest(assigned.encode(), actor.encode()):
+            return _denied()
         result = activate_license_on_device(
             license_key,
             device_id,
@@ -1150,9 +1533,74 @@ def public_licenses_activate():
             actor_is_admin=False,
             product_id=product_id,
         )
+        login_limiter.clear_success(limit_path, limit_keys)
         return jsonify(result)
     except Exception as e:
+        status = getattr(e, 'status', 0) or 0
+        if isinstance(e, (LookupError, PermissionError)) or status == 404 or '@' in str(e):
+            return _denied()
+        if status and 400 <= status < 500:
+            login_limiter.record_failure(limit_path, limit_keys)
         return _cloud_exception(e)
+
+def _lease_rate_keys(license_key: str) -> dict:
+    keys = _public_activation_keys(license_key)
+    return {name: 'lease:' + value for name, value in keys.items()}
+
+
+@web.route('/api/public/licenses/lease', methods=['POST'])
+def public_licenses_lease():
+    """MBT-033: Portal signs a short-lived lease for a seat it already holds.
+
+    Credential: the licence key plus a device that has a seat on it (the same
+    proof the old validate path used). The till sends no plan, expiry or
+    entitlement; everything in the lease comes from the server's own rows.
+    Portal host only (service role + MBT_LICENSE_SIGNING_KEY).
+    """
+    data = request.json or {}
+    license_key = str(data.get('license_key') or data.get('key') or '').strip()
+    device_id = str(data.get('device_id') or '').strip()
+    client_nonce = str(data.get('client_nonce') or '').strip()
+    aliases = data.get('device_aliases') or []
+    if not isinstance(aliases, list):
+        aliases = []
+    aliases = [str(a).strip() for a in aliases[:8] if str(a or '').strip() and len(str(a)) <= 128]
+    if not license_key or not device_id:
+        return jsonify({'error': 'license_key and device_id required'}), 400
+    if (not license_key.upper().startswith('MBT-') or len(license_key) > 64
+            or len(device_id) > 128 or len(client_nonce) > 64):
+        return jsonify({'error': 'Invalid lease request'}), 400
+    try:
+        from backend.cloud.platform_service import has_service_role
+        if not has_service_role():
+            return jsonify({'error': 'Portal license service is not configured on this host'}), 503
+    except Exception:
+        return jsonify({'error': 'Portal license service is not configured on this host'}), 503
+
+    from backend import login_limiter
+    from backend.app import _login_failures_path
+    limit_path = _login_failures_path()
+    limit_keys = _lease_rate_keys(license_key)
+    limit_rules = _public_activation_rules()
+    blocked, retry_after = login_limiter.check(limit_path, limit_keys, limit_rules)
+    if blocked:
+        response = jsonify({'error': 'Too many requests. Try again later.'})
+        response.headers['Retry-After'] = str(retry_after)
+        return response, 429
+    try:
+        from backend.cloud.license_server import get_license_server
+        status, body = get_license_server().lease_for_device(
+            license_key, device_id, aliases, client_nonce,
+        )
+    except Exception as e:
+        current_app.logger.warning('lease issue failed: %s', e)
+        return jsonify({'error': 'Lease service error'}), 502
+    if status == 403:
+        login_limiter.record_failure(limit_path, limit_keys)
+    elif status == 200:
+        login_limiter.clear_success(limit_path, limit_keys)
+    return jsonify(body), status
+
 
 @web.route('/api/cloud/licenses/<license_id>/assign', methods=['POST'])
 def cloud_licenses_assign(license_id):
@@ -1161,6 +1609,9 @@ def cloud_licenses_assign(license_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         clear = bool(data.get('clear'))
         assigned_email = (data.get('assigned_email') or data.get('email') or '').strip()
@@ -1202,6 +1653,9 @@ def cloud_licenses_claim():
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         device_id = (data.get('device_id') or '').strip()
         org_id = data.get('org_id') or ''
@@ -1292,6 +1746,9 @@ def cloud_devices_register():
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         org_id = (data.get('org_id') or '').strip()
         device_id = (data.get('device_id') or '').strip()
@@ -1305,7 +1762,7 @@ def cloud_devices_register():
             from backend.cloud.platform_service import register_or_refresh_device
             current = getattr(g, 'current_user', {}) or {}
             actor = str(current.get('id') or '')
-            platform_role = str(current.get('role') or '')
+            platform_role = _cloud_authz.trusted_platform_role(g)
             row = register_or_refresh_device(
                 org_id,
                 device_id=device_id,
@@ -1345,9 +1802,16 @@ def cloud_device_approve(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
+            # Approving a till adds a working seat: needs a live licence.
+            _denied = _cloud_entitlement_denied(org_id)
+            if _denied:
+                return _denied
             from backend.cloud.platform_service import set_device_approval
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
             row = set_device_approval(
@@ -1369,6 +1833,9 @@ def cloud_device_reject(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1393,6 +1860,9 @@ def cloud_device_rename(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1416,6 +1886,9 @@ def cloud_device_deactivate(device_id):
 
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             org_id, _, data = _device_action_target()
             org_id = _resolve_request_org_id(org_id, admin=True)
@@ -1470,8 +1943,17 @@ def cloud_sync_batch():
         if not isinstance(entities, list) or not 1 <= len(entities) <= 500:
             return jsonify({'error': 'entities must contain 1 to 500 items'}), 400
         try:
-            _resolve_request_org_id(org_id)
-            from backend.cloud.platform_service import ingest_sync_batch
+            # Sync batches come from the till's own cloud session (Supabase JWT).
+            # A local till/dashboard session never ingests entities (MBT-002/016).
+            if _cloud_authz.is_local_session(g):
+                return jsonify({'error': 'Sync batches require a cloud session.'}), 403
+            _resolve_request_org_id(org_id, admin=True)
+            from backend.cloud.platform_service import ingest_sync_batch, has_service_role
+            # Server-side entitlement (MBT-033/MBT-001): decided from the
+            # Portal's own licence rows, never from a plan sent by the client.
+            _denied = _cloud_entitlement_denied(org_id, device_id)
+            if _denied:
+                return _denied
             return jsonify(ingest_sync_batch(
                 org_id,
                 device_id,
@@ -1490,6 +1972,9 @@ def cloud_bootstrap():
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud_backup.paths import is_cloud_configured
             from backend.cloud.platform_service import (
@@ -1524,6 +2009,9 @@ def cloud_license_revoke(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_revoke_license
             _authorize_license(license_id, admin=True)
@@ -1539,6 +2027,9 @@ def cloud_license_suspend(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_suspend_license
             _authorize_license(license_id, admin=True)
@@ -1554,6 +2045,12 @@ def cloud_license_unsuspend(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
+        _denied = _licence_issuer_denied()
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_unsuspend_license
             _authorize_license(license_id, admin=True)
@@ -1569,8 +2066,17 @@ def cloud_license_renew(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
+        _denied = _licence_issuer_denied()
+        if _denied:
+            return _denied
         data = request.json or {}
-        days = int(data.get('days') or 30)
+        try:
+            days = max(1, min(3650, int(data.get('days') or 30)))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'days must be a whole number'}), 400
         try:
             from backend.cloud.platform_service import admin_renew_license
             _authorize_license(license_id, admin=True)
@@ -1586,6 +2092,9 @@ def cloud_license_force_validate(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         try:
             from backend.cloud.platform_service import admin_force_validate
             _authorize_license(license_id, admin=True)
@@ -1601,6 +2110,9 @@ def cloud_license_transfer(license_id):
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.LICENCE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         old_id = (data.get('old_device_id') or '').strip()
         new_id = (data.get('new_device_id') or '').strip()
@@ -1608,7 +2120,10 @@ def cloud_license_transfer(license_id):
             return jsonify({'error': 'old_device_id and new_device_id required'}), 400
         try:
             from backend.cloud.platform_service import admin_transfer_license
-            _authorize_license(license_id, admin=True)
+            org_id = _authorize_license(license_id, admin=True)
+            _denied = _cloud_entitlement_denied(org_id)
+            if _denied:
+                return _denied
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
             return jsonify(admin_transfer_license(license_id, old_id, new_id, actor))
         except Exception as e:
@@ -1635,6 +2150,9 @@ def cloud_issue_command():
     from backend.app import token_required
     @token_required
     def _inner():
+        _denied = _cloud_local_gate(_cloud_authz.DELEGATE_ADMIN_PERMISSION)
+        if _denied:
+            return _denied
         data = request.json or {}
         device_id = (data.get('device_id') or '').strip()
         command = (data.get('command') or '').strip()
@@ -1646,6 +2164,11 @@ def cloud_issue_command():
                 return jsonify({'error': 'org_id, device_id, command required'}), 400
             if command not in COMMANDS:
                 return jsonify({'error': f'Unknown command', 'allowed': list(COMMANDS.keys())}), 400
+            if command not in _COMMANDS_ALLOWED_WITHOUT_ENTITLEMENT:
+                # Org-level only: a lapsed seat must still be lockable.
+                _denied = _cloud_entitlement_denied(org_id)
+                if _denied:
+                    return _denied
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
             row = get_command_center().issue_command(org_id, device_id, command, params, actor)
             return jsonify({'ok': True, 'command': row}), 201
@@ -1663,6 +2186,9 @@ def cloud_security_events():
             from backend.cloud.platform_service import service_select
             from urllib.parse import quote
             org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+            if not org_id and not _is_platform_admin():
+                # MBT-004: no organisation => no rows, never an unfiltered service-role query.
+                return jsonify({'audit_logs': [], 'license_history': [], 'org_id': ''})
             q = 'select=*&order=created_at.desc&limit=100'
             if org_id:
                 q = f'org_id=eq.{quote(org_id, safe="")}&{q}'
@@ -1677,7 +2203,9 @@ def cloud_security_events():
                         f'license_id=eq.{quote(lic["id"], safe="")}&select=*&order=created_at.desc&limit=20',
                     ) or []
                     for h in hist:
-                        h['license_key'] = lic.get('license_key')
+                        # MBT-008: history readers get a hint, never the raw key.
+                        from licensing.license_engine import mask_license_key
+                        h['license_key'] = mask_license_key(lic.get('license_key') or '')
                         history.append(h)
             return jsonify({'audit_logs': rows, 'license_history': history, 'org_id': org_id})
         except Exception as e:
@@ -1725,8 +2253,9 @@ def cloud_updates_publish():
     @token_required
     def _inner():
         user = getattr(g, 'current_user', None) or {}
-        role = (user.get('role') or '').lower()
-        if role not in ('superadmin', 'admin', 'platform_admin'):
+        # Publishing an update reaches every shop: platform operators only,
+        # judged from the server-validated session, never a shop role string.
+        if not _is_platform_admin():
             return jsonify({'error': 'Platform administrator only'}), 403
         data = request.json or {}
         version = (data.get('version') or '').strip()
@@ -1756,8 +2285,12 @@ def cloud_reports_history():
     from backend.app import token_required
     @token_required
     def _inner():
-        org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+        org_id = ''
         try:
+            org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+            if not org_id and not _is_platform_admin():
+                # MBT-004: no organisation => no rows, never an unfiltered service-role query.
+                return jsonify({'reports': [], 'org_id': ''})
             from backend.cloud.platform_service import service_select
             from urllib.parse import quote
             q = 'select=*&order=created_at.desc&limit=100'
@@ -1765,6 +2298,8 @@ def cloud_reports_history():
                 q = f'org_id=eq.{quote(org_id, safe="")}&{q}'
             rows = service_select('reports', q) or []
             return jsonify({'reports': rows, 'org_id': org_id})
+        except PermissionError as e:
+            return _cloud_exception(e)
         except Exception as e:
             return jsonify({'reports': [], 'org_id': org_id, 'error': str(e)})
     return _inner()
@@ -1785,6 +2320,9 @@ def cloud_reports_upload():
             return _cloud_exception(e, 403)
         if not org_id:
             return jsonify({'error': 'No organization is linked to this account'}), 400
+        _denied = _cloud_entitlement_denied(org_id)
+        if _denied:
+            return _denied
 
         report = data.get('report') or {}
         if not isinstance(report, dict):
@@ -1845,14 +2383,14 @@ def cloud_reports_upload():
             q = (
                 f"org_id=eq.{quote(org_id, safe='')}"
                 f"&report_type=eq.{quote(rtype, safe='')}"
-                + (f"&period_start=eq.{pstart}" if pstart else "&period_start=is.null")
-                + (f"&period_end=eq.{pend}" if pend else "&period_end=is.null")
+                + (f"&period_start=eq.{_pg_eq(pstart)}" if pstart else "&period_start=is.null")
+                + (f"&period_end=eq.{_pg_eq(pend)}" if pend else "&period_end=is.null")
                 + "&select=id&limit=1"
             )
             existing = service_select('reports', q) or []
             if existing:
                 rid = existing[0]['id']
-                service_update('reports', f"id=eq.{rid}", {
+                service_update('reports', f"id=eq.{_pg_eq(rid)}", {
                     'title': title, 'summary': summary, 'format': 'json',
                 })
                 return jsonify({'ok': True, 'id': rid, 'updated': True})
@@ -1884,6 +2422,31 @@ def cloud_analytics_overview():
                 analytics_redact_payload,
             )
             payload = analytics_overview(org_id, start=start, end=end)
+            return jsonify(analytics_redact_payload(
+                payload, can_see_finance=can_see_finance, role=role,
+            ))
+        except Exception as e:
+            return _cloud_exception(e, 502)
+
+    return _inner()
+
+
+@web.route('/api/cloud/analytics/finance', methods=['GET'])
+def cloud_analytics_finance():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        try:
+            org_id, role, can_see_finance = _analytics_authorize(finance=True)
+            args = _analytics_common_args()
+            default_start, default_end = _analytics_default_range()
+            from backend.cloud.platform_service import analytics_finance, analytics_redact_payload
+            payload = analytics_finance(
+                org_id,
+                start=args['start'] or default_start,
+                end=args['end'] or default_end,
+            )
             return jsonify(analytics_redact_payload(
                 payload, can_see_finance=can_see_finance, role=role,
             ))
@@ -1981,6 +2544,7 @@ def cloud_analytics_debts():
                 status=args['status'],
                 customer=args['customer'],
                 q=args['q'],
+                age=args.get('age') or '',
             )
             return jsonify(analytics_redact_payload(
                 payload, can_see_finance=can_see_finance, role=role,
@@ -2146,6 +2710,178 @@ def cloud_analytics_export():
     return _inner()
 
 
+def _analytics_detail_response(loader):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        try:
+            org_id, role, can_see_finance = _analytics_authorize()
+            from backend.cloud.platform_service import analytics_redact_payload
+            payload = loader(org_id)
+            return jsonify(analytics_redact_payload(
+                payload, can_see_finance=can_see_finance, role=role,
+            ))
+        except Exception as e:
+            return _cloud_exception(e, 502)
+
+    return _inner()
+
+
+@web.route('/api/cloud/analytics/debt-ageing', methods=['GET'])
+def cloud_analytics_debt_ageing():
+    from backend.cloud.platform_service import analytics_debt_ageing
+    return _analytics_detail_response(analytics_debt_ageing)
+
+
+@web.route('/api/cloud/analytics/debts/<device_id>/<source_id>', methods=['GET'])
+def cloud_analytics_debt_detail(device_id, source_id):
+    from backend.cloud.platform_service import analytics_debt_detail
+    return _analytics_detail_response(
+        lambda org_id: {'debt': analytics_debt_detail(org_id, device_id, source_id)}
+    )
+
+
+@web.route('/api/cloud/analytics/debt-payments/<device_id>/<source_id>', methods=['GET'])
+def cloud_analytics_payment_detail(device_id, source_id):
+    from backend.cloud.platform_service import analytics_payment_detail
+    return _analytics_detail_response(
+        lambda org_id: {'payment': analytics_payment_detail(org_id, device_id, source_id)}
+    )
+
+
+@web.route('/api/cloud/analytics/products/<device_id>/<source_id>', methods=['GET'])
+def cloud_analytics_product_detail(device_id, source_id):
+    from backend.cloud.platform_service import analytics_product_detail
+    return _analytics_detail_response(
+        lambda org_id: {'product': analytics_product_detail(org_id, device_id, source_id)}
+    )
+
+
+@web.route('/api/cloud/analytics/suppliers', methods=['GET'])
+def cloud_analytics_suppliers():
+    from backend.cloud.platform_service import analytics_list_suppliers
+    return _analytics_detail_response(analytics_list_suppliers)
+
+
+@web.route('/api/cloud/analytics/activity', methods=['GET'])
+def cloud_analytics_activity():
+    from backend.cloud.platform_service import analytics_activity
+    return _analytics_detail_response(analytics_activity)
+
+
+@web.route('/api/cloud/analytics/custom-report', methods=['POST'])
+def cloud_analytics_custom_report():
+    """Selected sections only. A password encrypts PDF or Excel, never a plain CSV."""
+    from backend.app import token_required
+    from flask import Response
+
+    @token_required
+    def _inner():
+        try:
+            org_id = (request.args.get('org_id') or (request.json or {}).get('org_id') or '').strip()
+            if not org_id:
+                raise ValueError('org_id is required')
+            from backend.cloud.platform_service import analytics_require_role, require_org_access
+            org_id, role, can_see_finance = _analytics_check(org_id)
+            body = request.json or {}
+            sections = body.get('sections') or []
+            fmt = str(body.get('format') or 'pdf').strip().lower()
+            start = str(body.get('start') or '')[:10]
+            end = str(body.get('end') or '')[:10]
+            password = body.get('password') or ''
+            confirm = body.get('confirm')
+            if fmt not in ('pdf', 'xlsx', 'csv'):
+                raise ValueError('Choose PDF, Excel, or CSV.')
+            if password and fmt == 'csv':
+                raise ValueError(
+                    'A CSV file cannot be password-protected. It is plain text. '
+                    'Choose PDF or Excel to lock the report.'
+                )
+            if password and confirm is None:
+                raise ValueError('Confirm the report password before downloading.')
+            from backend.cloud.platform_service import compose_custom_report
+            from backend.cloud.owner_profit import build_text_pdf
+            report = compose_custom_report(
+                org_id, start=start or _analytics_default_range()[0],
+                end=end or _analytics_default_range()[1],
+                sections=sections, can_see_finance=can_see_finance,
+            )
+            if role == 'manager' and not can_see_finance:
+                report['lines'] = [
+                    line for line in report['lines']
+                    if 'profit' not in line.lower() and 'cost of goods' not in line.lower()
+                ]
+            stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            period = report['period'].replace(' ', '_')
+            if fmt == 'csv':
+                body_text = '\n'.join(report['lines'])
+                note = 'This CSV is not encrypted.\n'
+                return Response(
+                    (note + body_text).encode('utf-8'),
+                    mimetype='text/csv; charset=utf-8',
+                    headers={
+                        'Content-Disposition': f'attachment; filename="mbt-owner-{stamp}.csv"',
+                        'X-Report-Protected': '0',
+                    },
+                )
+            if fmt == 'pdf':
+                raw = build_text_pdf(report['lines'])
+                filename = f'mbt-owner-{stamp}.pdf'
+                if password:
+                    from backend.report_file_encryption import check_export_password, seal_pdf
+                    sealed = seal_pdf(raw, check_export_password(str(password), None if confirm is None else str(confirm)))
+                    payload, protected = sealed, '1'
+                else:
+                    payload, protected = raw, '0'
+                return Response(
+                    payload,
+                    mimetype='application/pdf',
+                    headers={
+                        'Content-Disposition': f'attachment; filename="{filename}"',
+                        'X-Report-Protected': protected,
+                    },
+                )
+            import tempfile
+            from openpyxl import Workbook
+            book = Workbook()
+            sheet = book.active
+            sheet.title = 'Owner report'
+            for line in report['lines']:
+                sheet.append([line])
+            tmp = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
+            tmp.close()
+            book.save(tmp.name)
+            filename = f'mbt-owner-{stamp}.xlsx'
+            if password:
+                from backend.report_file_encryption import check_export_password, seal_xlsx_file
+                payload = seal_xlsx_file(
+                    tmp.name,
+                    check_export_password(str(password), None if confirm is None else str(confirm)),
+                )
+                protected = '1'
+            else:
+                with open(tmp.name, 'rb') as handle:
+                    payload = handle.read()
+                protected = '0'
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+            return Response(
+                payload,
+                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                headers={
+                    'Content-Disposition': f'attachment; filename="{filename}"',
+                    'X-Report-Protected': protected,
+                },
+            )
+        except Exception as e:
+            return _cloud_exception(e, 502)
+
+    return _inner()
+
+
 # ── Mobile-ready cloud API surface (no mobile UI yet) ─────────────────────────
 
 @web.route('/api/cloud/v1/health', methods=['GET'])
@@ -2187,8 +2923,12 @@ def cloud_v1_notifications():
     from backend.app import token_required
     @token_required
     def _inner():
-        org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+        org_id = ''
         try:
+            org_id = _resolve_request_org_id(request.args.get('org_id') or '')
+            if not org_id and not _is_platform_admin():
+                # MBT-004: no organisation => no rows, never an unfiltered service-role query.
+                return jsonify({'notifications': [], 'unread': 0})
             from backend.cloud.platform_service import service_select
             from urllib.parse import quote
             q = 'select=*&order=created_at.desc&limit=100'
@@ -2232,20 +2972,19 @@ def _user_tabs(user=None):
             raw = []
     if not isinstance(raw, list):
         raw = []
-    role = (user.get('role') or 'cashier').lower()
-    if role in ('admin', 'superadmin', 'manager'):
-        return set(raw) | {
-            'dashboard', 'sales', 'inventory', 'reports', 'debt', 'users',
-            'settings', 'security', 'accounting', 'backup',
-        }
-    return set(raw or ['dashboard', 'sales'])
+    role = (user.get('role') or '').lower()
+    from roles import visible_tabs
+    return set(visible_tabs(role, raw))
 
 
 def _user_can(module, user=None):
     """Permission gate for AI / search surfaces (mirrors desktop tab access)."""
     user = user or getattr(g, 'current_user', None) or {}
     role = (user.get('role') or 'cashier').lower()
-    if role in ('admin', 'superadmin'):
+    if module == 'inventory_value':
+        from desktop.utils.security import sees_product_cost
+        return sees_product_cost(user)
+    if role == 'superadmin':
         return True
     tabs = _user_tabs(user)
     # Keep POS ops usable for cashiers (sales → product lookup) without granting
@@ -2263,7 +3002,18 @@ def _user_can(module, user=None):
         'payments': {'sales', 'reports', 'debt'},
     }
     need = aliases.get(module, {module})
-    return bool(tabs & need) or role == 'manager'
+    return bool(tabs & need)
+
+
+def _perm(action: str) -> bool:
+    """Shop permission for the signed-in account. An unknown action is denied."""
+    from desktop.utils.security import has_permission
+    return has_permission(getattr(g, 'current_user', None) or {}, action)
+
+
+def _sees_cost() -> bool:
+    from desktop.utils.security import sees_product_cost
+    return sees_product_cost(getattr(g, 'current_user', None) or {})
 
 
 class _WebPosApi:
@@ -2273,7 +3023,8 @@ class _WebPosApi:
         db = _get_db()
         try:
             rows = db.execute("SELECT key, value FROM system_settings").fetchall()
-            return {r['key']: r['value'] for r in rows}
+            from backend.settings_guard import public_settings
+            return public_settings({r['key']: r['value'] for r in rows})
         except Exception:
             return {}
 
@@ -2329,6 +3080,8 @@ class _WebPosApi:
                 d['quantity'] = d.get('stock')
             if 'reorder_level' not in d or d.get('reorder_level') is None:
                 d['reorder_level'] = d.get('min_stock')
+            if not _sees_cost():
+                d.pop('cost_price', None)
             out.append(d)
         return out
 
@@ -2371,13 +3124,19 @@ def _cfg_currency(db=None):
         return 'KES'
 
 
+def _sale_business_day(alias=''):
+    """Reporting day. A backdated sale stays on its business date."""
+    prefix = f'{alias}.' if alias else ''
+    return f"COALESCE(NULLIF({prefix}sale_date,''), date({prefix}created_at))"
+
+
 def _cc_today_snapshot(user=None):
     """Authoritative today stats for Live Dashboard AI (never invent numbers)."""
     db = _get_db()
     today = str(date.today())
     user = user or getattr(g, 'current_user', None) or {}
     role = (user.get('role') or '').lower()
-    sales_clause = "date(created_at)=? AND COALESCE(status,'completed')='completed'"
+    sales_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed')='completed'"
     params = [today]
     if role == 'cashier' and user.get('id'):
         sales_clause += " AND cashier_id=?"
@@ -2391,16 +3150,19 @@ def _cc_today_snapshot(user=None):
     ).fetchone() or [0])[0])
     try:
         low = int(db.execute(
-            "SELECT COUNT(*) FROM products WHERE COALESCE(is_active,1)=1 AND stock<=min_stock"
+            "SELECT COUNT(*) FROM products WHERE COALESCE(is_active,1)=1 "
+            "AND stock>0 AND COALESCE(min_stock,0)>0 AND stock<=min_stock"
         ).fetchone()[0]) if _user_can('inventory', user) else 0
     except Exception:
         low = 0
 
-    profit = _today_profit(db, today) if _user_can('reports', user) else None
+    profit_detail = _profit_detail(db, today) if _user_can('reports', user) else None
+    profit = None if profit_detail is None else profit_detail.get('profit')
     inv_val = _inventory_value(db) if _user_can('inventory_value', user) else None
     debt_out = None
     overdue = 0
-    if _user_can('debt', user):
+    from desktop.utils.financials import management_view
+    if management_view(role) and _user_can('debt', user):
         debt_out = float((db.execute(
             "SELECT COALESCE(SUM(balance),0) FROM debt_invoices "
             "WHERE status NOT IN ('paid','cancelled')"
@@ -2411,7 +3173,7 @@ def _cc_today_snapshot(user=None):
         ).fetchone()[0])
 
     by_pay = []
-    if _user_can('payments', user) or _user_can('sales', user):
+    if management_view(role) and (_user_can('payments', user) or _user_can('sales', user)):
         by_pay = _trs(db.execute(
             f"SELECT payment_method, COUNT(*) as count, COALESCE(SUM(total),0) as total "
             f"FROM sales WHERE {sales_clause} GROUP BY payment_method ORDER BY total DESC",
@@ -2419,11 +3181,11 @@ def _cc_today_snapshot(user=None):
         ).fetchall())
 
     top = []
-    if _user_can('reports', user) or _user_can('sales', user):
-        top = _trs(db.execute("""
+    if management_view(role) and (_user_can('reports', user) or _user_can('sales', user)):
+        top = _trs(db.execute(f"""
             SELECT si.product_name, SUM(si.quantity) as qty_sold, SUM(si.total) as revenue
             FROM sale_items si JOIN sales s ON si.sale_id=s.id
-            WHERE date(s.created_at)=? AND COALESCE(s.status,'completed')='completed'
+            WHERE {_sale_business_day('s')}=? AND COALESCE(s.status,'completed')='completed'
             GROUP BY si.product_name ORDER BY revenue DESC LIMIT 5
         """, (today,)).fetchall())
 
@@ -2431,7 +3193,8 @@ def _cc_today_snapshot(user=None):
     if _user_can('inventory', user) and low:
         low_names = [
             r[0] for r in db.execute(
-                "SELECT name FROM products WHERE COALESCE(is_active,1)=1 AND stock<=min_stock "
+                "SELECT name FROM products WHERE COALESCE(is_active,1)=1 "
+                "AND stock>0 AND COALESCE(min_stock,0)>0 AND stock<=min_stock "
                 "ORDER BY stock ASC LIMIT 8"
             ).fetchall()
         ]
@@ -2444,6 +3207,11 @@ def _cc_today_snapshot(user=None):
         'low_stock_names': low_names,
         'currency': _cfg_currency(db),
         'profit': profit,
+        'cogs': None if profit_detail is None else profit_detail.get('cogs'),
+        'uncosted_revenue': None if profit_detail is None else profit_detail.get('uncosted_revenue'),
+        'uncosted_lines': None if profit_detail is None else profit_detail.get('uncosted_lines'),
+        'uncosted_units': None if profit_detail is None else profit_detail.get('uncosted_units'),
+        'uncosted_products': None if profit_detail is None else profit_detail.get('uncosted_products'),
         'inventory_value': inv_val,
         'outstanding_debt': debt_out,
         'overdue_invoices': overdue,
@@ -2503,7 +3271,8 @@ def list_customers():
             like = f'%{q}%'
             rows = db.execute(
                 "SELECT c.*, COALESCE(SUM(di.balance),0) as total_outstanding, "
-                "COUNT(di.id) as open_invoices "
+                "COUNT(di.id) as open_invoices, "
+                "COALESCE((SELECT balance FROM customer_wallet cw WHERE cw.customer_id=c.id),0) as wallet_balance "
                 "FROM customers c "
                 "LEFT JOIN debt_invoices di ON c.id=di.customer_id "
                 "AND di.status NOT IN ('paid','cancelled') "
@@ -2514,7 +3283,8 @@ def list_customers():
         else:
             rows = db.execute(
                 "SELECT c.*, COALESCE(SUM(di.balance),0) as total_outstanding, "
-                "COUNT(di.id) as open_invoices "
+                "COUNT(di.id) as open_invoices, "
+                "COALESCE((SELECT balance FROM customer_wallet cw WHERE cw.customer_id=c.id),0) as wallet_balance "
                 "FROM customers c "
                 "LEFT JOIN debt_invoices di ON c.id=di.customer_id "
                 "AND di.status NOT IN ('paid','cancelled') "
@@ -2526,8 +3296,18 @@ def list_customers():
             for row in out:
                 row.pop('total_outstanding', None)
                 row.pop('open_invoices', None)
+                row.pop('wallet_balance', None)
         return jsonify(out)
     return _inner()
+
+
+def _customer_write_denied(data, *, creating: bool):
+    """403 response when the signed-in account may not write this customer (MBT-003)."""
+    from desktop.utils.security import customer_write_denial
+    message = customer_write_denial(getattr(g, 'current_user', None) or {}, data or {}, creating=creating)
+    if message:
+        return jsonify({'error': message}), 403
+    return None
 
 
 @web.route('/api/customers', methods=['POST'])
@@ -2536,15 +3316,22 @@ def create_customer():
     @token_required
     def _inner():
         data = request.json or {}
+        denied = _customer_write_denied(data, creating=True)
+        if denied:
+            return denied
         if not data.get('name', '').strip():
             return jsonify({'error': 'Name is required'}), 400
+        try:
+            credit_limit = finite_float(data.get('credit_limit', 0) or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Credit limit must be a number.'}), 400
         db = _get_db()
         try:
             db.execute(
                 "INSERT INTO customers (name,phone,email,address,credit_limit,notes) "
                 "VALUES (?,?,?,?,?,?)",
                 (data['name'].strip(), data.get('phone',''), data.get('email',''),
-                 data.get('address',''), float(data.get('credit_limit',0) or 0),
+                 data.get('address',''), credit_limit,
                  data.get('notes',''))
             )
             db.commit()
@@ -2561,6 +3348,9 @@ def update_customer(cid):
     @token_required
     def _inner():
         data = request.json or {}
+        denied = _customer_write_denied(data, creating=False)
+        if denied:
+            return denied
         db   = _get_db()
         fields, values = [], []
         for f in ('name','phone','email','address','credit_limit','notes','is_active'):
@@ -2599,15 +3389,36 @@ def debt_summary():
     from backend.app import token_required
     @token_required
     def _inner():
-        if not _user_can('debt'):
+        own = _perm('debt.view_own') and not _perm('debt.view')
+        if not _perm('debt.view') and not own:
             return jsonify({'error': 'Forbidden'}), 403
         db    = _get_db()
         today = str(date.today())
-        out   = _tr(db.execute("SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count FROM debt_invoices WHERE status NOT IN ('paid','cancelled')").fetchone())
-        over  = _tr(db.execute("SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count FROM debt_invoices WHERE status NOT IN ('paid','cancelled') AND due_date IS NOT NULL AND due_date < date('now')").fetchone())
-        col   = _tr(db.execute("SELECT COALESCE(SUM(amount),0) as total, COUNT(*) as count FROM debt_payments WHERE date(created_at)=?", (today,)).fetchone())
-        debtors = _trs(db.execute("SELECT customer_name, COALESCE(SUM(balance),0) as total_balance FROM debt_invoices WHERE status NOT IN ('paid','cancelled') GROUP BY customer_id ORDER BY total_balance DESC LIMIT 5").fetchall())
-        cust_count = db.execute("SELECT COUNT(DISTINCT customer_id) FROM debt_invoices WHERE status NOT IN ('paid','cancelled')").fetchone()[0]
+        scope = " AND cashier_id=?" if own else ""
+        scope_params = (g.current_user.get('id'),) if own else ()
+        out   = _tr(db.execute(
+            "SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count FROM debt_invoices "
+            "WHERE status NOT IN ('paid','cancelled','written_off')" + scope, scope_params
+        ).fetchone())
+        over  = _tr(db.execute(
+            "SELECT COALESCE(SUM(balance),0) as total, COUNT(*) as count FROM debt_invoices "
+            "WHERE status NOT IN ('paid','cancelled','written_off') AND due_date IS NOT NULL AND due_date < date('now')"
+            + scope, scope_params
+        ).fetchone())
+        col   = _tr(db.execute(
+            "SELECT COALESCE(SUM(amount),0) as total, COUNT(*) as count FROM debt_payments "
+            "WHERE date(created_at)=? AND COALESCE(reversed,0)=0" + scope, (today,) + scope_params
+        ).fetchone())
+        debtors = _trs(db.execute(
+            "SELECT customer_name, COALESCE(SUM(balance),0) as total_balance FROM debt_invoices "
+            "WHERE status NOT IN ('paid','cancelled','written_off')" + scope
+            + " GROUP BY customer_id ORDER BY total_balance DESC LIMIT 5",
+            scope_params,
+        ).fetchall())
+        cust_count = db.execute(
+            "SELECT COUNT(DISTINCT customer_id) FROM debt_invoices "
+            "WHERE status NOT IN ('paid','cancelled','written_off')" + scope, scope_params
+        ).fetchone()[0]
         return jsonify({'outstanding': out, 'overdue': over, 'today_collected': col, 'top_debtors': debtors, 'customers_with_debt': cust_count})
     return _inner()
 
@@ -2617,6 +3428,9 @@ def list_debt_invoices():
     from backend.app import token_required
     @token_required
     def _inner():
+        own = _perm('debt.view_own') and not _perm('debt.view')
+        if not _perm('debt.view') and not own:
+            return jsonify({'error': 'Forbidden'}), 403
         db     = _get_db()
         status = request.args.get('status','')
         start  = request.args.get('start','')
@@ -2629,10 +3443,14 @@ def list_debt_invoices():
                 clauses.append("di.status=?"); params.append(status)
         if start: clauses.append("date(di.created_at)>=?"); params.append(start)
         if end:   clauses.append("date(di.created_at)<=?"); params.append(end)
+        if own:
+            clauses.append("di.cashier_id=?")
+            params.append(g.current_user.get('id'))
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = db.execute(
-            f"SELECT di.*, c.phone as c_phone FROM debt_invoices di "
+            f"SELECT di.*, c.phone as c_phone, s.sale_date FROM debt_invoices di "
             f"JOIN customers c ON di.customer_id=c.id "
+            f"LEFT JOIN sales s ON s.id=di.sale_id "
             f"{where} ORDER BY di.created_at DESC", params
         ).fetchall()
         return jsonify(_trs(rows))
@@ -2644,49 +3462,19 @@ def create_debt_invoice():
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('debt.create'):
+            return jsonify({'error': 'Forbidden'}), 403
         data = request.json or {}
-        if not data.get('customer_id'):
-            return jsonify({'error': 'customer_id required'}), 400
-        db     = _get_db()
-        cust   = _tr(db.execute("SELECT * FROM customers WHERE id=?", (data['customer_id'],)).fetchone())
-        if not cust:
-            return jsonify({'error': 'Customer not found'}), 404
-        total   = round(float(data.get('total_amount') or 0), 2)
-        paid    = round(float(data.get('amount_paid')  or 0), 2)
-        balance = round(total - paid, 2)
-        if total <= 0:
-            return jsonify({'error': 'Total amount must be greater than zero'}), 400
-        if balance < 0:
-            return jsonify({'error': 'Amount paid exceeds total'}), 400
-        inv_num = _next_inv_num(db)
-        status  = 'paid' if balance == 0 else ('partial' if paid > 0 else 'pending')
-        user    = g.current_user
-        db.execute(
-            "INSERT INTO debt_invoices (invoice_number,sale_id,receipt_number,"
-            "customer_id,customer_name,customer_phone,total_amount,amount_paid,"
-            "balance,status,due_date,cashier_id,cashier_name,notes) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (inv_num, data.get('sale_id'), data.get('receipt_number'),
-             data['customer_id'], cust['name'], cust.get('phone',''),
-             total, paid, balance, status,
-             data.get('due_date') or None,
-             user['id'], user.get('full_name') or user['username'],
-             data.get('notes',''))
-        )
-        inv_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-        if paid > 0:
-            pay_r = _next_pay_receipt(db)
-            db.execute(
-                "INSERT INTO debt_payments (payment_receipt,invoice_id,customer_id,"
-                "amount,payment_method,balance_before,balance_after,cashier_id,cashier_name,notes) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (pay_r, inv_id, data['customer_id'], paid,
-                 data.get('payment_method','cash'), total, balance,
-                 user['id'], user.get('full_name') or user['username'],
-                 f"Initial payment on {inv_num}")
-            )
-        db.commit()
-        return jsonify({'success': True, 'invoice_number': inv_num, 'invoice_id': inv_id, 'balance': balance})
+        user = g.current_user or {}
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.create_debt_invoice(data)
+        if result.get('error'):
+            return jsonify(result), 400
+        return jsonify(result)
     return _inner()
 
 
@@ -2695,46 +3483,123 @@ def pay_debt_invoice(inv_id):
     from backend.app import token_required
     @token_required
     def _inner():
-        data   = request.json or {}
-        amount = round(float(data.get('amount') or 0), 2)
-        if amount <= 0:
-            return jsonify({'error': 'Amount must be greater than zero'}), 400
-        db  = _get_db()
-        inv = _tr(db.execute("SELECT * FROM debt_invoices WHERE id=?", (inv_id,)).fetchone())
+        if not _perm('debt.collect'):
+            return jsonify({'error': 'Forbidden'}), 403
+        data = request.json or {}
+        db = _get_db()
+        inv = _tr(db.execute("SELECT cashier_id FROM debt_invoices WHERE id=?", (inv_id,)).fetchone())
         if not inv:
             return jsonify({'error': 'Invoice not found'}), 404
-        if inv['status'] in ('paid', 'cancelled'):
-            return jsonify({'error': f"Invoice is already {inv['status']}"}), 400
-        bal_before = round(float(inv['balance']), 2)
-        if amount > bal_before:
-            return jsonify({'error': f"Payment ({amount:,.2f}) exceeds balance ({bal_before:,.2f})"}), 400
-        bal_after  = round(bal_before - amount, 2)
-        new_paid   = round(float(inv['amount_paid']) + amount, 2)
-        new_status = 'paid' if bal_after == 0 else 'partial'
-        pay_r      = _next_pay_receipt(db)
-        user       = g.current_user
-        db.execute(
-            "INSERT INTO debt_payments (payment_receipt,invoice_id,customer_id,"
-            "amount,payment_method,balance_before,balance_after,cashier_id,cashier_name,notes) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (pay_r, inv_id, inv['customer_id'], amount,
-             data.get('payment_method','cash'), bal_before, bal_after,
-             user['id'], user.get('full_name') or user['username'],
-             data.get('notes',''))
+        if _perm('debt.view_own') and not _perm('debt.view'):
+            if int(inv.get('cashier_id') or 0) != int(g.current_user.get('id') or 0):
+                return jsonify({'error': 'Forbidden'}), 403
+        user = g.current_user or {}
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.record_debt_payment(
+            inv_id,
+            data.get('amount') or 0,
+            str(data.get('payment_method') or 'cash'),
+            str(data.get('notes') or ''),
+            str(data.get('payment_reference') or ''),
+            payment_date=str(data.get('payment_date') or ''),
+            offline=bool(data.get('offline')),
+            backdate_reason=str(data.get('backdate_reason') or ''),
         )
-        db.execute(
-            "UPDATE debt_invoices SET amount_paid=?,balance=?,status=?,updated_at=? WHERE id=?",
-            (new_paid, bal_after, new_status, datetime.now().isoformat(), inv_id)
+        if result.get('pending_approval'):
+            return jsonify(result), 202
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+    return _inner()
+
+
+def _debt_api():
+    from desktop.utils.api_client import APIClient
+    user = g.current_user or {}
+    api = APIClient()
+    api._role = (user.get('role') or '').lower()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or 'web'
+    return api
+
+
+@web.route('/api/debt/customers/<int:customer_id>/preview', methods=['POST'])
+def preview_customer_debt_payment(customer_id):
+    from backend.app import token_required
+    @token_required
+    def _inner():
+        if not _perm('debt.collect') and not _perm('debt.view'):
+            return jsonify({'error': 'Forbidden'}), 403
+        data = request.json or {}
+        result = _debt_api().preview_customer_payment(
+            customer_id,
+            data.get('amount') or 0,
+            str(data.get('mode') or 'auto'),
+            data.get('allocations') or [],
+            data.get('methods') or [],
         )
-        db.commit()
-        return jsonify({
-            'success': True,
-            'payment_receipt': pay_r,
-            'balance_before': bal_before,
-            'balance_after':  bal_after,
-            'status': new_status,
-            'invoice_number': inv['invoice_number'],
-        })
+        if result.get('error'):
+            return jsonify(result), 400
+        return jsonify(result)
+    return _inner()
+
+
+@web.route('/api/debt/customers/<int:customer_id>/collect', methods=['POST'])
+def collect_customer_debt_payment(customer_id):
+    from backend.app import token_required
+    @token_required
+    def _inner():
+        if not _perm('debt.collect'):
+            return jsonify({'error': 'Forbidden'}), 403
+        data = request.json or {}
+        result = _debt_api().collect_customer_payment(
+            customer_id,
+            data.get('amount') or 0,
+            mode=str(data.get('mode') or 'auto'),
+            allocations=data.get('allocations') or [],
+            methods=data.get('methods') or [],
+            notes=str(data.get('notes') or ''),
+            client_token=str(data.get('client_token') or ''),
+            from_credit=bool(data.get('from_credit')),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+    return _inner()
+
+
+@web.route('/api/debt/collections/<int:collection_id>/reverse', methods=['POST'])
+def reverse_customer_debt_collection(collection_id):
+    from backend.app import token_required
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _debt_api().reverse_debt_collection(
+            collection_id,
+            str(data.get('reason') or ''),
+            client_token=str(data.get('client_token') or ''),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+    return _inner()
+
+
+@web.route('/api/debt/customers/<int:customer_id>/statement', methods=['GET'])
+def customer_debt_statement(customer_id):
+    from backend.app import token_required
+    @token_required
+    def _inner():
+        if not _perm('debt.view') and not _perm('debt.view_own'):
+            return jsonify({'error': 'Forbidden'}), 403
+        result = _debt_api().get_customer_statement(customer_id)
+        if result.get('error'):
+            return jsonify(result), 404
+        return jsonify(result)
     return _inner()
 
 
@@ -2743,10 +3608,17 @@ def list_debt_payments():
     from backend.app import token_required
     @token_required
     def _inner():
+        own = _perm('debt.view_own') and not _perm('debt.view')
+        if not _perm('debt.view') and not own:
+            return jsonify({'error': 'Forbidden'}), 403
         db    = _get_db()
         start = request.args.get('start','')
         end   = request.args.get('end','')
         clauses, params = [], []
+        if own:
+            # A cashier sees only invoices they raised or payments they collected.
+            clauses.append("(di.cashier_id=? OR dp.cashier_id=?)")
+            params.extend([g.current_user.get('id')] * 2)
         if start: clauses.append("date(dp.created_at)>=?"); params.append(start)
         if end:   clauses.append("date(dp.created_at)<=?"); params.append(end)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -2762,91 +3634,1502 @@ def list_debt_payments():
     return _inner()
 
 
+def stock_receipt_rows(db, limit=300):
+    """Supplier deliveries stored as PURCHASE stock movements."""
+    try:
+        from desktop.utils.supplier_payables import ensure_schema
+        ensure_schema(db)
+    except Exception:
+        pass
+    try:
+        rows = db.execute(
+            """
+            SELECT m.id, m.product_id, m.product_name,
+                   m.qty_before, m.qty_change, m.qty_after,
+                   m.reference, m.reason, m.username, m.created_at,
+                   p.sku AS sku, p.barcode AS barcode, p.category AS category,
+                   p.unit AS unit, p.price AS price, p.cost_price AS cost_price,
+                   p.stock AS current_stock, p.min_stock AS min_stock,
+                   CASE
+                     WHEN m.reference LIKE 'RECEIVE_sup=%'
+                     THEN CAST(substr(m.reference, 13) AS INTEGER)
+                     ELSE NULL
+                   END AS supplier_id
+            FROM stock_movements m
+            LEFT JOIN products p ON p.id = m.product_id
+            WHERE m.movement_type = 'PURCHASE'
+            ORDER BY m.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    suppliers = {}
+    try:
+        for s in db.execute(
+            "SELECT id, name, phone, notes FROM suppliers"
+        ).fetchall():
+            suppliers[s['id']] = dict(s)
+    except sqlite3.OperationalError:
+        suppliers = {}
+    grouped = []
+    try:
+        headers = db.execute(
+            """
+            SELECT id, receipt_number, supplier_id, reference_note, notes,
+                   grand_total, username, created_at,
+                   COALESCE(status, 'posted') AS status,
+                   due_date, effective_date
+            FROM stock_receipts
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        for header in headers:
+            header = dict(header)
+            lines = [
+                dict(line) for line in db.execute(
+                    """
+                    SELECT l.product_id, l.product_name, l.quantity, l.unit_cost,
+                           l.line_total, COALESCE(l.returned_qty,0) AS returned_qty,
+                           p.sku, p.unit, p.price, p.cost_price,
+                           p.stock AS current_stock,
+                           m.qty_before AS old_stock, m.qty_after AS new_stock
+                    FROM stock_receipt_lines l
+                    LEFT JOIN products p ON p.id = l.product_id
+                    LEFT JOIN stock_movements m ON m.id = l.movement_id
+                    WHERE l.receipt_id=?
+                    ORDER BY l.id
+                    """,
+                    (header['id'],),
+                ).fetchall()
+            ]
+            supplier = suppliers.get(header.get('supplier_id')) or {}
+            names = [line.get('product_name') or 'Product' for line in lines]
+            grouped.append({
+                'id': header['id'],
+                'receipt_number': header.get('receipt_number'),
+                'product_name': names[0] if len(names) == 1 else f"{len(names)} products",
+                'qty_change': sum(float(line.get('quantity') or 0) for line in lines),
+                'reason': header.get('reference_note') or header.get('notes') or '',
+                'username': header.get('username') or '',
+                'created_at': header.get('created_at'),
+                'supplier_id': header.get('supplier_id'),
+                'supplier_name': (supplier.get('name') or '').strip(),
+                'supplier_phone': supplier.get('phone') or '',
+                'supplier_notes': supplier.get('notes') or '',
+                'grand_total': header.get('grand_total') or 0,
+                'reference': header.get('reference_note') or '',
+                'notes': header.get('notes') or '',
+                'status': header.get('status') or 'posted',
+                'lines': lines,
+                'grouped': True,
+                'due_date': header.get('due_date'),
+                'effective_date': header.get('effective_date'),
+            })
+        from desktop.utils.supplier_payables import annotate_receipts
+        grouped = annotate_receipts(db, grouped)
+    except sqlite3.OperationalError:
+        grouped = []
+    seen = {
+        str(item.get('receipt_number') or '')
+        for item in grouped if item.get('receipt_number')
+    }
+    out = list(grouped)
+    for row in rows:
+        item = dict(row)
+        supplier = suppliers.get(item.get('supplier_id')) or {}
+        name = (supplier.get('name') or '').strip()
+        reason = item.get('reason') or ''
+        if not name and 'Received from Supplier:' in reason:
+            rest = reason.split('Received from Supplier:', 1)[1].strip()
+            name = rest.split('—', 1)[0].split(' - ', 1)[0].strip()
+        item['supplier_name'] = name
+        item['supplier_phone'] = supplier.get('phone') or ''
+        item['supplier_notes'] = supplier.get('notes') or ''
+        reference = str(item.get('reference') or '')
+        receipt_no = reference.split('RCV=', 1)[1].strip() if 'RCV=' in reference else ''
+        if receipt_no and receipt_no in seen:
+            continue
+        item['receipt_number'] = receipt_no
+        out.append(item)
+    return out
+
+
+@web.route('/api/cloud/analytics/stock-receipts', methods=['GET'])
+def cloud_analytics_stock_receipts():
+    """Supplier receipts for the owner portal. This till returns its own saved receipts."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        org_id = (request.args.get('org_id') or '').strip()
+        if org_id:
+            try:
+                org_id, role, can_see_finance = _analytics_authorize()
+                from backend.cloud.platform_service import (
+                    analytics_list_deliveries,
+                    analytics_redact_payload,
+                )
+                payload = analytics_list_deliveries(org_id)
+                return jsonify(analytics_redact_payload(
+                    payload, can_see_finance=can_see_finance, role=role,
+                ))
+            except Exception as e:
+                return _cloud_exception(e, 502)
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        return jsonify({
+            'receipts': stock_receipt_rows(_get_db()),
+            'source': 'till',
+        })
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts', methods=['GET'])
+def list_stock_receipts():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        rows = stock_receipt_rows(_get_db())
+        if not _sees_cost():
+            from desktop.utils.security import redact_cost_fields
+            redact_cost_fields(rows)
+        return jsonify(rows)
+
+    return _inner()
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# INTERNAL CONSUMPTION
+# ══════════════════════════════════════════════════════════════════════════
+
+def _consumption_api():
+    from desktop.utils.api_client import APIClient
+    user = g.current_user or {}
+    api = APIClient()
+    api._role = (user.get('role') or '').lower()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or 'web'
+    return api
+
+
+@web.route('/api/departments', methods=['GET'])
+def list_departments_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not (_perm('consumption.create') or _perm('consumption.view_report')):
+            return jsonify({'error': 'Consumption access required'}), 403
+        return jsonify(_consumption_api().get_departments() or [])
+
+    return _inner()
+
+
+@web.route('/api/departments', methods=['POST'])
+def create_department_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _consumption_api().save_department(data.get('name') or '')
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/products/<int:product_id>/cost-quote', methods=['GET'])
+def product_cost_quote(product_id):
+    """FIFO cost of a quantity. Read only. Cost stays hidden from cashiers."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _sees_cost():
+            return jsonify({'error': 'Forbidden'}), 403
+        try:
+            qty = finite_float(request.args.get('qty') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Quantity must be a number.'}), 400
+        from desktop.utils.stock_layers import quote_available_cost
+        return jsonify(quote_available_cost(_get_db(), int(product_id), qty))
+
+    return _inner()
+
+
+@web.route('/api/consumptions', methods=['GET'])
+def list_consumptions_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not (_perm('consumption.view_report') or _perm('consumption.create')):
+            return jsonify({'error': 'Consumption access required'}), 403
+        filters = _report_filters()
+        rows = _consumption_api().get_consumptions(
+            filters['start'],
+            filters['end'],
+            department_id=filters['department_id'],
+            reason=filters['reason'],
+            include_voided=True,
+        )
+        return jsonify(rows or [])
+
+    return _inner()
+
+
+@web.route('/api/consumptions', methods=['POST'])
+def create_consumption_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _consumption_api().create_consumption(data)
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/consumptions/<int:cid>', methods=['PUT'])
+def edit_consumption_http(cid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _consumption_api().edit_consumption(cid, data)
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/consumptions/<int:cid>', methods=['GET'])
+def get_consumption_http(cid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not (_perm('consumption.create') or _perm('consumption.view_report')):
+            return jsonify({'error': 'Consumption access required'}), 403
+        row = _consumption_api().get_consumption(cid)
+        if not row:
+            return jsonify({'error': 'Consumption not found.'}), 404
+        return jsonify(row)
+
+    return _inner()
+
+
+@web.route('/api/consumptions/<int:cid>/void', methods=['POST'])
+def void_consumption_http(cid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _consumption_api().void_consumption(cid, data.get('reason') or '')
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/consumptions/<int:cid>/void-request', methods=['POST'])
+def request_consumption_void_http(cid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _consumption_api().request_consumption_void(cid, data.get('reason') or '')
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+def _report_filters():
+    def _int(name):
+        raw = (request.args.get(name) or '').strip()
+        return int(raw) if raw.isdigit() else None
+
+    return {
+        'start': request.args.get('start') or None,
+        'end': request.args.get('end') or None,
+        'department_id': _int('department_id'),
+        'user_id': _int('user_id'),
+        'product_id': _int('product_id'),
+        'reason': (request.args.get('reason') or '').strip() or None,
+    }
+
+
+@web.route('/api/consumptions/report', methods=['GET'])
+def consumption_report_http():
+    from backend.app import token_required
+    from desktop.utils.security import has_permission
+
+    @token_required
+    def _inner():
+        api = _consumption_api()
+        if not has_permission(g.current_user, 'consumption.view_report'):
+            return jsonify({'error': 'You cannot view the consumption report.'}), 403
+        filters = _report_filters()
+        return jsonify(api.get_consumption_report(
+            filters['start'] or str(date.today()),
+            filters['end'] or str(date.today()),
+            department_id=filters['department_id'],
+            user_id=filters['user_id'],
+            product_id=filters['product_id'],
+            reason=filters['reason'],
+            include_voided=True,
+        ))
+
+    return _inner()
+
+
+@web.route('/api/consumptions/report/export', methods=['GET', 'POST'])
+def consumption_report_export_http():
+    from backend.app import token_required
+    from desktop.utils.security import has_permission
+    from flask import send_file
+
+    @token_required
+    def _inner():
+        api = _consumption_api()
+        if not has_permission(g.current_user, 'consumption.export'):
+            return jsonify({'error': 'You cannot export the consumption report.'}), 403
+        export_password, password_error = _take_export_password()
+        if password_error:
+            return password_error
+        filters = _report_filters()
+        start = filters['start'] or str(date.today())
+        end = filters['end'] or start
+        data = api.get_consumption_report(
+            start, end,
+            department_id=filters['department_id'],
+            user_id=filters['user_id'],
+            product_id=filters['product_id'],
+            reason=filters['reason'],
+            include_voided=True,
+        )
+        from backend.report_export_service import export_consumption_report
+        user = g.current_user or {}
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx')
+        tmp.close()
+        path = export_consumption_report(
+            data.get('rows') or [],
+            shop_name='Shop',
+            start_date=start,
+            end_date=end,
+            generated_by=user.get('full_name') or user.get('username') or 'web',
+            filters=f'Date range {start} to {end}',
+            totals=data.get('totals') or {},
+            output_path=tmp.name,
+        )
+        return _sealed_attachment(
+            'xlsx', f'consumption-{start}-to-{end}.xlsx', export_password,
+            path=path, report='consumption', period=f'{start} to {end}',
+        )
+
+    return _inner()
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # STOCK ADJUSTMENT (web-accessible)
 # ══════════════════════════════════════════════════════════════════════════
 
+@web.route('/api/inventory-valuation', methods=['GET'])
+def inventory_valuation_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _sees_cost():
+            return jsonify({'error': 'Inventory valuation is not available for this login.'}), 403
+        from desktop.utils.stock_layers import inventory_valuation
+        return jsonify(inventory_valuation(_get_db()))
+
+    return _inner()
+
+
+@web.route('/api/products/<int:pid>/history', methods=['GET'])
+def product_history_http(pid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        return jsonify(_inventory_api().get_product_history(int(pid)))
+
+    return _inner()
+
+
+@web.route('/api/products/<int:pid>/sell-quote', methods=['GET'])
+def product_sell_quote_http(pid):
+    """Prices a quantity from its batches before payment."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'sales' not in _user_tabs() and 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Sales access required'}), 403
+        try:
+            qty = finite_float(request.args.get('qty') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Enter a valid quantity.'}), 400
+        result = _inventory_api().quote_product_sale(pid, qty)
+        if result.get('error'):
+            return jsonify(result), 400
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/products/<int:pid>/batch-allocation', methods=['POST'])
+def product_batch_allocation_http(pid):
+    """Preview selling named batches instead of the oldest stock."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'sales' not in _user_tabs():
+            return jsonify({'error': 'Sales access required'}), 403
+        data = request.json or {}
+        result = _inventory_api().quote_batch_override(
+            pid, data.get('picks') or [], data.get('reason') or '',
+        )
+        if result.get('error'):
+            status = 403 if 'cannot' in result['error'].lower() else 400
+            return jsonify(result), status
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/security/superadmin-pin', methods=['POST'])
+def set_superadmin_pin_http():
+    """The logged-in Super Admin replaces their own PIN. The PIN is not returned."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _inventory_api().set_my_superadmin_pin(data.get('pin') or '')
+        if result.get('error'):
+            return jsonify(result), 400
+        return jsonify({'success': True})
+
+    return _inner()
+
+
+@web.route('/api/security/authorise', methods=['POST'])
+def authorise_superadmin_pin_http():
+    """Check one Super Admin PIN for the action on screen. This does not run the action."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _inventory_api().authorise_with_superadmin_pin(
+            data.get('username') or '', data.get('pin') or '', data.get('action') or '',
+        )
+        if result.get('error'):
+            status = int(result.get('status') or (429 if result.get('locked') else 403))
+            return jsonify({
+                'error': result['error'],
+                'locked': bool(result.get('locked')),
+                'executed': False,
+                'verified': bool(result.get('verified')),
+            }), status
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/requests-centre/pending-count', methods=['GET'])
+def pending_reviews_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        return jsonify(_inventory_api().pending_reviews())
+
+    return _inner()
+
+
+@web.route('/api/batches', methods=['GET'])
+def list_batches_http():
+    """Shop-wide batch list. Same records as product history."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        return jsonify(_inventory_api().list_batches(request.args.get('q') or ''))
+
+    return _inner()
+
+
+@web.route('/api/cost-layers/<int:layer_id>/sell-price', methods=['POST'])
+def set_batch_sell_price_http(layer_id):
+    """Same batch selling-price change the till history screen uses."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        data = request.json or {}
+        if 'sell_price' not in data:
+            return jsonify({'error': 'Enter a selling price, or leave it blank to use the normal product price.'}), 400
+        result = _inventory_api().set_batch_selling_price(layer_id, data.get('sell_price'))
+        if result.get('error'):
+            status = 403 if 'cannot' in result['error'].lower() else 400
+            return jsonify(result), status
+        return jsonify(result)
+
+    return _inner()
+
+
 @web.route('/api/products/<int:pid>/adjust', methods=['POST'])
 def adjust_stock(pid):
+    """Same adjustment rules as the till. This route does not write stock itself."""
     from backend.app import token_required
     @token_required
     def _inner():
-        if g.current_user.get('role') != 'superadmin':
-            return jsonify({'error': 'Super-Admin access required'}), 403
-        data    = request.json or {}
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        data = request.json or {}
+        result = _inventory_api().adjust_stock(
+            pid,
+            data.get('new_qty', 0),
+            str(data.get('reason') or ''),
+            pin=data.get('pin') or None,
+            pin_username=data.get('pin_username') or '',
+            expected_stock=data.get('expected_stock'),
+            idempotency_key=str(data.get('client_token') or ''),
+            business_date=str(data.get('business_date') or ''),
+            offline=bool(data.get('offline')),
+            backdate_reason=str(data.get('backdate_reason') or ''),
+        )
+        if result.get('pending_approval'):
+            return jsonify(result), 202
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+    return _inner()
+
+
+def _web_superadmin_pin(db, data):
+    """A signed-in Super Admin is already authorized. Other roles are refused."""
+    if (g.current_user or {}).get('role') != 'superadmin':
+        return jsonify({'error': 'Super-Admin access required'}), 403
+    from desktop.utils.api_client import _audit
+    _audit(
+        (g.current_user or {}).get('id'),
+        (g.current_user or {}).get('username'),
+        'SUPERADMIN_SESSION_AUTH', 'security',
+        'pin_skipped=session',
+    )
+    return None
+
+
+@web.route('/api/suppliers', methods=['GET'])
+def list_suppliers_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if 'inventory' not in _user_tabs():
+            return jsonify({'error': 'Inventory access required'}), 403
+        from desktop.utils.api_client import APIClient
+        return jsonify(APIClient().get_suppliers() or [])
+
+    return _inner()
+
+
+@web.route('/api/suppliers', methods=['POST'])
+def create_supplier_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        user = g.current_user or {}
+        role = (user.get('role') or '').lower()
+        if role not in ('cashier', 'manager', 'admin', 'superadmin'):
+            return jsonify({'error': 'You cannot add a supplier.'}), 403
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = role
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.create_supplier({
+            'name': data.get('name') or '',
+            'phone': data.get('phone') or '',
+            'email': data.get('email') or '',
+            'address': data.get('address') or '',
+            'contact_name': data.get('contact_name') or '',
+            'tax_pin': data.get('tax_pin') or '',
+            'notes': data.get('notes') or '',
+        })
+        if result.get('error'):
+            return jsonify(result), 400
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/suppliers/<int:sid>', methods=['PUT'])
+def update_supplier_http(sid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        user = g.current_user or {}
+        from desktop.utils.security import has_permission
+        if not has_permission(user, 'supplier.manage'):
+            return jsonify({'error': 'You cannot edit a supplier.'}), 403
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.update_supplier(int(sid), {
+            'name': data.get('name'),
+            'phone': data.get('phone'),
+            'notes': data.get('notes'),
+        } if any(key in data for key in ('name', 'phone', 'notes')) else data)
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/products/<int:pid>/receive', methods=['POST'])
+def receive_stock_http(pid):
+    """Receive a supplier delivery. Same movement the till writes."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        user = g.current_user or {}
+        role = (user.get('role') or '').lower()
+        from desktop.utils.security import has_permission
+        if 'inventory' not in _user_tabs(user):
+            return jsonify({'error': 'Inventory access required'}), 403
+        if not has_permission(user, 'inventory.receive'):
+            return jsonify({'error': 'You cannot receive supplier stock.'}), 403
         try:
-            new_qty = float(data.get('new_qty', 0))
-            expected_stock = float(data['expected_stock'])
+            raw_qty = data.get('quantity') if data.get('quantity') is not None else data.get('qty')
+            if raw_qty in (None, ''):
+                raise ValueError('quantity required')
+            qty = finite_float(raw_qty)
         except (TypeError, ValueError):
-            return jsonify({'error': 'Invalid quantity'}), 400
-        except KeyError:
-            return jsonify({'error': 'Refresh stock and try again'}), 409
-        if new_qty < 0 or new_qty > 999999:
-            return jsonify({'error': 'Quantity is outside the allowed range'}), 400
-        reason  = (data.get('reason') or '').strip()
-        if not reason:
-            return jsonify({'error': 'Reason is required for stock adjustments'}), 400
-        db  = _get_db()
-        pin = str(data.get('pin') or '')
-        pin_row = db.execute(
-            "SELECT value FROM system_settings WHERE key='superadmin_pin_hash'"
-        ).fetchone()
-        stored_hash = str(pin_row[0] if pin_row else '')
-        if not stored_hash:
-            return jsonify({'error': 'Super-Admin PIN is not configured'}), 403
-        import hashlib
-        import hmac
-        supplied_hash = hashlib.pbkdf2_hmac(
-            'sha256', pin.encode(), b'MBT_POS_SUPERADMIN_SALT_2024', 200_000
-        ).hex()
-        if not hmac.compare_digest(supplied_hash, stored_hash):
-            return jsonify({'error': 'Incorrect Super-Admin PIN'}), 403
-        row = _tr(db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone())
-        if not row:
-            return jsonify({'error': 'Product not found'}), 404
-        old_qty    = float(row['stock'] or 0)
-        if abs(old_qty - expected_stock) > 0.00001:
-            return jsonify({
-                'error': 'Stock changed. Refresh and review the latest quantity.',
-                'current_stock': old_qty,
-            }), 409
-        qty_change = new_qty - old_qty
-        user       = g.current_user
-        changed = db.execute(
-            "UPDATE products SET stock=?, updated_at=? "
-            "WHERE id=? AND COALESCE(stock,0)=?",
-            (new_qty, datetime.now().isoformat(), pid, old_qty),
-        )
-        if changed.rowcount != 1:
-            db.rollback()
-            latest = db.execute(
-                "SELECT COALESCE(stock,0) FROM products WHERE id=?", (pid,)
-            ).fetchone()
-            return jsonify({
-                'error': 'Stock changed. Refresh and try again.',
-                'current_stock': float(latest[0] if latest else 0),
-            }), 409
-        db.execute(
-            "INSERT INTO stock_movements "
-            "(product_id,product_name,movement_type,qty_before,qty_change,"
-            "qty_after,reference,reason,user_id,username) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (pid, row['name'], 'SUPERADMIN_ADJUST', old_qty, qty_change, new_qty,
-             f"WEB_pid={pid}", reason, user['id'],
-             user.get('full_name') or user['username'])
-        )
-        movement_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            return jsonify({'error': 'Enter the quantity received'}), 400
+        supplier_id = data.get('supplier_id')
         try:
-            from desktop.utils.accounting_hooks import post_stock_adjust_journal
-            post_stock_adjust_journal(
-                db, product_id=pid, product_name=row['name'],
-                qty_change=qty_change, unit_cost=float(row['cost_price'] or 0),
-                reason=reason, movement_id=movement_id, user_id=user['id'],
-                username=user.get('full_name') or user['username'], safe=True,
-            )
-        except Exception:
-            current_app.logger.exception('web stock adjust accounting')
-        db.commit()
-        return jsonify({'success': True, 'old_stock': old_qty, 'new_stock': new_qty})
+            supplier_id = int(supplier_id) if supplier_id not in (None, '', 0, '0') else None
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Select a supplier'}), 400
+        unit_raw = data.get('unit_cost', data.get('cost_price'))
+        try:
+            unit_cost = None if unit_raw in (None, '') else finite_float(unit_raw)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Enter a valid unit cost'}), 400
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = role
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.receive_stock(
+            int(pid), qty,
+            supplier_id=supplier_id,
+            notes=str(data.get('notes') or '').strip(),
+            unit_cost=unit_cost,
+            client_token=str(data.get('client_token') or '').strip(),
+        )
+        if result.get('error'):
+            return jsonify(result), 400
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/sales/<int:sale_id>/return', methods=['POST'])
+def return_sale_http(sale_id):
+    """Return sale lines through the same rules the till uses."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        user = g.current_user or {}
+        role = (user.get('role') or '').lower()
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = role
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.return_sale(
+            int(sale_id),
+            data.get('items') or [],
+            str(data.get('reason') or ''),
+            refund_method=str(data.get('refund_method') or 'cash'),
+            client_token=str(data.get('client_token') or ''),
+            business_date=str(data.get('business_date') or ''),
+            offline=bool(data.get('offline')),
+            backdate_reason=str(data.get('backdate_reason') or ''),
+            pin=str(data.get('pin') or ''),
+            pin_username=str(data.get('pin_username') or ''),
+            condition=str(data.get('condition') or 'sellable'),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/debts/<int:invoice_id>/resolution', methods=['GET'])
+def debt_resolution_preview_http(invoice_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from desktop.utils.api_client import APIClient
+        user = g.current_user or {}
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or 'web'
+        result = api.debt_resolution_preview(int(invoice_id))
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/debts/<int:invoice_id>/cancel-sale', methods=['POST'])
+def cancel_sale_resolve_debt_http(invoice_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        from desktop.utils.api_client import APIClient
+        user = g.current_user or {}
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or 'web'
+        restore = data.get('restore')
+        result = api.cancel_sale_resolve_debt(
+            int(invoice_id),
+            str(data.get('reason') or ''),
+            refund_status=str(data.get('refund_status') or 'none'),
+            refund_method=str(data.get('refund_method') or ''),
+            refund_reference=str(data.get('refund_reference') or ''),
+            refund_amount=data.get('refund_amount'),
+            restore=restore if isinstance(restore, list) else None,
+            client_token=str(data.get('client_token') or ''),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/debt-payments/<int:payment_id>/reverse', methods=['POST'])
+def reverse_debt_payment_http(payment_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        from desktop.utils.api_client import APIClient
+        user = g.current_user or {}
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or 'web'
+        result = api.reverse_debt_payment(
+            int(payment_id),
+            str(data.get('reason') or ''),
+            money_outcome=str(data.get('money_outcome') or 'never_received'),
+            client_token=str(data.get('client_token') or ''),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/debt-payments/<int:payment_id>/reallocate', methods=['POST'])
+def reallocate_debt_payment_http(payment_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        from desktop.utils.api_client import APIClient
+        user = g.current_user or {}
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or 'web'
+        result = api.reallocate_debt_payment(
+            int(payment_id),
+            int(data.get('target_invoice_id') or 0),
+            str(data.get('reason') or ''),
+            client_token=str(data.get('client_token') or ''),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/debts/<int:invoice_id>/write-off', methods=['POST'])
+def write_off_debt_http(invoice_id):
+    """Write off a debt. No cash receipt is created."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        user = g.current_user or {}
+        role = (user.get('role') or '').lower()
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = role
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.write_off_debt(
+            int(invoice_id),
+            data.get('amount'),
+            str(data.get('reason') or ''),
+            pin=str(data.get('pin') or ''),
+            client_token=str(data.get('client_token') or ''),
+        )
+        if result.get('error'):
+            return jsonify(result), int(result.get('status') or 400)
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts', methods=['POST'])
+def create_stock_receipt():
+    """Save one supplier delivery with every product line. No extra PIN."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        user = g.current_user or {}
+        from desktop.utils.security import has_permission
+        if 'inventory' not in _user_tabs(user):
+            return jsonify({'error': 'Inventory access required'}), 403
+        if not has_permission(user, 'inventory.receive'):
+            return jsonify({'error': 'You cannot receive supplier stock.'}), 403
+        from desktop.utils.api_client import APIClient
+        api = APIClient()
+        api._role = (user.get('role') or '').lower()
+        api._user_id = user.get('id')
+        api._username = user.get('username') or user.get('full_name') or 'web'
+        result = api.receive_delivery(
+            data.get('supplier_id'),
+            data.get('lines') or [],
+            reference=str(data.get('reference') or ''),
+            notes=str(data.get('notes') or ''),
+            client_token=str(data.get('client_token') or ''),
+            payment_amount=data.get('payment_amount') or 0,
+            payment_method=str(data.get('payment_method') or ''),
+            payment_reference=str(data.get('payment_reference') or ''),
+            due_date=str(data.get('due_date') or ''),
+            effective_date=str(data.get('effective_date') or ''),
+            delivery_extra=data.get('delivery_extra'),
+            offline=bool(data.get('offline')),
+            backdate_reason=str(data.get('backdate_reason') or ''),
+        )
+        if result.get('pending_approval'):
+            return jsonify(result), 202
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/reverse', methods=['POST'])
+def reverse_stock_receipt_http(rid):
+    """Reverse one supplier delivery once. Stock moves back by the received quantities."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.reverse_stock_receipt(
+            int(rid),
+            reason=str(data.get('reason') or ''),
+            pin=str(data.get('pin') or ''),
+            client_token=str(data.get('client_token') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/lines/<int:pid>', methods=['POST'])
+def correct_stock_receipt_line_http(rid, pid):
+    """Correct one line. Stock changes by the difference, not the full quantity."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.correct_stock_receipt_line(
+            int(rid), int(pid), data.get('quantity'),
+            unit_cost=data.get('unit_cost'),
+            pin=str(data.get('pin') or ''),
+            reason=str(data.get('reason') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/document', methods=['GET'])
+def stock_receipt_document_http(rid):
+    """Goods-received note text. Printing does not post stock again."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _user_can('inventory'):
+            return jsonify({'error': 'Inventory access required'}), 403
+        api = _inventory_api()
+        receipt = api.get_stock_receipt(int(rid))
+        if receipt.get('error'):
+            return jsonify(receipt), int(receipt.get('status') or 404)
+        from desktop.utils.security import sees_product_cost
+        show_cost = sees_product_cost(g.current_user or {})
+        from printing.sheet import goods_received_lines
+        text = "\n".join(goods_received_lines(receipt, 48, show_cost=show_cost))
+        return jsonify({
+            'receipt_id': receipt.get('id'),
+            'receipt_number': receipt.get('receipt_number'),
+            'text': text,
+        })
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>', methods=['GET'])
+def get_stock_receipt_http(rid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _inventory_api()
+        result = api.get_stock_receipt(int(rid))
+        code = 200 if not result.get('error') else int(result.get('status') or 404)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/supplier-payables', methods=['GET'])
+def supplier_payables_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        user = g.current_user or {}
+        from desktop.utils.security import has_permission
+        if not has_permission(user, 'supplier.view'):
+            return jsonify({'error': 'Supplier balances are not available for this login.'}), 403
+        api = _inventory_api()
+        return jsonify(api.supplier_payable_summary(
+            request.args.get('start') or '',
+            request.args.get('end') or '',
+        ))
+
+    return _inner()
+
+
+@web.route('/api/supplier-payments', methods=['POST'])
+def supplier_payment_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.record_supplier_payment(
+            data.get('supplier_id'),
+            data.get('amount'),
+            method=str(data.get('method') or 'cash'),
+            reference=str(data.get('reference') or ''),
+            notes=str(data.get('notes') or ''),
+            mode=str(data.get('mode') or 'oldest'),
+            allocations=data.get('allocations') or [],
+            client_token=str(data.get('client_token') or ''),
+            paid_at=str(data.get('paid_at') or ''),
+            offline=bool(data.get('offline')),
+            backdate_reason=str(data.get('backdate_reason') or ''),
+        )
+        if result.get('pending_approval'):
+            return jsonify(result), 202
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/suppliers/<int:sid>/statement', methods=['GET'])
+def supplier_statement_http(sid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        user = g.current_user or {}
+        from desktop.utils.security import has_permission
+        if not has_permission(user, 'supplier.view'):
+            return jsonify({'error': 'Supplier balances are not available for this login.'}), 403
+        api = _inventory_api()
+        result = api.supplier_statement(int(sid))
+        code = 200 if not result.get('error') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/backdate', methods=['POST'])
+def backdate_stock_receipt_http(rid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.backdate_stock_receipt(
+            int(rid), str(data.get('effective_date') or ''), str(data.get('reason') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/header', methods=['POST'])
+def update_stock_receipt_header_http(rid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.update_stock_receipt_header(
+            int(rid),
+            reference=data.get('reference') if 'reference' in data else None,
+            notes=data.get('notes') if 'notes' in data else None,
+            due_date=data.get('due_date') if 'due_date' in data else None,
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/requests', methods=['POST'])
+def request_delivery_action_http(rid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.request_delivery_action(
+            int(rid), str(data.get('kind') or ''), str(data.get('reason') or ''),
+            str(data.get('requested_date') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/supplier-delivery-requests', methods=['GET'])
+def list_delivery_requests_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _inventory_api()
+        return jsonify(api.list_delivery_requests(request.args.get('status') or 'pending'))
+
+    return _inner()
+
+
+@web.route('/api/supplier-delivery-requests/<int:request_id>', methods=['POST'])
+def review_delivery_request_http(request_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.review_delivery_request(
+            int(request_id), str(data.get('decision') or ''),
+            str(data.get('note') or ''), str(data.get('pin') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-receipts/<int:rid>/lines/<int:pid>/return', methods=['POST'])
+def return_receipt_line_http(rid, pid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        api = _inventory_api()
+        result = api.return_receipt_line(
+            int(rid), int(pid), data.get('quantity'),
+            reason=str(data.get('reason') or ''),
+            pin=str(data.get('pin') or ''),
+            client_token=str(data.get('client_token') or ''),
+            business_date=str(data.get('business_date') or ''),
+            offline=bool(data.get('offline')),
+            backdate_reason=str(data.get('backdate_reason') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+def _inventory_api():
+    from desktop.utils.api_client import APIClient
+    user = g.current_user or {}
+    api = APIClient()
+    api._role = (user.get('role') or '').lower()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or 'web'
+    return api
+
+
+def _receipts_tab_allowed(user) -> bool:
+    """Receipts opens only when that tab is saved on the account. Super Admin keeps it."""
+    return 'receipts' in _user_tabs(user)
+
+
+@web.route('/api/receipts', methods=['GET'])
+def list_receipts_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.receipts_centre import list_receipts
+        user = g.current_user or {}
+        if not _receipts_tab_allowed(user):
+            return jsonify({'error': 'You cannot open receipts.'}), 403
+        role = (user.get('role') or '').lower()
+        try:
+            limit = int(request.args.get('limit') or 50)
+            offset = int(request.args.get('offset') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Page size is not a number.'}), 400
+        data = list_receipts(
+            _get_db(),
+            can_sales=_user_can('sales', user),
+            can_consumption=role in ('manager', 'admin', 'superadmin') or _user_can('consumption', user),
+            can_inventory=role in ('manager', 'admin', 'superadmin'),
+            can_adjustments=_user_can('inventory', user) or _user_can('sales', user),
+            can_debt=_user_can('debt', user),
+            can_finance=role in ('manager', 'admin', 'superadmin') or _user_can('reports', user),
+            can_approvals=_user_can('sales', user),
+            username=user.get('username') or '',
+            kind=request.args.get('type') or request.args.get('kind') or '',
+            status=request.args.get('status') or '',
+            query=request.args.get('q') or '',
+            start=request.args.get('start') or '',
+            end=request.args.get('end') or '',
+            limit=limit,
+            offset=offset,
+        )
+        return jsonify(data)
+
+    return _inner()
+
+
+@web.route('/api/receipts/<kind>/<int:record_id>', methods=['GET'])
+def receipt_detail_http(kind, record_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.receipts_centre import receipt_detail
+        user = g.current_user or {}
+        if not _receipts_tab_allowed(user):
+            return jsonify({'error': 'You cannot open receipts.'}), 403
+        role = (user.get('role') or '').lower()
+        gates = {
+            'sale': _user_can('sales', user),
+            'consumption': role in ('manager', 'admin', 'superadmin'),
+            'supplier': role in ('manager', 'admin', 'superadmin'),
+            'debt_payment': _user_can('debt', user) or _user_can('sales', user),
+            'expense': role in ('manager', 'admin', 'superadmin'),
+            'stock_adjustment': _user_can('sales', user) or role in ('manager', 'admin', 'superadmin'),
+            'approval': _user_can('sales', user),
+        }
+        if not gates.get((kind or '').lower()):
+            return jsonify({'error': 'You cannot open this receipt.'}), 403
+        detail = receipt_detail(
+            _get_db(), kind, record_id,
+            show_cost=role in ('admin', 'superadmin', 'manager'),
+        )
+        if not detail:
+            return jsonify({'error': 'Receipt not found.'}), 404
+        return jsonify(detail)
+
+    return _inner()
+
+
+@web.route('/api/receipts/<kind>/<int:record_id>/restore', methods=['POST'])
+def restore_receipt_http(kind, record_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        user = g.current_user or {}
+        role = (user.get('role') or '').lower()
+        if role != 'superadmin':
+            return jsonify({'error': 'Only a signed-in Super Admin can restore a receipt.'}), 403
+        data = request.json or {}
+        reason = (data.get('reason') or '').strip()
+        from desktop.utils.api_client import APIClient
+        client = APIClient()
+        client._role = role
+        client._user_id = user.get('id')
+        client._username = user.get('username') or user.get('full_name') or ''
+        kind_name = (kind or '').lower()
+        if kind_name == 'sale':
+            result = client.unvoid_sale(record_id, reason)
+        elif kind_name == 'consumption':
+            result = client.unvoid_consumption(record_id, reason)
+        else:
+            return jsonify({
+                'error': (
+                    'This receipt type cannot be voided, so there is no restoration. '
+                    'Supplier deliveries, expenses, debt repayments, and stock adjustments '
+                    'keep their original records.'
+                ),
+            }), 409
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/products/<int:pid>/image', methods=['POST'])
+def upload_product_image(pid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        user = g.current_user or {}
+        role = (user.get('role') or '').lower()
+        from desktop.utils.security import has_permission
+        known = ('cashier', 'viewer', 'manager', 'admin', 'superadmin')
+        if role not in known or not has_permission(user, 'inventory.edit_info'):
+            return jsonify({'error': 'You cannot change a product photograph.'}), 403
+        from desktop.utils.product_photo import MAX_IMAGE_BYTES
+        from desktop.utils.api_client import APIClient
+        upload = request.files.get('image')
+        if not upload or not upload.filename:
+            return jsonify({'error': 'Choose a photograph.'}), 400
+        data = upload.read(MAX_IMAGE_BYTES + 1)
+        client = APIClient()
+        client._role = role
+        client._user_id = user.get('id')
+        client._username = user.get('username') or user.get('full_name') or ''
+        result = client.save_product_image_bytes(pid, data, upload_name=upload.filename)
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/products/<int:pid>/image', methods=['DELETE'])
+def clear_product_image_http(pid):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        user = g.current_user or {}
+        from desktop.utils.api_client import APIClient
+        client = APIClient()
+        client._role = (user.get('role') or '').lower()
+        client._user_id = user.get('id')
+        client._username = user.get('username') or user.get('full_name') or ''
+        result = client.clear_product_image(pid)
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stock-adjustment-requests', methods=['GET', 'POST'])
+def stock_adjustment_requests():
+    """Cashiers ask for a stock change. The request does not change stock."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _inventory_api()
+        if request.method == 'GET':
+            if api._role not in ('cashier', 'manager', 'admin', 'superadmin'):
+                return jsonify({'error': 'You cannot view adjustment requests.'}), 403
+            status = (request.args.get('status') or '').strip()
+            return jsonify(api.list_stock_adjustment_requests(status))
+        if api._role not in ('cashier', 'manager', 'admin', 'superadmin'):
+            return jsonify({'error': 'You cannot request a stock adjustment.'}), 403
+        data = request.json or {}
+        result = api.request_stock_adjustment(
+            data.get('product_id'), data.get('requested_qty'), data.get('reason') or '',
+        )
+        code = 200 if result.get('success') else 400
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stocktakes', methods=['GET', 'POST'])
+def stocktakes_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _inventory_api()
+        if request.method == 'GET':
+            result = api.list_stocktakes()
+            code = 200 if 'stocktakes' in result else int(result.get('status') or 400)
+            return jsonify(result), code
+        result = api.start_stocktake((request.json or {}).get('name') or '')
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stocktakes/<int:stocktake_id>', methods=['GET'])
+def stocktake_detail_http(stocktake_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        result = _inventory_api().get_stocktake(stocktake_id)
+        code = 200 if result.get('id') else int(result.get('status') or 404)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stocktakes/<int:stocktake_id>/counts', methods=['POST'])
+def stocktake_count_http(stocktake_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _inventory_api().record_stocktake_count(
+            stocktake_id, data.get('product_id'), data.get('counted_qty'),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/stocktakes/<int:stocktake_id>/apply', methods=['POST'])
+def stocktake_apply_http(stocktake_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _inventory_api().apply_stocktake(
+            stocktake_id, str(data.get('business_date') or ''),
+            backdate_reason=str(data.get('backdate_reason') or ''),
+        )
+        code = 200 if result.get('success') else int(result.get('status') or 400)
+        return jsonify(result), code
+
+    return _inner()
+
+
+@web.route('/api/sync/status', methods=['GET'])
+def sync_status_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        return jsonify(_inventory_api().sync_status())
+
+    return _inner()
+
+
+@web.route('/api/stock-adjustment-requests/<int:request_id>/review', methods=['POST'])
+def review_stock_adjustment_request(request_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _inventory_api()
+        data = request.json or {}
+        result = api.review_stock_adjustment(
+            request_id, data.get('decision') or '', data.get('note') or '',
+            pin=str(data.get('pin') or ''),
+        )
+        code = 200 if result.get('success') else 400
+        if 'Super-Admin' in (result.get('error') or ''):
+            code = 403
+        return jsonify(result), code
+
     return _inner()
 
 
@@ -2861,15 +5144,22 @@ def html_report():
     def _inner():
         from flask import Response
         import json as _json
+        if not _perm('reports.view_all'):
+            return jsonify({'error': 'Forbidden'}), 403
 
         rdate = request.args.get('date', str(date.today()))
+        try:
+            # MBT-014: the date is echoed into the report; accept real dates only.
+            rdate = date.fromisoformat(str(rdate).strip()).isoformat()
+        except ValueError:
+            return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
         db    = _get_db()
 
         # ── Gather data ────────────────────────────────────────────────────
         summary = _tr(db.execute(
             "SELECT COUNT(*) as cnt, COALESCE(SUM(total),0) as rev, "
             "COALESCE(SUM(discount),0) as disc, COALESCE(SUM(tax),0) as tax "
-            "FROM sales WHERE date(created_at)=? AND status='completed'",
+            f"FROM sales WHERE {_sale_business_day()}=? AND status='completed'",
             (rdate,)).fetchone()) or {}
 
         # Top products
@@ -2877,7 +5167,7 @@ def html_report():
             "SELECT si.product_name, SUM(si.quantity) as qty, "
             "SUM(si.total) as revenue "
             "FROM sale_items si JOIN sales s ON si.sale_id=s.id "
-            "WHERE date(s.created_at)=? AND s.status='completed' "
+            f"WHERE {_sale_business_day('s')}=? AND s.status='completed' "
             "GROUP BY si.product_name ORDER BY revenue DESC LIMIT 10",
             (rdate,)).fetchall())
 
@@ -2898,7 +5188,8 @@ def html_report():
         # Low stock
         low_stock = _trs(db.execute(
             "SELECT name, stock, min_stock, unit FROM products "
-            "WHERE stock<=min_stock AND is_active=1 ORDER BY stock ASC LIMIT 10"
+            "WHERE stock>0 AND COALESCE(min_stock,0)>0 AND stock<=min_stock AND is_active=1 "
+            "ORDER BY stock ASC LIMIT 10"
         ).fetchall())
 
         # Settings
@@ -2915,9 +5206,24 @@ def html_report():
         address  = cfg.get('shop_address', '')
 
         # ── Build HTML ─────────────────────────────────────────────────────
-        top_json    = _json.dumps(top)
-        hourly_json = _json.dumps(hourly)
-        pay_json    = _json.dumps(by_pay)
+        import secrets as _secrets
+        from html import escape as _esc
+
+        def _js(value) -> str:
+            """JSON safe inside <script>: no '</script>', '<!--' or line-separator breakouts."""
+            return (_json.dumps(value)
+                    .replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+                    .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029'))
+
+        nonce       = _secrets.token_urlsafe(16)
+        top_json    = _js(top)
+        hourly_json = _js(hourly)
+        pay_json    = _js(by_pay)
+        currency_js = _js(str(currency))
+        # Every database-sourced string is HTML-escaped before it reaches markup.
+        shop_h, rdate_h = _esc(str(shop)), _esc(str(rdate))
+        address_h, phone_h = _esc(str(address)), _esc(str(phone))
+        currency_h = _esc(str(currency))
 
         rev   = float(summary.get('rev', 0))
         cnt   = int(summary.get('cnt', 0))
@@ -2926,9 +5232,9 @@ def html_report():
         avg   = round(rev / cnt, 2) if cnt > 0 else 0
 
         low_rows = ''.join(
-            f'<tr><td>{r["name"]}</td>'
-            f'<td style="color:#ef4444;font-weight:700">{r["stock"]} {r.get("unit","pcs")}</td>'
-            f'<td style="color:#9ca3af">min {r["min_stock"]}</td></tr>'
+            f'<tr><td>{_esc(str(r["name"]))}</td>'
+            f'<td style="color:#ef4444;font-weight:700">{_esc(str(r["stock"]))} {_esc(str(r.get("unit") or "pcs"))}</td>'
+            f'<td style="color:#9ca3af">min {_esc(str(r["min_stock"]))}</td></tr>'
             for r in low_stock
         ) or '<tr><td colspan="3" style="color:#10b981">All stock levels OK ✓</td></tr>'
 
@@ -2937,8 +5243,9 @@ def html_report():
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sales Report — {shop} — {rdate}</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{nonce}' https://cdnjs.cloudflare.com; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Sales Report — {shop_h} — {rdate_h}</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js" integrity="sha512-SIMGYRUjwY8+gKg7nn9EItdD8LCADSDfJNutF9TPrvEo86sQmFMh6MyralfIyhADlajSxqc7G0gs7+MwWF/ogQ==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
 body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
@@ -2974,17 +5281,17 @@ tr:hover td{{background:#263247}}
 <body>
 <div class="container">
   <div class="header">
-    <div class="shop-name">{shop}</div>
-    {"<div class='shop-meta'>" + address + "</div>" if address else ""}
-    {"<div class='shop-meta'>" + phone + "</div>" if phone else ""}
-    <div class="report-date">Daily Sales Report &nbsp;·&nbsp; {rdate} &nbsp;·&nbsp;
+    <div class="shop-name">{shop_h}</div>
+    {"<div class='shop-meta'>" + address_h + "</div>" if address else ""}
+    {"<div class='shop-meta'>" + phone_h + "</div>" if phone else ""}
+    <div class="report-date">Daily Sales Report &nbsp;·&nbsp; {rdate_h} &nbsp;·&nbsp;
       Generated {datetime.now().strftime("%Y-%m-%d %H:%M")}</div>
   </div>
 
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Total Revenue</div>
-      <div class="kpi-value" style="font-size:20px">{currency} {rev:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px">{currency_h} {rev:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Transactions</div>
@@ -2992,15 +5299,15 @@ tr:hover td{{background:#263247}}
     </div>
     <div class="kpi">
       <div class="kpi-label">Avg Transaction</div>
-      <div class="kpi-value" style="font-size:20px">{currency} {avg:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px">{currency_h} {avg:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Discounts Given</div>
-      <div class="kpi-value" style="font-size:20px;color:#f59e0b">{currency} {disc:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px;color:#f59e0b">{currency_h} {disc:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Tax Collected</div>
-      <div class="kpi-value" style="font-size:20px">{currency} {tax:,.2f}</div>
+      <div class="kpi-value" style="font-size:20px">{currency_h} {tax:,.2f}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Low Stock Items</div>
@@ -3024,7 +5331,7 @@ tr:hover td{{background:#263247}}
     <table>
       <thead><tr><th>Product</th><th>Units Sold</th><th>Revenue</th></tr></thead>
       <tbody>
-        {"".join(f'<tr><td>{p["product_name"]}</td><td>{float(p["qty"]):g}</td><td>{currency} {float(p["revenue"]):,.2f}</td></tr>' for p in top)
+        {"".join(f'<tr><td>{_esc(str(p["product_name"]))}</td><td>{float(p["qty"]):g}</td><td>{currency_h} {float(p["revenue"]):,.2f}</td></tr>' for p in top)
          or "<tr><td colspan='3' style='color:#64748b'>No sales today</td></tr>"}
       </tbody>
     </table>
@@ -3042,10 +5349,10 @@ tr:hover td{{background:#263247}}
     MBT POS &nbsp;·&nbsp; MugoByte Technologies &nbsp;·&nbsp; mugobyte.com
   </div>
 </div>
-<script>
+<script nonce="{nonce}">
 const hourly = {hourly_json};
 const payData = {pay_json};
-const currency = "{currency}";
+const currency = {currency_js};
 
 new Chart(document.getElementById('hourlyChart'), {{
   type: 'bar',
@@ -3094,6 +5401,11 @@ new Chart(document.getElementById('payChart'), {{
             html,
             mimetype='text/html',
             headers={
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': (
+                    f"default-src 'none'; script-src 'nonce-{nonce}' https://cdnjs.cloudflare.com; "
+                    "style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+                ),
                 'Content-Disposition':
                     f'attachment; filename="MBT_Report_{rdate}.html"'
             }
@@ -3194,7 +5506,7 @@ def _app_version_info():
         'build': 'RC-2026-07-21-v3.0.0-rc1',
         'build_date': '2026-07-21',
         'exe': 'MBT_POS.exe',
-        'download_url': 'https://github.com/MugoJnr/mbt-pos/releases/latest/download/MBT_POS_Setup.exe',
+        'download_url': _public_installer_url(),
     }
     try:
         if os.path.isfile(ver_path):
@@ -3212,6 +5524,56 @@ def _app_version_info():
     return info
 
 
+_HASHED_ASSET = re.compile(r'-[A-Za-z0-9_-]{8,}\.(?:js|css)$', re.IGNORECASE)
+
+
+def _mark_uncached(response):
+    """HTML and version checks must revalidate. A long cache hides a new dashboard."""
+    response.headers['Cache-Control'] = 'no-cache, must-revalidate'
+    response.headers['Pragma'] = 'no-cache'
+    return response
+
+
+def _mark_fresh(response):
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+def _mark_hashed_asset(response, filename: str):
+    if _HASHED_ASSET.search(filename or ''):
+        response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    else:
+        _mark_uncached(response)
+    return response
+
+
+def _dashboard_entry_script(dist_dir: str) -> str:
+    index = os.path.join(dist_dir, 'index.html')
+    if not os.path.isfile(index):
+        return ''
+    try:
+        with open(index, 'r', encoding='utf-8') as handle:
+            text = handle.read()
+    except OSError:
+        return ''
+    match = re.search(r'src="(/assets/[^"]+\.js)"', text)
+    return match.group(1) if match else ''
+
+
+def _dashboard_release() -> dict:
+    """Identity of the dashboard this process is serving, not the page already open."""
+    info = _app_version_info()
+    dist = _active_dist_dir() if _dist_ready() else ''
+    entry = _dashboard_entry_script(dist) if dist else ''
+    asset_path = ''
+    if entry.startswith('/assets/'):
+        asset_path = os.path.join(dist, 'assets', os.path.basename(entry))
+    info['entry_script'] = entry
+    info['asset_ready'] = bool(entry) and os.path.isfile(asset_path)
+    info['dashboard'] = _spa_app_name() if dist else ''
+    return info
+
+
 def _push_notification(db, ntype, title, body='', severity='info', link=''):
     db.execute(
         "INSERT INTO cc_notifications (type, title, body, severity, link) VALUES (?,?,?,?,?)",
@@ -3219,35 +5581,41 @@ def _push_notification(db, ntype, title, body='', severity='info', link=''):
     )
 
 
-def _today_profit(db, day=None):
+def _profit_detail(db, day=None):
     day = day or str(date.today())
-    row = db.execute("""
-        SELECT COALESCE(SUM(
-            si.total - (si.quantity * COALESCE(p.cost_price, 0))
-        ), 0) AS profit
-        FROM sale_items si
-        JOIN sales s ON si.sale_id = s.id
-        LEFT JOIN products p ON si.product_id = p.id
-        WHERE date(s.created_at)=? AND s.status='completed'
-    """, (day,)).fetchone()
-    return float(row[0] if row else 0)
+    from desktop.utils.stock_layers import period_profit
+    try:
+        return period_profit(db, day, day)
+    except Exception:
+        return {
+            'profit': 0.0, 'revenue_costed': 0.0, 'cogs': 0.0,
+            'uncosted_revenue': 0.0, 'uncosted_lines': 0, 'uncosted_units': 0,
+            'uncosted_products': 0, 'costed_lines': 0,
+        }
+
+
+def _today_profit(db, day=None):
+    return float(_profit_detail(db, day).get('profit') or 0)
 
 
 def _inventory_value(db):
-    row = db.execute("""
-        SELECT COALESCE(SUM(stock * COALESCE(NULLIF(cost_price,0), price, 0)), 0)
-        FROM products WHERE is_active=1
-    """).fetchone()
-    return float(row[0] if row else 0)
+    """Cost value of stock on hand. Selling price is not used as a cost."""
+    from desktop.utils.financials import compute_financials
+    from datetime import date as _date
+    today = str(_date.today())
+    try:
+        return float(compute_financials(db, today, today).get('inventory_cost_value') or 0)
+    except Exception:
+        return 0.0
 
 
 def _month_revenue(db):
     today = date.today()
     start = today.replace(day=1).isoformat()
     end = today.isoformat()
-    row = db.execute("""
+    row = db.execute(f"""
         SELECT COALESCE(SUM(total),0) FROM sales
-        WHERE date(created_at) BETWEEN ? AND ? AND status='completed'
+        WHERE {_sale_business_day()} BETWEEN ? AND ? AND status='completed'
     """, (start, end)).fetchone()
     return float(row[0] if row else 0)
 
@@ -3294,7 +5662,8 @@ def _seed_live_notifications(db):
     if cnt:
         return
     low = db.execute(
-        "SELECT COUNT(*) FROM products WHERE is_active=1 AND stock<=min_stock"
+        "SELECT COUNT(*) FROM products WHERE is_active=1 AND stock>0 "
+        "AND COALESCE(min_stock,0)>0 AND stock<=min_stock"
     ).fetchone()[0]
     if low:
         _push_notification(
@@ -3324,7 +5693,150 @@ def _seed_live_notifications(db):
 
 @web.route('/api/version', methods=['GET'])
 def api_version():
-    return jsonify(_app_version_info())
+    return _mark_fresh(jsonify(_app_version_info()))
+
+
+@web.route('/api/dashboard-version', methods=['GET'])
+def dashboard_version():
+    """The release this server is serving. Browsers must not cache the answer."""
+    return _mark_fresh(jsonify(_dashboard_release()))
+
+
+@web.route('/api/updates/status', methods=['GET'])
+def updates_status():
+    """Tell the dashboard whether a newer till release exists. Does not install it."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.shop_update import classify_release, load_release_feed
+        installed = _app_version_info()
+        release, reachable = load_release_feed()
+        body = classify_release(installed.get('version') or '', release, reachable=reachable)
+        body['installed_build'] = installed.get('build') or ''
+        from backend.update_progress import read_update_progress
+        from backend.shop_update import parse_version
+        progress = read_update_progress()
+        installed_v = parse_version(installed.get('version'))
+        progress_v = parse_version(progress.get('version'))
+        if (
+            progress.get('state') in ('complete', 'available', 'installing')
+            and installed_v and progress_v and progress_v <= installed_v
+        ):
+            progress = {
+                'kind': 'till', 'state': 'idle', 'percent': None,
+                'version': '', 'message': '',
+            }
+        body['till_download'] = {
+            'state': progress.get('state') or 'idle',
+            'percent': progress.get('percent'),
+            'version': progress.get('version') or '',
+            'message': progress.get('message') or '',
+        }
+        return jsonify(body)
+    return _inner()
+
+
+def _void_json(result: dict):
+    """Workflow status stays in the body. HTTP status is a separate number."""
+    code = result.pop('http_status', None)
+    if code is None:
+        code = 400 if result.get('error') else 200
+    return jsonify(result), int(code)
+
+
+def _void_user():
+    user = g.current_user or {}
+    return {
+        'id': user.get('id'),
+        'username': user.get('username') or user.get('full_name') or '',
+        'full_name': user.get('full_name') or '',
+        'role': (user.get('role') or '').lower(),
+    }
+
+
+@web.route('/api/void-requests', methods=['GET'])
+def list_void_requests_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.void_requests import list_void_requests
+        db = _get_db()
+        _ensure_command_center_schema(db)
+        result = list_void_requests(db, _void_user(), request.args)
+        return _void_json(result)
+    return _inner()
+
+
+@web.route('/api/void-requests/<int:request_id>', methods=['GET'])
+def get_void_request_http(request_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.void_requests import get_void_request
+        db = _get_db()
+        _ensure_command_center_schema(db)
+        result = get_void_request(db, _void_user(), request_id)
+        return _void_json(result)
+    return _inner()
+
+
+@web.route('/api/void-requests/<int:request_id>', methods=['PUT'])
+def correct_void_request_http(request_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.app import log_action
+        from backend.void_requests import correct_void_request
+        db = _get_db()
+        _ensure_command_center_schema(db)
+        reason = ((request.json or {}).get('reason') or '').strip()
+        result = correct_void_request(db, _void_user(), request_id, reason)
+        if result.get('success'):
+            db.commit()
+            log_action('VOID_REQUEST_CORRECTED', 'sales', f'approval={request_id}')
+        return _void_json(result)
+    return _inner()
+
+
+@web.route('/api/void-requests/<int:request_id>/resubmit', methods=['POST'])
+def resubmit_void_request_http(request_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.app import log_action
+        from backend.void_requests import resubmit_void_request
+        db = _get_db()
+        _ensure_command_center_schema(db)
+        result = resubmit_void_request(db, _void_user(), request_id)
+        if result.get('success'):
+            db.commit()
+            log_action('VOID_REQUEST_RESUBMITTED', 'sales', f'approval={request_id}')
+        return _void_json(result)
+    return _inner()
+
+
+@web.route('/api/void-requests/<int:request_id>/return', methods=['POST'])
+def return_void_request_http(request_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from backend.app import log_action
+        from backend.void_requests import return_void_request
+        db = _get_db()
+        _ensure_command_center_schema(db)
+        note = ((request.json or {}).get('note') or '').strip()
+        result = return_void_request(db, _void_user(), request_id, note)
+        if result.get('success'):
+            db.commit()
+            log_action('VOID_REQUEST_RETURNED', 'sales', f'approval={request_id}')
+        return _void_json(result)
+    return _inner()
 
 
 @web.route('/api/command-center/summary', methods=['GET'])
@@ -3337,7 +5849,7 @@ def cc_summary():
         today = str(date.today())
         user = g.current_user or {}
         role = (user.get('role') or '').lower()
-        sales_clause = "date(created_at)=? AND COALESCE(status,'completed')='completed'"
+        sales_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed')='completed'"
         params = [today]
         if role == 'cashier' and user.get('id'):
             sales_clause += " AND cashier_id=?"
@@ -3349,13 +5861,17 @@ def cc_summary():
             FROM sales WHERE {sales_clause}
         """, params).fetchone()) or {}
         debt_total = None
-        if _user_can('debt', user):
+        if _perm('debt.view') or _perm('debt.view_own'):
+            own = _perm('debt.view_own') and not _perm('debt.view')
+            scope = " AND cashier_id=?" if own else ""
+            scope_params = (user.get('id'),) if own else ()
             debt = _tr(db.execute(
                 "SELECT COALESCE(SUM(balance),0) as total FROM debt_invoices "
-                "WHERE status NOT IN ('paid','cancelled')"
+                "WHERE status NOT IN ('paid','cancelled')" + scope, scope_params
             ).fetchone()) or {}
             debt_total = float(debt.get('total') or 0)
-        profit = _today_profit(db, today) if _user_can('reports', user) else None
+        profit_detail = _profit_detail(db, today) if _user_can('reports', user) else None
+        profit = None if profit_detail is None else profit_detail.get('profit')
         inv_val = _inventory_value(db) if _user_can('inventory_value', user) else None
         month_rev = _month_revenue(db) if _user_can('reports', user) else None
         expenses = _month_expenses_proxy(db) if _user_can('reports', user) or _user_can('accounting', user) else None
@@ -3363,8 +5879,10 @@ def cc_summary():
         if expenses is not None:
             cash_flow = float(sales.get('revenue') or 0) - float(expenses) / max(date.today().day, 1)
 
+        from desktop.utils.security import sees_management_figures
+        sees_finance = sees_management_figures(user)
         by_payment = []
-        if _user_can('payments', user) or _user_can('sales', user):
+        if sees_finance and (_user_can('payments', user) or _user_can('sales', user)):
             by_payment = _trs(db.execute(f"""
                 SELECT payment_method, COUNT(*) as count, COALESCE(SUM(total),0) as total
                 FROM sales WHERE {sales_clause}
@@ -3373,22 +5891,22 @@ def cc_summary():
 
         top_products = []
         top_categories = []
-        if _user_can('reports', user) or _user_can('sales', user):
-            top_products = _trs(db.execute("""
+        if sees_finance and (_user_can('reports', user) or _user_can('sales', user)):
+            top_products = _trs(db.execute(f"""
                 SELECT si.product_name as name, SUM(si.quantity) as qty,
                        COALESCE(SUM(si.total),0) as revenue
                 FROM sale_items si JOIN sales s ON si.sale_id=s.id
-                WHERE date(s.created_at)=? AND COALESCE(s.status,'completed')='completed'
+                WHERE {_sale_business_day('s')}=? AND COALESCE(s.status,'completed')='completed'
                 GROUP BY si.product_name ORDER BY revenue DESC LIMIT 8
             """, (today,)).fetchall())
             try:
-                top_categories = _trs(db.execute("""
+                top_categories = _trs(db.execute(f"""
                     SELECT COALESCE(NULLIF(TRIM(p.category),''), 'Uncategorized') as name,
                            SUM(si.quantity) as qty, COALESCE(SUM(si.total),0) as revenue
                     FROM sale_items si
                     JOIN sales s ON si.sale_id=s.id
                     LEFT JOIN products p ON p.id=si.product_id
-                    WHERE date(s.created_at)=? AND COALESCE(s.status,'completed')='completed'
+                    WHERE {_sale_business_day('s')}=? AND COALESCE(s.status,'completed')='completed'
                     GROUP BY 1 ORDER BY revenue DESC LIMIT 8
                 """, (today,)).fetchall())
             except Exception:
@@ -3398,7 +5916,8 @@ def cc_summary():
         if _user_can('inventory', user):
             try:
                 low_stock = int(db.execute(
-                    "SELECT COUNT(*) FROM products WHERE COALESCE(is_active,1)=1 AND stock<=min_stock"
+                    "SELECT COUNT(*) FROM products WHERE COALESCE(is_active,1)=1 "
+            "AND stock>0 AND COALESCE(min_stock,0)>0 AND stock<=min_stock"
                 ).fetchone()[0])
             except Exception:
                 low_stock = 0
@@ -3422,6 +5941,14 @@ def cc_summary():
             health_bits.append(10)
         business_health = int(min(100, sum(health_bits)))
 
+        if not sees_finance:
+            profit = None
+            profit_detail = None
+            inv_val = None
+            month_rev = None
+            expenses = None
+            cash_flow = None
+            debt_total = None
         pay_map = {str(p.get('payment_method') or '').lower(): float(p.get('total') or 0)
                    for p in by_payment}
 
@@ -3439,6 +5966,11 @@ def cc_summary():
                 'avg_transaction': float(sales.get('avg_txn') or 0),
                 'discounts': float(sales.get('discounts') or 0),
                 'profit': profit,
+                'cogs': None if profit_detail is None else profit_detail.get('cogs'),
+                'uncosted_revenue': None if profit_detail is None else profit_detail.get('uncosted_revenue'),
+                'uncosted_lines': None if profit_detail is None else profit_detail.get('uncosted_lines'),
+        'uncosted_units': None if profit_detail is None else profit_detail.get('uncosted_units'),
+        'uncosted_products': None if profit_detail is None else profit_detail.get('uncosted_products'),
                 'cash': _pay_sum('cash'),
                 'mpesa': _pay_sum('mpesa', 'm-pesa', 'm_pesa', 'mobile'),
                 'bank': _pay_sum('bank', 'card', 'transfer', 'cheque', 'check'),
@@ -3459,11 +5991,38 @@ def cc_summary():
     return _inner()
 
 
+_APPROVAL_SUBMIT = {
+    'refund': 'sales.request_void',
+    'large_discount': 'sales.create',
+    'price_override': 'sales.create',
+    'expense': 'accounting.create_expenses',
+    'credit': 'debt.create',
+}
+
+
+def _approval_reader(user):
+    role = (user.get('role') or '').lower()
+    if role in ('manager', 'admin', 'superadmin'):
+        return 'all'
+    if role == 'viewer' and _perm('sales.view_all'):
+        return 'all'
+    if role == 'cashier' and (
+        _perm('sales.request_void') or _perm('sales.create')
+        or _perm('accounting.create_expenses') or _perm('debt.create')
+    ):
+        return 'own'
+    return ''
+
+
 @web.route('/api/approvals', methods=['GET'])
 def list_approvals():
     from backend.app import token_required
     @token_required
     def _inner():
+        user = g.current_user or {}
+        scope = _approval_reader(user)
+        if not scope:
+            return jsonify({'error': 'You cannot view requests.'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         status = (request.args.get('status') or '').strip()
@@ -3471,6 +6030,9 @@ def list_approvals():
         if status:
             clauses.append('status=?')
             params.append(status)
+        if scope == 'own':
+            clauses.append('requested_by_id=?')
+            params.append(user.get('id'))
         where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
         rows = db.execute(
             f"SELECT * FROM cc_approvals {where} ORDER BY "
@@ -3491,13 +6053,29 @@ def create_approval():
         atype = (data.get('type') or '').strip().lower()
         if atype not in _APPROVAL_TYPES:
             return jsonify({'error': f'Invalid type. Allowed: {", ".join(_APPROVAL_TYPES)}'}), 400
+        if atype in ('void', 'stock_adjust'):
+            return jsonify({
+                'error': 'Create a void from the receipt, or a stock request from inventory.',
+            }), 400
+        needed = _APPROVAL_SUBMIT.get(atype)
+        if not needed or not _perm(needed):
+            return jsonify({'error': 'You cannot submit that request.'}), 403
         title = (data.get('title') or atype.replace('_', ' ').title()).strip()
         details = (data.get('details') or '').strip()
         try:
-            amount = float(data.get('amount') or 0)
+            amount = finite_float(data.get('amount') or 0)
         except (TypeError, ValueError):
-            amount = 0.0
+            return jsonify({'error': 'Amount must be a number.'}), 400
         user = g.current_user
+        if (user.get('role') or '').lower() == 'superadmin':
+            from desktop.utils.api_client import APIClient
+            client = APIClient()
+            client._role = 'superadmin'
+            client._user_id = user.get('id')
+            client._username = user.get('username') or user.get('full_name') or ''
+            posted = client.apply_owner_action(atype, title, details, amount)
+            code = 200 if posted.get('success') else int(posted.get('status') or 400)
+            return jsonify(posted), code
         db = _get_db()
         _ensure_command_center_schema(db)
         cur = db.execute(
@@ -3533,42 +6111,29 @@ def _review_approval(aid, action):
         row = _tr(db.execute("SELECT * FROM cc_approvals WHERE id=?", (aid,)).fetchone())
         if not row:
             return jsonify({'error': 'Not found'}), 404
-        cur = (row.get('status') or '').lower()
-        if action == 'escalate':
-            if cur != 'pending':
-                return jsonify({'error': f"Already {row['status']}"}), 400
-            status = 'escalated'
-        elif action == 'approve':
-            if cur not in ('pending', 'escalated'):
-                return jsonify({'error': f"Already {row['status']}"}), 400
-            status = 'approved'
-        elif action == 'reject':
-            if cur not in ('pending', 'escalated'):
-                return jsonify({'error': f"Already {row['status']}"}), 400
-            status = 'rejected'
-        else:
+        if action not in ('approve', 'reject', 'escalate'):
             return jsonify({'error': 'Unknown action'}), 400
         user = g.current_user
-        db.execute(
-            "UPDATE cc_approvals SET status=?, reviewed_by=?, reviewed_by_id=?, "
-            "review_note=?, updated_at=? WHERE id=?",
-            (
-                status,
-                user.get('full_name') or user.get('username') or '',
-                user.get('id'),
-                note,
-                datetime.now().isoformat(),
-                aid,
-            ),
+        from desktop.utils.api_client import APIClient
+        client = APIClient()
+        client._role = (user.get('role') or '').lower()
+        client._user_id = user.get('id')
+        client._username = user.get('username') or user.get('full_name') or ''
+        result = client.execute_approval(
+            aid, action, pin=str(data.get('pin') or ''), note=note,
+            confirm_credit_payments=bool(data.get('confirm_credit_payments')),
         )
-        _push_notification(
-            db, row['type'], f"Approval {status}: {row['title']}",
-            note or row.get('details') or '',
-            'ok' if status == 'approved' else 'warn',
-            '/approvals',
-        )
-        db.commit()
-        return jsonify({'success': True, 'status': status})
+        if result.get('success'):
+            _push_notification(
+                db, row['type'], f"Approval {result.get('status')}: {row['title']}",
+                note or row.get('details') or '',
+                'ok' if result.get('status') == 'approved' else 'warn',
+                '/approvals',
+            )
+            db.commit()
+            return jsonify(result)
+        code = int(result.get('status') or 400)
+        return jsonify(result), code
     return _inner()
 
 
@@ -3592,6 +6157,8 @@ def list_notifications():
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('sales.view_all'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         _seed_live_notifications(db)
@@ -3612,6 +6179,8 @@ def mark_notification_read(nid):
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('sales.view_all'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         db.execute("UPDATE cc_notifications SET is_read=1 WHERE id=?", (nid,))
@@ -3625,6 +6194,8 @@ def mark_all_notifications_read():
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('sales.view_all'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         db.execute("UPDATE cc_notifications SET is_read=1 WHERE is_read=0")
@@ -3638,6 +6209,8 @@ def health_detail():
     from backend.app import token_required
     @token_required
     def _inner():
+        if (g.current_user.get('role') or '').lower() not in ('admin', 'superadmin'):
+            return jsonify({'error': 'Forbidden'}), 403
         import shutil
         import time as _time
         db = _get_db()
@@ -3912,6 +6485,8 @@ def live_monitor():
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('sales.view_all'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         today = str(date.today())
@@ -3994,7 +6569,7 @@ def backup_status():
     from backend.app import token_required
     @token_required
     def _inner():
-        if not _user_can('backup'):
+        if (g.current_user.get('role') or '').lower() not in ('admin', 'superadmin'):
             return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
@@ -4028,8 +6603,8 @@ def backup_run():
     from backend.app import token_required, DB_PATH
     @token_required
     def _inner():
-        if g.current_user.get('role') not in ('admin', 'superadmin', 'manager'):
-            return jsonify({'error': 'Manager or admin access required'}), 403
+        if (g.current_user.get('role') or '').lower() not in ('admin', 'superadmin'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         reason = (request.json or {}).get('reason') or 'manual_web'
@@ -4103,6 +6678,8 @@ def list_branches():
     from backend.app import token_required
     @token_required
     def _inner():
+        if (g.current_user.get('role') or '').lower() not in ('admin', 'superadmin'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         rows = _trs(db.execute(
@@ -4133,6 +6710,8 @@ def select_branch(bid):
     from backend.app import token_required
     @token_required
     def _inner():
+        if (g.current_user.get('role') or '').lower() not in ('admin', 'superadmin'):
+            return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         _ensure_command_center_schema(db)
         row = _tr(db.execute(
@@ -4152,6 +6731,8 @@ def ai_insights():
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('ai_ops.view'):
+            return jsonify({'error': 'Forbidden'}), 403
         snap = _cc_today_snapshot(g.current_user)
         cur = snap.get('currency') or 'KES'
         sales_n = snap['sales_count']
@@ -4230,6 +6811,8 @@ def ai_chat():
     from backend.app import token_required
     @token_required
     def _inner():
+        if not _perm('ai_ops.view'):
+            return jsonify({'error': 'Forbidden'}), 403
         data = request.json or {}
         message = (data.get('message') or '').strip()
         if not message:
@@ -4339,25 +6922,36 @@ def ai_chat():
 # ══════════════════════════════════════════════════════════════════════════
 
 def _report_filters_from_request():
-    start = (request.args.get('start') or str(date.today()))[:10]
-    end = (request.args.get('end') or start)[:10]
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        body = {}
+
+    def pick(key, default=''):
+        raw = request.args.get(key)
+        if raw is None or raw == '':
+            raw = body.get(key, default)
+        return raw
+
+    start = str(pick('start', str(date.today())) or date.today())[:10]
+    end = str(pick('end', start) or start)[:10]
     return {
         'start': start,
         'end': end,
-        'employee': (request.args.get('employee') or '').strip(),
-        'payment': (request.args.get('payment') or '').strip(),
-        'category': (request.args.get('category') or '').strip(),
-        'customer': (request.args.get('customer') or '').strip(),
-        'q': (request.args.get('q') or '').strip(),
+        'employee': str(pick('employee') or '').strip(),
+        'payment': str(pick('payment') or '').strip(),
+        'category': str(pick('category') or '').strip(),
+        'customer': str(pick('customer') or '').strip(),
+        'q': str(pick('q') or '').strip(),
     }
 
 
 def _sales_where(filt, alias='s'):
     """Build WHERE for completed sales with optional filters. Returns (sql, params)."""
     p = alias + '.' if alias else ''
+    day = f"COALESCE(NULLIF({p}sale_date,''), date({p}created_at))"
     clauses = [
-        f"date({p}created_at) BETWEEN ? AND ?",
-        f"COALESCE({p}status,'completed')='completed'",
+        f"{day} BETWEEN ? AND ?",
+        f"COALESCE({p}status,'completed') IN ('completed','return')",
     ]
     params = [filt['start'], filt['end']]
     # Cashiers only see their own receipts unless they have reports tab
@@ -4386,7 +6980,8 @@ def _query_report_bundle(db, filt):
     where, params = _sales_where(filt, 's')
     sales = _trs(db.execute(f"""
         SELECT s.id, s.receipt_number, s.cashier_id, s.cashier_name, s.total, s.discount,
-               s.tax, s.payment_method, s.status, s.created_at, s.customer_id
+               s.tax, s.payment_method, s.status, s.created_at, s.customer_id,
+               s.amount_paid, s.change_amount, s.payment_tenders
         FROM sales s WHERE {where}
         ORDER BY s.created_at DESC LIMIT 5000
     """, params).fetchall())
@@ -4424,6 +7019,32 @@ def _query_report_bundle(db, filt):
     }
     if summary['total_transactions']:
         summary['avg_transaction'] = summary['total_revenue'] / summary['total_transactions']
+    from desktop.utils.financials import repayment_method_totals
+    from desktop.utils.payment_tenders import (
+        add_collected_amounts, collected_from_sales, collection_by_method,
+        credit_issued_from_sales,
+    )
+    rolled = collected_from_sales(sales)
+    extra = repayment_method_totals(db, filt['start'], filt['end'])
+    for key, amount in extra.items():
+        rolled[f'{key}_collected'] = round(float(rolled.get(f'{key}_collected') or 0) + amount, 2)
+    rolled['collected'] = round(sum(
+        float(rolled.get(f'{key}_collected') or 0)
+        for key in ('cash', 'mpesa', 'card', 'bank', 'other')
+    ), 2)
+    summary.update(rolled)
+    summary['credit_issued'] = credit_issued_from_sales(sales)
+    summary['outstanding_on_sales'] = 0.0
+    summary['sales_value'] = summary['total_revenue']
+    if _user_can('reports'):
+        from desktop.utils.stock_layers import period_profit
+        detail = period_profit(db, filt['start'], filt['end'])
+        summary['profit'] = detail['profit']
+        summary['cogs'] = detail['cogs']
+        summary['uncosted_revenue'] = detail['uncosted_revenue']
+        summary['uncosted_lines'] = detail['uncosted_lines']
+        summary['uncosted_units'] = detail.get('uncosted_units', 0)
+        summary['uncosted_products'] = detail.get('uncosted_products', 0)
 
     # Rebuild aggregates from filtered sales ids when category/customer filters applied
     sale_ids = [s['id'] for s in sales]
@@ -4449,7 +7070,22 @@ def _query_report_bundle(db, filt):
             cash_map.setdefault(cn, {'cashier_name': cn, 'count': 0, 'total': 0.0})
             cash_map[cn]['count'] += 1
             cash_map[cn]['total'] += float(s.get('total') or 0)
-        by_payment = sorted(pay_map.values(), key=lambda x: -x['total'])
+        owed = db.execute(
+            f"""SELECT COALESCE(SUM(balance),0) FROM debt_invoices
+                WHERE sale_id IN ({placeholders})
+                  AND status NOT IN ('cancelled')""",
+            sale_ids,
+        ).fetchone()
+        summary['outstanding_on_sales'] = round(float(owed[0] or 0), 2)
+        method_rows = add_collected_amounts(collection_by_method(sales), extra)
+        by_payment = [
+            {
+                'payment_method': row['method'],
+                'count': row['count'],
+                'total': row['collected'],
+            }
+            for row in method_rows
+        ]
         hourly = [hour_map[k] for k in sorted(hour_map.keys())]
         cashiers = sorted(cash_map.values(), key=lambda x: -x['total'])
     else:
@@ -4494,6 +7130,7 @@ def _query_report_bundle(db, filt):
         'sales': sales,
         'top_products': top_products,
         'by_payment': by_payment,
+        'collected_methods': add_collected_amounts(collection_by_method(sales), extra),
         'hourly': hourly,
         'cashiers': cashiers,
         'meta': {
@@ -4502,6 +7139,67 @@ def _query_report_bundle(db, filt):
             'categories': categories,
         },
     }
+
+
+def _take_export_password():
+    """Password from the JSON body only. A password in the URL is refused."""
+    from backend.report_file_encryption import ExportPasswordError, check_export_password
+    if request.args.get('password') or request.args.get('confirm') or request.args.get('pin'):
+        return None, (jsonify({
+            'error': 'Send the export password in the request body, not the address.',
+        }), 400)
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        return check_export_password(body.get('password'), body.get('confirm', body.get('password'))), None
+    except ExportPasswordError as exc:
+        return None, (jsonify({'error': str(exc)}), 400)
+
+
+def _sealed_attachment(fmt, download_name, password, *, raw=None, path=None, report='sales', period=''):
+    """Encrypt, delete any plaintext workbook, and return the download."""
+    import hashlib
+    from flask import Response
+    from backend.report_file_encryption import export_audit_text, seal_csv, seal_pdf, seal_xlsx_file
+    body = b''
+    name = download_name
+    mime = 'application/octet-stream'
+    try:
+        if fmt == 'pdf':
+            body = seal_pdf(raw or b'', password)
+            mime = 'application/pdf'
+        elif fmt == 'csv':
+            inner = download_name if str(download_name).lower().endswith('.csv') else f'{download_name}.csv'
+            body = seal_csv(raw or b'', inner, password)
+            mime = 'application/zip'
+            name = inner[:-4] + '.zip' if inner.lower().endswith('.csv') else inner + '.zip'
+        else:
+            body = seal_xlsx_file(path, password)
+            mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    digest = hashlib.sha256(body).hexdigest()
+    try:
+        from backend.app import log_action
+        log_action(
+            'report_export', 'reports',
+            export_audit_text(report=report, fmt=fmt, period=period, ok=True, sha256=digest),
+        )
+    except Exception:
+        pass
+    return Response(
+        body, mimetype=mime,
+        headers={
+            'Content-Disposition': f'attachment; filename="{name}"',
+            'Cache-Control': 'no-store',
+            'X-Report-Encrypted': 'aes-256',
+        },
+    )
 
 
 def _build_simple_pdf(title, shop, period, lines, currency='KES'):
@@ -4568,7 +7266,7 @@ def reports_data():
     from backend.app import token_required
     @token_required
     def _inner():
-        if not _user_can('reports') and not _user_can('sales'):
+        if not _perm('reports.view_all'):
             return jsonify({'error': 'Forbidden'}), 403
         db = _get_db()
         filt = _report_filters_from_request()
@@ -4584,7 +7282,7 @@ def reports_data():
     return _inner()
 
 
-@web.route('/api/reports/export', methods=['GET'])
+@web.route('/api/reports/export', methods=['GET', 'POST'])
 def reports_export():
     from backend.app import token_required
     from flask import Response, send_file
@@ -4593,14 +7291,21 @@ def reports_export():
 
     @token_required
     def _inner():
-        fmt = (request.args.get('format') or 'xlsx').lower().strip()
+        fmt = (request.args.get('format') or (request.get_json(silent=True) or {}).get('format') or 'xlsx').lower().strip()
         if fmt not in ('xlsx', 'csv', 'pdf', 'html'):
             return jsonify({'error': 'format must be xlsx, csv, pdf, or html'}), 400
+        export_password = None
+        if fmt != 'html':
+            export_password, password_error = _take_export_password()
+            if password_error:
+                return password_error
         db = _get_db()
         who = (g.current_user or {}).get('full_name') or (g.current_user or {}).get('username') or 'Web'
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
 
-        if (request.args.get('inventory') or '') in ('1', 'true', 'yes'):
+        body = request.get_json(silent=True) or {}
+        inventory_flag = str(request.args.get('inventory') or (body.get('inventory') if isinstance(body, dict) else '') or '')
+        if inventory_flag in ('1', 'true', 'yes'):
             if not _user_can('inventory'):
                 return jsonify({'error': 'Forbidden'}), 403
             products = _WebPosApi().get_products()
@@ -4614,24 +7319,29 @@ def reports_export():
             except Exception:
                 pass
             cur = _cfg_currency(db)
+            see_cost = _sees_cost()
             if fmt == 'csv':
                 buf = io.StringIO()
                 import csv as _csv
                 w = _csv.writer(buf)
-                w.writerow(['Name', 'SKU', 'Category', 'Price', 'Cost', 'Stock', 'Min', 'Unit'])
+                headers = ['Name', 'SKU', 'Category', 'Price']
+                if see_cost:
+                    headers.append('Cost')
+                headers.extend(['Stock', 'Min', 'Unit'])
+                w.writerow(headers)
                 for p in products:
-                    w.writerow([
+                    row = [
                         p.get('name'), p.get('sku'), p.get('category'),
-                        p.get('price'), p.get('cost_price'), p.get('stock'),
-                        p.get('min_stock'), p.get('unit') or 'pcs',
-                    ])
+                        p.get('price'),
+                    ]
+                    if see_cost:
+                        row.append(p.get('cost_price'))
+                    row.extend([p.get('stock'), p.get('min_stock'), p.get('unit') or 'pcs'])
+                    w.writerow(row)
                 data = ('\ufeff' + buf.getvalue()).encode('utf-8')
-                return Response(
-                    data, mimetype='text/csv; charset=utf-8',
-                    headers={
-                        'Content-Disposition':
-                            f'attachment; filename="MBT_Inventory_{stamp}.csv"'
-                    },
+                return _sealed_attachment(
+                    'csv', f'MBT_Inventory_{stamp}.csv', export_password,
+                    raw=data, report='inventory', period=stamp,
                 )
             try:
                 from backend.report_export_service import export_inventory_snapshot
@@ -4661,13 +7371,12 @@ def reports_export():
                     kinds=['text', 'text', 'text', 'currency', 'currency', 'qty', 'qty', 'text'],
                     shop_name=shop, generated_by=who, currency=cur, output_path=tmp.name,
                 )
-            return send_file(
-                path, as_attachment=True,
-                download_name=f'MBT_Inventory_{stamp}.xlsx',
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            return _sealed_attachment(
+                'xlsx', f'MBT_Inventory_{stamp}.xlsx', export_password,
+                path=path, report='inventory', period=stamp,
             )
 
-        if not _user_can('reports') and not _user_can('sales'):
+        if not _perm('reports.view_all'):
             return jsonify({'error': 'Forbidden'}), 403
         filt = _report_filters_from_request()
         bundle = _query_report_bundle(db, filt)
@@ -4682,14 +7391,22 @@ def reports_export():
         sales = bundle['sales']
 
         if fmt == 'html':
+            # MBT-014: this page is served inline on the app origin, so every
+            # database- or request-derived value is HTML-escaped and scripts
+            # are limited to one nonced block by CSP.
+            import secrets as _secrets
+            from html import escape as _e
+            _nonce = _secrets.token_urlsafe(16)
+            shop_h, cur_h, period_h, filt_h, who_h = (
+                _e(str(shop)), _e(str(cur)), _e(str(period)), _e(str(filt_desc)), _e(str(who)))
             rows_html = ''.join(
-                f"<tr><td>{s.get('receipt_number')}</td><td>{(s.get('created_at') or '')[:16]}</td>"
-                f"<td>{s.get('cashier_name') or ''}</td><td>{s.get('payment_method') or ''}</td>"
-                f"<td style='text-align:right'>{cur} {float(s.get('total') or 0):,.2f}</td></tr>"
+                f"<tr><td>{_e(str(s.get('receipt_number') or ''))}</td><td>{_e((s.get('created_at') or '')[:16])}</td>"
+                f"<td>{_e(str(s.get('cashier_name') or ''))}</td><td>{_e(str(s.get('payment_method') or ''))}</td>"
+                f"<td style='text-align:right'>{cur_h} {float(s.get('total') or 0):,.2f}</td></tr>"
                 for s in sales[:2000]
             )
             html = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>Sales Report — {shop}</title>
+<title>Sales Report — {shop_h}</title>
 <style>
 body{{font-family:Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px}}
 h1{{color:#f8fafc}} table{{width:100%;border-collapse:collapse;margin-top:16px}}
@@ -4698,19 +7415,30 @@ th{{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase}}
 .kpi{{display:inline-block;margin:8px 16px 8px 0}} .kpi b{{display:block;font-size:20px;color:#fbbf24}}
 @media print{{body{{background:#fff;color:#111}} th,td{{border-color:#ccc}}}}
 </style></head><body>
-<h1>{shop}</h1>
-<div>Sales Report · {period} · {filt_desc}</div>
-<div class="kpi"><span>Revenue</span><b>{cur} {summary['total_revenue']:,.2f}</b></div>
+<h1>{shop_h}</h1>
+<div style="margin:12px 0;padding:10px 12px;border:1px solid #b45309;background:#451a03;color:#fde68a">
+This printout is not encrypted. Anyone who can see the paper or this page can read it.
+Sale value is not the same as money collected. Credit is not cash.
+</div>
+<div>Sales Report · {period_h} · {filt_h}</div>
+<div class="kpi"><span>Revenue</span><b>{cur_h} {summary['total_revenue']:,.2f}</b></div>
 <div class="kpi"><span>Transactions</span><b>{summary['total_transactions']}</b></div>
-<div class="kpi"><span>Avg</span><b>{cur} {summary['avg_transaction']:,.2f}</b></div>
+<div class="kpi"><span>Avg</span><b>{cur_h} {summary['avg_transaction']:,.2f}</b></div>
 <table><thead><tr><th>Receipt</th><th>When</th><th>Cashier</th><th>Pay</th><th>Total</th></tr></thead>
 <tbody>{rows_html or '<tr><td colspan=5>No sales</td></tr>'}</tbody></table>
-<p style="margin-top:24px;font-size:12px;opacity:.6">MBT POS · Generated {datetime.now().isoformat(timespec='seconds')} · {who}</p>
-<script>window.onload=function(){{if(location.search.indexOf('print=1')>=0)window.print()}}</script>
+<p style="margin-top:24px;font-size:12px;opacity:.6">MBT POS · Generated {datetime.now().isoformat(timespec='seconds')} · {who_h}</p>
+<script nonce="{_nonce}">window.onload=function(){{if(location.search.indexOf('print=1')>=0)window.print()}}</script>
 </body></html>"""
             return Response(
                 html, mimetype='text/html',
-                headers={'Content-Disposition': f'inline; filename="MBT_Report_{stamp}.html"'},
+                headers={
+                    'Content-Disposition': f'inline; filename="MBT_Report_{stamp}.html"',
+                    'Content-Security-Policy': (
+                        f"default-src 'none'; script-src 'nonce-{_nonce}'; "
+                        "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+                    ),
+                    'X-Content-Type-Options': 'nosniff',
+                },
             )
 
         if fmt == 'csv':
@@ -4730,9 +7458,9 @@ th{{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase}}
             w.writerow(['TOTAL', '', '', '', summary['total_discounts'], summary['total_tax'],
                         summary['total_revenue'], f"{summary['total_transactions']} txns"])
             data = ('\ufeff' + buf.getvalue()).encode('utf-8')
-            return Response(
-                data, mimetype='text/csv; charset=utf-8',
-                headers={'Content-Disposition': f'attachment; filename="MBT_Sales_{stamp}.csv"'},
+            return _sealed_attachment(
+                'csv', f'MBT_Sales_{stamp}.csv', export_password,
+                raw=data, report='sales', period=period,
             )
 
         if fmt == 'pdf':
@@ -4760,9 +7488,9 @@ th{{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase}}
             lines.append('')
             lines.append(f'Generated by {who} · MBT POS')
             pdf = _build_simple_pdf('Sales Report', shop, period, lines, cur)
-            return Response(
-                pdf, mimetype='application/pdf',
-                headers={'Content-Disposition': f'attachment; filename="MBT_Sales_{stamp}.pdf"'},
+            return _sealed_attachment(
+                'pdf', f'MBT_Sales_{stamp}.pdf', export_password,
+                raw=pdf, report='sales', period=period,
             )
 
         # xlsx — prefer shared export engine when possible
@@ -4782,17 +7510,41 @@ th{{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase}}
                         items_by_sale.setdefault(d['sale_id'], []).append(d)
             tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx')
             tmp.close()
+            sections = (request.get_json(silent=True) or {}).get('sections')
+            open_invoices = []
+            try:
+                open_invoices = [
+                    dict(row) for row in db.execute(
+                        """SELECT di.invoice_number, di.balance, di.status, di.due_date,
+                                  di.created_at, c.name AS customer_name
+                           FROM debt_invoices di
+                           LEFT JOIN customers c ON c.id = di.customer_id
+                           WHERE COALESCE(di.status,'') NOT IN ('paid','cancelled')
+                             AND COALESCE(di.balance,0) > 0.009"""
+                    ).fetchall()
+                ]
+            except Exception:
+                open_invoices = []
+            outstanding = sum(float(row.get('balance') or 0) for row in open_invoices)
+            names = {row.get('customer_name') for row in open_invoices if row.get('customer_name')}
             path = export_sales_report(
                 sales, items_by_sale, shop_name=shop,
                 start_date=filt['start'], end_date=filt['end'],
                 output_path=tmp.name, currency=cur,
                 products_data=_WebPosApi().get_products() if _user_can('inventory') else None,
+                debt_summary={
+                    'outstanding': {'total': outstanding},
+                    'overdue': {'total': 0},
+                    'today_collected': {'total': 0},
+                    'customers_with_debt': len(names),
+                },
+                debt_invoices=open_invoices,
                 generated_by=who, filters=filt_desc,
+                sections=sections,
             )
-            return send_file(
-                path, as_attachment=True,
-                download_name=f'MBT_Sales_{stamp}.xlsx',
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            return _sealed_attachment(
+                'xlsx', f'MBT_Sales_{stamp}.xlsx', export_password,
+                path=path, report='sales', period=period,
             )
         except Exception:
             from backend.report_export_service import export_tabular_xlsx
@@ -4818,10 +7570,9 @@ th{{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase}}
                             6: (summary['total_tax'], 'currency'),
                             7: (summary['total_revenue'], 'currency')},
             )
-            return send_file(
-                path, as_attachment=True,
-                download_name=f'MBT_Sales_{stamp}.xlsx',
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            return _sealed_attachment(
+                'xlsx', f'MBT_Sales_{stamp}.xlsx', export_password,
+                path=path, report='sales', period=period,
             )
     return _inner()
 
@@ -4944,7 +7695,11 @@ def license_status():
     from backend.app import token_required
     @token_required
     def _inner():
-        if not _can_view_license_details():
+        role = (g.current_user.get('role') or '').lower()
+        if role in ('cashier', 'viewer', 'manager', 'admin', 'superadmin'):
+            if not _perm('license.manage'):
+                return jsonify({'error': 'Forbidden'}), 403
+        elif not _can_view_license_details():
             return jsonify({'error': 'Forbidden'}), 403
         info = {
             'state': 'unknown',
@@ -4973,3 +7728,254 @@ def license_status():
             })
         return jsonify(info)
     return _inner()
+
+
+def _finance_api():
+    from backend.app import g
+    from desktop.utils.api_client import APIClient
+    user = g.current_user or {}
+    api = APIClient()
+    api._role = (user.get('role') or '').lower()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or ''
+    return api
+
+
+def _finance_json(result, ok_status=200):
+    from flask import jsonify
+    if isinstance(result, dict) and result.get('error') and not result.get('success'):
+        code = 403 if 'permission' in str(result.get('error')).lower() else 400
+        return jsonify(result), code
+    return jsonify(result), ok_status
+
+
+@web.route('/api/finance/summary', methods=['GET'])
+def finance_summary_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _finance_api()
+        summary = api.accounting_dashboard()
+        if isinstance(summary, dict) and summary.get('error'):
+            return _finance_json(summary)
+        return _finance_json({
+            'summary': summary,
+            'cash': api.accounting_cash_position(),
+            'currency': api.accounting_currency(),
+        })
+
+    return _inner()
+
+
+@web.route('/api/finance/expenses', methods=['GET', 'POST'])
+def finance_expenses_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _finance_api()
+        if request.method == 'GET':
+            return _finance_json(api.accounting_expenses(
+                request.args.get('start'), request.args.get('end'),
+            ))
+        result = api.accounting_create_expense(request.json or {})
+        return _finance_json(result, 201 if result.get('success') else 400)
+
+    return _inner()
+
+
+@web.route('/api/finance/expenses/<int:expense_id>/reverse', methods=['POST'])
+def finance_reverse_expense_http(expense_id):
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.json or {}
+        result = _finance_api().accounting_reverse_expense(
+            expense_id, str(data.get('reason') or ''),
+        )
+        return _finance_json(result)
+
+    return _inner()
+
+
+@web.route('/api/finance/transfers', methods=['POST'])
+def finance_transfer_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        result = _finance_api().accounting_create_transfer(request.json or {})
+        return _finance_json(result, 201 if result.get('success') else 400)
+
+    return _inner()
+
+
+@web.route('/api/finance/journals', methods=['GET', 'POST'])
+def finance_journals_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _finance_api()
+        if request.method == 'GET':
+            return _finance_json(api.accounting_journals(
+                request.args.get('start'), request.args.get('end'),
+            ))
+        result = api.accounting_post_manual(request.json or {})
+        return _finance_json(result, 201 if result.get('success') else 400)
+
+    return _inner()
+
+
+@web.route('/api/finance/reports/trial-balance', methods=['GET'])
+def finance_trial_balance_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        return _finance_json(_finance_api().accounting_trial_balance(
+            request.args.get('as_of'), request.args.get('start'),
+        ))
+
+    return _inner()
+
+
+@web.route('/api/finance/reports/pnl', methods=['GET'])
+def finance_pnl_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        return _finance_json(_finance_api().accounting_pnl(
+            request.args.get('start'), request.args.get('end'),
+        ))
+
+    return _inner()
+
+
+def _print_api():
+    """The signed-in shop user. The browser does not choose the printer bytes."""
+    from desktop.utils.api_client import APIClient
+    user = g.current_user or {}
+    api = APIClient()
+    api._user_id = user.get('id')
+    api._username = user.get('username')
+    api._role = user.get('role')
+    return api
+
+
+@web.route('/api/print/direct', methods=['POST'])
+def print_direct_http():
+    """Print a saved receipt on the shop printer. No browser print dialog."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({'error': 'The printer does not accept that request.'}), 400
+        blocked = {'payload', 'escpos', 'bytes', 'commands', 'raw', 'printer_host'}
+        if blocked.intersection(data):
+            return jsonify({'error': 'The printer does not accept raw commands from the browser.'}), 400
+        kind = data.get('kind')
+        record_id = data.get('id')
+        if record_id in (None, ''):
+            return jsonify({'error': 'Choose a saved receipt first.'}), 400
+        result = _print_api().print_saved_document(kind, record_id, reprint=bool(data.get('reprint')))
+        if result.get('status') == 403:
+            return jsonify(result), 403
+        if result.get('error') and not result.get('printed'):
+            return jsonify(result), 400
+        return jsonify(result)
+
+    return _inner()
+
+
+@web.route('/api/print/pdf', methods=['GET'])
+def print_pdf_http():
+    """Save the same receipt text as a PDF. Nothing is sent to a printer."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        from flask import Response
+        from printing.direct import render_text
+        from printing.sale_documents import lines_to_pdf
+        kind = request.args.get("kind")
+        record_id = request.args.get("id")
+        if record_id in (None, ""):
+            return jsonify({"error": "Choose a saved receipt first."}), 400
+        db = _get_db()
+        try:
+            reprint = str(request.args.get("reprint") or "").lower() in ("1", "true", "yes")
+            rendered = render_text(db, kind, record_id, _print_api()._print_actor(), reprint=reprint)
+        finally:
+            db.close()
+        if rendered.get("error"):
+            status = 403 if rendered.get("status") == 403 else 400
+            return jsonify(rendered), status
+        paper = str(request.args.get("paper") or rendered.get("paper") or "80")
+        blob = lines_to_pdf((rendered.get("text") or "").splitlines(), paper)
+        name = rendered.get("reference") or "receipt"
+        return Response(
+            blob,
+            mimetype="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={name}.pdf"},
+        )
+
+    return _inner()
+
+
+@web.route('/api/print/status', methods=['GET'])
+def print_status_http():
+    """Printer diagnostics for an admin. Cashiers cannot change this."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        role = str((g.current_user or {}).get('role') or '').lower()
+        if role not in ('admin', 'superadmin'):
+            return jsonify({'error': 'You cannot change printer settings.'}), 403
+        from printing.printer_engine import list_installed_printers, probe_printer
+        from printing.sale_documents import load_settings
+        db = _get_db()
+        cfg = load_settings(db)
+        probe = probe_printer(cfg)
+        last = None
+        try:
+            row = db.execute(
+                "SELECT label, status, reason, created_at FROM print_jobs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            last = dict(row) if row else None
+        except Exception:
+            last = None
+        return jsonify({
+            'printer_name': cfg.get('printer_name') or '',
+            'printer_connection': cfg.get('printer_connection') or '',
+            'printer_host': cfg.get('printer_host') or '',
+            'paper_size': cfg.get('paper_size') or '80',
+            'printer_language': cfg.get('printer_language') or '',
+            'available': bool(probe.get('available')),
+            'reason': probe.get('reason') or '',
+            'installed': list_installed_printers(),
+            'last_job': last,
+        })
+
+    return _inner()
+
+
+try:
+    from backend.issues_routes import register_issue_routes
+    register_issue_routes(web)
+except Exception:
+    import logging
+    logging.getLogger('web').exception('Issues Centre routes were not registered')
+
+try:
+    from backend.restock_http import register_restock_routes
+    register_restock_routes(web)
+except Exception:
+    import logging
+    logging.getLogger('web').exception('Restock list routes were not registered')

@@ -12,6 +12,16 @@ from typing import Iterable, List, Optional, Tuple
 
 # ── Void / Consumption / Stock ────────────────────────────────────────────────
 
+BACKDATE_REASONS = (
+    'Network or system downtime',
+    'Transaction entered late',
+    'Previous transaction was missed',
+    'Supplier delivery recorded late',
+    'Correction of an earlier recording error',
+    'Supporting documents received late',
+    'Other',
+)
+
 VOID_REASONS = (
     'Duplicate Sale',
     'Wrong Product',
@@ -41,6 +51,9 @@ CONSUMPTION_REASONS = (
     'Cleaning',
     'Sampling',
     'Damaged During Production',
+    'Wastage',
+    'Expired Goods',
+    'Owner Use',
     'Donation',
     'Promotion',
     'Other',
@@ -74,6 +87,25 @@ STOCK_ADJUSTMENT_REASONS = (
     'Other',
 )
 
+STOCK_INCREASE_REASONS = (
+    'Received from Supplier',
+    'Stock Count Correction',
+    'Stock-take Surplus',
+    'Transfer In',
+    'Opening Balance',
+    'System Correction',
+)
+
+STOCK_DECREASE_REASONS = (
+    'Damaged / Spoiled',
+    'Theft / Loss',
+    'Return to Supplier',
+    'Stock Count Correction',
+    'Stock-take Shortage',
+    'Transfer Out',
+    'System Correction',
+)
+
 # ── Payments ──────────────────────────────────────────────────────────────────
 
 PAYMENT_METHODS = (
@@ -98,6 +130,17 @@ POS_PAYMENT_METHODS = (
     'Credit Sale',
     'Mixed',
 )
+
+# Money the cashier can take on one split line. Credit is the unpaid balance.
+SPLIT_MONEY_METHODS = (
+    'Cash',
+    'M-Pesa',
+    'Airtel Money',
+    'Card',
+    'Bank Transfer',
+    'Cheque',
+)
+SPLIT_LINE_METHODS = SPLIT_MONEY_METHODS + ('Credit',)
 
 DEBT_PAYMENT_METHODS = (
     'Cash',
@@ -192,9 +235,12 @@ EXPENSE_CATEGORIES = (
 DATE_PRESETS = (
     ('Today', 'today'),
     ('Yesterday', 'yesterday'),
+    ('Choose a day', 'day'),
     ('This Week', 'week'),
     ('This Month', 'month'),
     ('Last Month', 'last_month'),
+    ('Last Week', 'last_week'),
+    ('This Year', 'year'),
     ('Custom Range', 'custom'),
 )
 
@@ -224,13 +270,24 @@ def date_range_for_preset(preset_key: str,
         return d, d
     if key in ('week', 'this_week'):
         start = today - timedelta(days=today.weekday())  # Monday
-        return start, today
+        return start, start + timedelta(days=6)  # through Sunday
     if key in ('month', 'this_month'):
-        return today.replace(day=1), today
+        start = today.replace(day=1)
+        if start.month == 12:
+            next_month = start.replace(year=start.year + 1, month=1)
+        else:
+            next_month = start.replace(month=start.month + 1)
+        return start, next_month - timedelta(days=1)
     if key == 'last_month':
         first_this = today.replace(day=1)
         last_end = first_this - timedelta(days=1)
         return last_end.replace(day=1), last_end
+    if key == 'last_week':
+        this_monday = today - timedelta(days=today.weekday())
+        start = this_monday - timedelta(days=7)
+        return start, start + timedelta(days=6)
+    if key in ('year', 'this_year'):
+        return today.replace(month=1, day=1), today.replace(month=12, day=31)
     # today / custom / unknown
     return today, today
 

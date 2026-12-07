@@ -9,25 +9,40 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as VoidRequestsRouteImport } from './routes/void-requests'
 import { Route as UsersRouteImport } from './routes/users'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SecurityRouteImport } from './routes/security'
+import { Route as RestockRouteImport } from './routes/restock'
+import { Route as RequestsRouteImport } from './routes/requests'
 import { Route as ReportsRouteImport } from './routes/reports'
+import { Route as ReceiptsRouteImport } from './routes/receipts'
 import { Route as PosRouteImport } from './routes/pos'
 import { Route as NotificationsRouteImport } from './routes/notifications'
 import { Route as NotesRouteImport } from './routes/notes'
+import { Route as MpesaRouteImport } from './routes/mpesa'
+import { Route as LoginRouteImport } from './routes/login'
 import { Route as LiveRouteImport } from './routes/live'
 import { Route as LicenseRouteImport } from './routes/license'
+import { Route as IssuesRouteImport } from './routes/issues'
 import { Route as InventoryRouteImport } from './routes/inventory'
 import { Route as HealthRouteImport } from './routes/health'
+import { Route as FinanceRouteImport } from './routes/finance'
 import { Route as DiagnosticsRouteImport } from './routes/diagnostics'
 import { Route as DebtRouteImport } from './routes/debt'
+import { Route as ConsumptionRouteImport } from './routes/consumption'
 import { Route as BranchesRouteImport } from './routes/branches'
 import { Route as BackupRouteImport } from './routes/backup'
+import { Route as BackdatingRouteImport } from './routes/backdating'
 import { Route as ApprovalsRouteImport } from './routes/approvals'
 import { Route as AiRouteImport } from './routes/ai'
 import { Route as IndexRouteImport } from './routes/index'
 
+const VoidRequestsRoute = VoidRequestsRouteImport.update({
+  id: '/void-requests',
+  path: '/void-requests',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const UsersRoute = UsersRouteImport.update({
   id: '/users',
   path: '/users',
@@ -43,9 +58,24 @@ const SecurityRoute = SecurityRouteImport.update({
   path: '/security',
   getParentRoute: () => rootRouteImport,
 } as any)
+const RestockRoute = RestockRouteImport.update({
+  id: '/restock',
+  path: '/restock',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RequestsRoute = RequestsRouteImport.update({
+  id: '/requests',
+  path: '/requests',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ReportsRoute = ReportsRouteImport.update({
   id: '/reports',
   path: '/reports',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ReceiptsRoute = ReceiptsRouteImport.update({
+  id: '/receipts',
+  path: '/receipts',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PosRoute = PosRouteImport.update({
@@ -63,6 +93,16 @@ const NotesRoute = NotesRouteImport.update({
   path: '/notes',
   getParentRoute: () => rootRouteImport,
 } as any)
+const MpesaRoute = MpesaRouteImport.update({
+  id: '/mpesa',
+  path: '/mpesa',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const LiveRoute = LiveRouteImport.update({
   id: '/live',
   path: '/live',
@@ -71,6 +111,11 @@ const LiveRoute = LiveRouteImport.update({
 const LicenseRoute = LicenseRouteImport.update({
   id: '/license',
   path: '/license',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const IssuesRoute = IssuesRouteImport.update({
+  id: '/issues',
+  path: '/issues',
   getParentRoute: () => rootRouteImport,
 } as any)
 const InventoryRoute = InventoryRouteImport.update({
@@ -83,6 +128,11 @@ const HealthRoute = HealthRouteImport.update({
   path: '/health',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FinanceRoute = FinanceRouteImport.update({
+  id: '/finance',
+  path: '/finance',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DiagnosticsRoute = DiagnosticsRouteImport.update({
   id: '/diagnostics',
   path: '/diagnostics',
@@ -93,6 +143,11 @@ const DebtRoute = DebtRouteImport.update({
   path: '/debt',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ConsumptionRoute = ConsumptionRouteImport.update({
+  id: '/consumption',
+  path: '/consumption',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const BranchesRoute = BranchesRouteImport.update({
   id: '/branches',
   path: '/branches',
@@ -101,6 +156,11 @@ const BranchesRoute = BranchesRouteImport.update({
 const BackupRoute = BackupRouteImport.update({
   id: '/backup',
   path: '/backup',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const BackdatingRoute = BackdatingRouteImport.update({
+  id: '/backdating',
+  path: '/backdating',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApprovalsRoute = ApprovalsRouteImport.update({
@@ -123,62 +183,92 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/ai': typeof AiRoute
   '/approvals': typeof ApprovalsRoute
+  '/backdating': typeof BackdatingRoute
   '/backup': typeof BackupRoute
   '/branches': typeof BranchesRoute
+  '/consumption': typeof ConsumptionRoute
   '/debt': typeof DebtRoute
   '/diagnostics': typeof DiagnosticsRoute
+  '/finance': typeof FinanceRoute
   '/health': typeof HealthRoute
   '/inventory': typeof InventoryRoute
+  '/issues': typeof IssuesRoute
   '/license': typeof LicenseRoute
   '/live': typeof LiveRoute
+  '/login': typeof LoginRoute
+  '/mpesa': typeof MpesaRoute
   '/notes': typeof NotesRoute
   '/notifications': typeof NotificationsRoute
   '/pos': typeof PosRoute
+  '/receipts': typeof ReceiptsRoute
   '/reports': typeof ReportsRoute
+  '/requests': typeof RequestsRoute
+  '/restock': typeof RestockRoute
   '/security': typeof SecurityRoute
   '/settings': typeof SettingsRoute
   '/users': typeof UsersRoute
+  '/void-requests': typeof VoidRequestsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/ai': typeof AiRoute
   '/approvals': typeof ApprovalsRoute
+  '/backdating': typeof BackdatingRoute
   '/backup': typeof BackupRoute
   '/branches': typeof BranchesRoute
+  '/consumption': typeof ConsumptionRoute
   '/debt': typeof DebtRoute
   '/diagnostics': typeof DiagnosticsRoute
+  '/finance': typeof FinanceRoute
   '/health': typeof HealthRoute
   '/inventory': typeof InventoryRoute
+  '/issues': typeof IssuesRoute
   '/license': typeof LicenseRoute
   '/live': typeof LiveRoute
+  '/login': typeof LoginRoute
+  '/mpesa': typeof MpesaRoute
   '/notes': typeof NotesRoute
   '/notifications': typeof NotificationsRoute
   '/pos': typeof PosRoute
+  '/receipts': typeof ReceiptsRoute
   '/reports': typeof ReportsRoute
+  '/requests': typeof RequestsRoute
+  '/restock': typeof RestockRoute
   '/security': typeof SecurityRoute
   '/settings': typeof SettingsRoute
   '/users': typeof UsersRoute
+  '/void-requests': typeof VoidRequestsRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/ai': typeof AiRoute
   '/approvals': typeof ApprovalsRoute
+  '/backdating': typeof BackdatingRoute
   '/backup': typeof BackupRoute
   '/branches': typeof BranchesRoute
+  '/consumption': typeof ConsumptionRoute
   '/debt': typeof DebtRoute
   '/diagnostics': typeof DiagnosticsRoute
+  '/finance': typeof FinanceRoute
   '/health': typeof HealthRoute
   '/inventory': typeof InventoryRoute
+  '/issues': typeof IssuesRoute
   '/license': typeof LicenseRoute
   '/live': typeof LiveRoute
+  '/login': typeof LoginRoute
+  '/mpesa': typeof MpesaRoute
   '/notes': typeof NotesRoute
   '/notifications': typeof NotificationsRoute
   '/pos': typeof PosRoute
+  '/receipts': typeof ReceiptsRoute
   '/reports': typeof ReportsRoute
+  '/requests': typeof RequestsRoute
+  '/restock': typeof RestockRoute
   '/security': typeof SecurityRoute
   '/settings': typeof SettingsRoute
   '/users': typeof UsersRoute
+  '/void-requests': typeof VoidRequestsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -186,86 +276,133 @@ export interface FileRouteTypes {
     | '/'
     | '/ai'
     | '/approvals'
+    | '/backdating'
     | '/backup'
     | '/branches'
+    | '/consumption'
     | '/debt'
     | '/diagnostics'
+    | '/finance'
     | '/health'
     | '/inventory'
+    | '/issues'
     | '/license'
     | '/live'
+    | '/login'
+    | '/mpesa'
     | '/notes'
     | '/notifications'
     | '/pos'
+    | '/receipts'
     | '/reports'
+    | '/requests'
+    | '/restock'
     | '/security'
     | '/settings'
     | '/users'
+    | '/void-requests'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/ai'
     | '/approvals'
+    | '/backdating'
     | '/backup'
     | '/branches'
+    | '/consumption'
     | '/debt'
     | '/diagnostics'
+    | '/finance'
     | '/health'
     | '/inventory'
+    | '/issues'
     | '/license'
     | '/live'
+    | '/login'
+    | '/mpesa'
     | '/notes'
     | '/notifications'
     | '/pos'
+    | '/receipts'
     | '/reports'
+    | '/requests'
+    | '/restock'
     | '/security'
     | '/settings'
     | '/users'
+    | '/void-requests'
   id:
     | '__root__'
     | '/'
     | '/ai'
     | '/approvals'
+    | '/backdating'
     | '/backup'
     | '/branches'
+    | '/consumption'
     | '/debt'
     | '/diagnostics'
+    | '/finance'
     | '/health'
     | '/inventory'
+    | '/issues'
     | '/license'
     | '/live'
+    | '/login'
+    | '/mpesa'
     | '/notes'
     | '/notifications'
     | '/pos'
+    | '/receipts'
     | '/reports'
+    | '/requests'
+    | '/restock'
     | '/security'
     | '/settings'
     | '/users'
+    | '/void-requests'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AiRoute: typeof AiRoute
   ApprovalsRoute: typeof ApprovalsRoute
+  BackdatingRoute: typeof BackdatingRoute
   BackupRoute: typeof BackupRoute
   BranchesRoute: typeof BranchesRoute
+  ConsumptionRoute: typeof ConsumptionRoute
   DebtRoute: typeof DebtRoute
   DiagnosticsRoute: typeof DiagnosticsRoute
+  FinanceRoute: typeof FinanceRoute
   HealthRoute: typeof HealthRoute
   InventoryRoute: typeof InventoryRoute
+  IssuesRoute: typeof IssuesRoute
   LicenseRoute: typeof LicenseRoute
   LiveRoute: typeof LiveRoute
+  LoginRoute: typeof LoginRoute
+  MpesaRoute: typeof MpesaRoute
   NotesRoute: typeof NotesRoute
   NotificationsRoute: typeof NotificationsRoute
   PosRoute: typeof PosRoute
+  ReceiptsRoute: typeof ReceiptsRoute
   ReportsRoute: typeof ReportsRoute
+  RequestsRoute: typeof RequestsRoute
+  RestockRoute: typeof RestockRoute
   SecurityRoute: typeof SecurityRoute
   SettingsRoute: typeof SettingsRoute
   UsersRoute: typeof UsersRoute
+  VoidRequestsRoute: typeof VoidRequestsRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/void-requests': {
+      id: '/void-requests'
+      path: '/void-requests'
+      fullPath: '/void-requests'
+      preLoaderRoute: typeof VoidRequestsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/users': {
       id: '/users'
       path: '/users'
@@ -287,11 +424,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SecurityRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/restock': {
+      id: '/restock'
+      path: '/restock'
+      fullPath: '/restock'
+      preLoaderRoute: typeof RestockRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/requests': {
+      id: '/requests'
+      path: '/requests'
+      fullPath: '/requests'
+      preLoaderRoute: typeof RequestsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/reports': {
       id: '/reports'
       path: '/reports'
       fullPath: '/reports'
       preLoaderRoute: typeof ReportsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/receipts': {
+      id: '/receipts'
+      path: '/receipts'
+      fullPath: '/receipts'
+      preLoaderRoute: typeof ReceiptsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/pos': {
@@ -315,6 +473,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof NotesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/mpesa': {
+      id: '/mpesa'
+      path: '/mpesa'
+      fullPath: '/mpesa'
+      preLoaderRoute: typeof MpesaRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/live': {
       id: '/live'
       path: '/live'
@@ -327,6 +499,13 @@ declare module '@tanstack/react-router' {
       path: '/license'
       fullPath: '/license'
       preLoaderRoute: typeof LicenseRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/issues': {
+      id: '/issues'
+      path: '/issues'
+      fullPath: '/issues'
+      preLoaderRoute: typeof IssuesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/inventory': {
@@ -343,6 +522,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof HealthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/finance': {
+      id: '/finance'
+      path: '/finance'
+      fullPath: '/finance'
+      preLoaderRoute: typeof FinanceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/diagnostics': {
       id: '/diagnostics'
       path: '/diagnostics'
@@ -357,6 +543,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DebtRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/consumption': {
+      id: '/consumption'
+      path: '/consumption'
+      fullPath: '/consumption'
+      preLoaderRoute: typeof ConsumptionRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/branches': {
       id: '/branches'
       path: '/branches'
@@ -369,6 +562,13 @@ declare module '@tanstack/react-router' {
       path: '/backup'
       fullPath: '/backup'
       preLoaderRoute: typeof BackupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/backdating': {
+      id: '/backdating'
+      path: '/backdating'
+      fullPath: '/backdating'
+      preLoaderRoute: typeof BackdatingRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/approvals': {
@@ -399,21 +599,31 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AiRoute: AiRoute,
   ApprovalsRoute: ApprovalsRoute,
+  BackdatingRoute: BackdatingRoute,
   BackupRoute: BackupRoute,
   BranchesRoute: BranchesRoute,
+  ConsumptionRoute: ConsumptionRoute,
   DebtRoute: DebtRoute,
   DiagnosticsRoute: DiagnosticsRoute,
+  FinanceRoute: FinanceRoute,
   HealthRoute: HealthRoute,
   InventoryRoute: InventoryRoute,
+  IssuesRoute: IssuesRoute,
   LicenseRoute: LicenseRoute,
   LiveRoute: LiveRoute,
+  LoginRoute: LoginRoute,
+  MpesaRoute: MpesaRoute,
   NotesRoute: NotesRoute,
   NotificationsRoute: NotificationsRoute,
   PosRoute: PosRoute,
+  ReceiptsRoute: ReceiptsRoute,
   ReportsRoute: ReportsRoute,
+  RequestsRoute: RequestsRoute,
+  RestockRoute: RestockRoute,
   SecurityRoute: SecurityRoute,
   SettingsRoute: SettingsRoute,
   UsersRoute: UsersRoute,
+  VoidRequestsRoute: VoidRequestsRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

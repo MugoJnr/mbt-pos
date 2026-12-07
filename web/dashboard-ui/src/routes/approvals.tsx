@@ -4,22 +4,25 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, X, Plus, Filter } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, EmptyState, Input, PageHeader, Select } from "@/components/ui-kit";
-import { GET, POST } from "@/lib/api";
+import { POST } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
 import { KES } from "@/lib/format";
+import { loadQueue, requestQueueQuery } from "@/lib/queue-sync";
 
 export const Route = createFileRoute("/approvals")({
   component: ApprovalsPage,
 });
 
 const TYPES = [
-  "void",
   "refund",
   "large_discount",
   "price_override",
-  "stock_adjust",
   "expense",
   "credit",
 ] as const;
+
+const EXECUTABLE = new Set(["void", "stock_adjust"]);
 
 type Approval = {
   id: number;
@@ -32,7 +35,22 @@ type Approval = {
   reviewed_by?: string;
   review_note?: string;
   created_at?: string;
+  meta_json?: string;
 };
+
+function linkedMeta(row: Approval): { saleId: number | null; consumptionId: number | null } {
+  try {
+    const meta = JSON.parse(row.meta_json || "{}");
+    const saleId = Number(meta.sale_id || 0);
+    const consumptionId = Number(meta.consumption_id || 0);
+    return {
+      saleId: saleId > 0 ? saleId : null,
+      consumptionId: consumptionId > 0 ? consumptionId : null,
+    };
+  } catch {
+    return { saleId: null, consumptionId: null };
+  }
+}
 
 function ApprovalsPage() {
   const qc = useQueryClient();
@@ -44,28 +62,82 @@ function ApprovalsPage() {
     details: "",
     amount: "",
   });
+  const [pin, setPin] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [receiptFor, setReceiptFor] = useState<Approval | null>(null);
+  const [voidReceipt, setVoidReceipt] = useState("");
+  const [voidReason, setVoidReason] = useState("");
+  const [voidNote, setVoidNote] = useState("");
+  const [sendingVoid, setSendingVoid] = useState(false);
+  const [creditConfirm, setCreditConfirm] = useState<{ id: number; type: string } | null>(null);
+  const { user } = useAuth();
+  const role = String(user?.role || "").toLowerCase();
+  const sessionSuper = role === "superadmin";
+  const canReview = ["manager", "admin", "superadmin"].includes(role);
+  const canRequest = ["cashier", "manager", "admin", "superadmin"].includes(role);
 
   const q = useQuery({
     queryKey: ["approvals", status],
-    queryFn: () =>
-      GET<{ approvals: Approval[] }>(
-        "/approvals",
-        status === "all" ? undefined : { status },
-      ),
-    refetchInterval: 20_000,
+    queryFn: () => loadQueue<{ approvals: Approval[]; error?: string }>(
+      "/approvals",
+      status === "all" ? undefined : { status },
+    ),
+    ...requestQueueQuery,
   });
 
   const approveM = useMutation({
-    mutationFn: (id: number) => POST(`/approvals/${id}/approve`, {}),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["approvals"] }),
+    mutationFn: (item: { id: number; type: string; confirm?: boolean }) => {
+      if (EXECUTABLE.has(item.type) && !sessionSuper && !pin.trim()) {
+        return Promise.resolve({
+          error: "Enter the Super-Admin PIN. The server checks it before anything changes.",
+        });
+      }
+      return POST<{ success?: boolean; error?: string; message?: string; credit_payments_exist?: boolean }>(
+        `/approvals/${item.id}/approve`,
+        {
+          ...(EXECUTABLE.has(item.type) ? { pin } : {}),
+          ...(item.confirm ? { confirm_credit_payments: true } : {}),
+        },
+      );
+    },
+    onSuccess: (data, item) => {
+      if (data?.credit_payments_exist) {
+        setCreditConfirm({ id: item.id, type: item.type });
+        setActionError(data.message || data.error || "This sale already has money collected.");
+        return;
+      }
+      setCreditConfirm(null);
+      if (!data || data.error || data.success === false) {
+        setActionError(data?.error || "The approval was not completed.");
+        return;
+      }
+      setActionError("");
+      qc.invalidateQueries({ queryKey: ["approvals"] });
+      qc.invalidateQueries({ queryKey: ["sale-detail"] });
+      qc.invalidateQueries({ queryKey: ["products"] });
+    },
   });
   const rejectM = useMutation({
-    mutationFn: (id: number) => POST(`/approvals/${id}/reject`, {}),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["approvals"] }),
+    mutationFn: (id: number) => POST<{ success?: boolean; error?: string }>(`/approvals/${id}/reject`, {}),
+    onSuccess: (data) => {
+      if (!data || data.error || data.success === false) {
+        setActionError(data?.error || "The request was not rejected.");
+        return;
+      }
+      setActionError("");
+      qc.invalidateQueries({ queryKey: ["approvals"] });
+    },
   });
   const escalateM = useMutation({
-    mutationFn: (id: number) => POST(`/approvals/${id}/escalate`, {}),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["approvals"] }),
+    mutationFn: (id: number) => POST<{ success?: boolean; error?: string }>(`/approvals/${id}/escalate`, {}),
+    onSuccess: (data) => {
+      if (!data || data.error || data.success === false) {
+        setActionError(data?.error || "The request was not escalated.");
+        return;
+      }
+      setActionError("");
+      qc.invalidateQueries({ queryKey: ["approvals"] });
+    },
   });
   const createM = useMutation({
     mutationFn: () =>
@@ -95,29 +167,129 @@ function ApprovalsPage() {
       <PageHeader
         eyebrow="Overview"
         title="Approvals Queue"
-        description="Status tracking for void, refund, discount, and related requests. Approve/Reject updates queue status only — it does not run the POS action automatically. Execute voids and refunds on the desktop with Super-Admin PIN."
+        description="A signed-in Super Admin approves a void or stock change without entering the PIN again. A manager still enters the Super-Admin PIN, and the action runs once. An approved expense is recorded and paid from cash. An approved refund is recorded as cash leaving the shop. A discount, price change, or credit request records the decision until it names a receipt. Rejected and expired requests do not change the sale or the stock."
         actions={
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center gap-1.5">
             <Filter className="h-3.5 w-3.5 text-text2" />
             <Select value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="pending">Pending</option>
+              <option value="escalated">Escalated</option>
               <option value="approved">Approved</option>
               <option value="rejected">Rejected</option>
+              <option value="expired">Expired</option>
               <option value="all">All</option>
             </Select>
           </div>
-          <Button variant="primary" onClick={() => setShowNew((v) => !v)}>
-            <Plus className="h-4 w-4" /> New Request
-          </Button>
+          {canRequest ? (
+            <Button variant="primary" onClick={() => setShowNew((v) => !v)}>
+              <Plus className="h-4 w-4" /> New Request
+            </Button>
+          ) : null}
         </div>
         }
       />
 
       <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-text">
-        Approving here marks the request as approved for audit visibility. It does not void a sale,
-        issue a refund, or adjust stock on a POS terminal.
+        Approving a void or stock change runs that action once. A missing or incorrect
+        Super-Admin PIN does not change the sale or the stock. The server checks the PIN.
       </div>
+      {canRequest ? (
+        <Card className="mb-4 p-4">
+          <div className="text-sm font-semibold text-text">{sessionSuper ? "Void a receipt" : "Request a void"}</div>
+          <p className="mt-1 text-xs text-text2">
+            {sessionSuper
+              ? "This voids the receipt now. It does not wait in this queue."
+              : "Enter the receipt number. The sale stays completed until a manager approves it."}
+          </p>
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+            <Input
+              value={voidReceipt}
+              placeholder="Receipt number"
+              onChange={(e) => setVoidReceipt(e.target.value)}
+            />
+            <Input
+              value={voidReason}
+              placeholder="Reason"
+              onChange={(e) => setVoidReason(e.target.value)}
+            />
+            <Button
+              variant="primary"
+              disabled={sendingVoid}
+              onClick={async () => {
+                if (!voidReceipt.trim() || !voidReason.trim()) {
+                  setVoidNote("Enter the receipt number and a reason.");
+                  return;
+                }
+                setSendingVoid(true);
+                try {
+                  const data = await POST<{ success?: boolean; error?: string; duplicate?: boolean }>(
+                    "/sales/void-request",
+                    { receipt_number: voidReceipt.trim(), reason: voidReason.trim() },
+                  );
+                  if (!data || data.error) {
+                    setVoidNote(data?.error || "The void request was not sent.");
+                    return;
+                  }
+                  setVoidNote(
+                    data.executed || data.sale_status === "voided"
+                      ? "Voided. The receipt is no longer completed, and no approval request was created."
+                      : data.duplicate
+                        ? "That sale is already waiting for approval. It is still completed."
+                        : "Request sent. The sale is still completed.",
+                  );
+                  setVoidReceipt("");
+                  setVoidReason("");
+                  qc.invalidateQueries({ queryKey: ["approvals"] });
+                } finally {
+                  setSendingVoid(false);
+                }
+              }}
+            >
+              {sendingVoid ? "Sending…" : sessionSuper ? "Void now" : "Send request"}
+            </Button>
+          </div>
+          {voidNote ? <div className="mt-2 text-sm text-text">{voidNote}</div> : null}
+        </Card>
+      ) : null}
+      {canReview && !sessionSuper ? (
+      <div className="mb-4 max-w-xs">
+        <div className="text-[10px] tracking-[0.16em] font-semibold text-text2 uppercase mb-1">
+          Super-Admin PIN
+        </div>
+        <Input
+          type="password"
+          autoComplete="off"
+          value={pin}
+          placeholder="Required for void and stock"
+          onChange={(e) => setPin(e.target.value)}
+        />
+      </div>
+      ) : null}
+      {actionError ? (
+        <div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-text">
+          {actionError}
+          {creditConfirm && sessionSuper ? (
+            <div className="mt-3">
+              <Button
+                variant="primary"
+                disabled={approveM.isPending}
+                onClick={() => approveM.mutate({ ...creditConfirm, confirm: true })}
+              >
+                Void anyway. The collected money stays collected.
+              </Button>
+            </div>
+          ) : null}
+          {creditConfirm && !sessionSuper ? (
+            <p className="mt-2">A Super Admin has to confirm this void. The sale is still completed.</p>
+          ) : null}
+        </div>
+      ) : null}
+      {q.isError ? (
+        <div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-text">
+          Could not refresh approvals. Do not treat the list on screen as current.
+        </div>
+      ) : null}
       {showNew ? (
         <Card className="p-4 mb-4 space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -186,6 +358,13 @@ function ApprovalsPage() {
 
       {q.isLoading ? (
         <div className="py-12 text-center text-sm text-text2">Loading approvals…</div>
+      ) : q.isError ? (
+        <Card>
+          <EmptyState
+            title="Approvals unavailable"
+            description="The latest request failed. This screen is not showing a current queue."
+          />
+        </Card>
       ) : rows.length === 0 ? (
         <Card>
           <EmptyState
@@ -222,10 +401,13 @@ function ApprovalsPage() {
                         {a.type.replace(/_/g, " ")}
                       </td>
                       <td className="px-4 py-3">
-                        <div className="font-medium text-text">{a.title}</div>
-                        {a.details ? (
-                          <div className="text-xs text-text2 truncate max-w-xs">{a.details}</div>
-                        ) : null}
+                        <button type="button" className="text-left" onClick={() => setReceiptFor(a)}>
+                          <div className="font-medium text-text">{a.title}</div>
+                          {a.details ? (
+                            <div className="text-xs text-text2 truncate max-w-xs">{a.details}</div>
+                          ) : null}
+                          <div className="text-xs font-semibold text-gold">View receipt</div>
+                        </button>
                       </td>
                       <td className="px-4 py-3 tabular-nums text-gold font-semibold">
                         {KES(Number(a.amount || 0))}
@@ -236,12 +418,13 @@ function ApprovalsPage() {
                       </td>
                       <td className="px-4 py-3">
                         {a.status === "pending" || a.status === "escalated" ? (
+                          canReview ? (
                           <div className="flex flex-wrap gap-2">
                             <Button
                               size="sm"
                               variant="success"
                               disabled={approveM.isPending}
-                              onClick={() => approveM.mutate(a.id)}
+                              onClick={() => approveM.mutate({ id: a.id, type: a.type })}
                             >
                               <Check className="h-3.5 w-3.5" /> Approve
                             </Button>
@@ -264,6 +447,9 @@ function ApprovalsPage() {
                               </Button>
                             ) : null}
                           </div>
+                          ) : (
+                            <span className="text-xs text-text2">Waiting for a manager</span>
+                          )
                         ) : (
                           <span className="text-xs text-text2">
                             {a.reviewed_by || "—"}
@@ -281,12 +467,14 @@ function ApprovalsPage() {
           <div className="md:hidden space-y-3">
             {rows.map((a) => (
               <Card key={a.id} className="p-4">
+                <button type="button" className="w-full text-left" onClick={() => setReceiptFor(a)}>
                 <div className="flex items-start justify-between gap-2 mb-2">
                   <div>
                     <div className="text-[10px] tracking-[0.16em] uppercase text-text2 font-semibold">
                       {a.type.replace(/_/g, " ")}
                     </div>
                     <div className="font-semibold text-text">{a.title}</div>
+                    <div className="text-xs font-semibold text-gold">View receipt</div>
                   </div>
                   <Badge tone={tone(a.status) as any}>{a.status}</Badge>
                 </div>
@@ -297,12 +485,13 @@ function ApprovalsPage() {
                   </span>
                   <span className="text-text2 text-xs">{a.requested_by || "—"}</span>
                 </div>
-                {a.status === "pending" ? (
+                </button>
+                {(a.status === "pending" || a.status === "escalated") && canReview ? (
                   <div className="flex gap-2">
                     <Button
                       className="flex-1 min-h-[44px]"
                       variant="success"
-                      onClick={() => approveM.mutate(a.id)}
+                      onClick={() => approveM.mutate({ id: a.id, type: a.type })}
                     >
                       <Check className="h-4 w-4" /> Approve
                     </Button>
@@ -320,6 +509,18 @@ function ApprovalsPage() {
           </div>
         </>
       )}
+      {receiptFor ? (
+        <RequestReceiptDialog
+          title={receiptFor.title || "Request"}
+          status={receiptFor.status}
+          reason={receiptFor.details}
+          requester={receiptFor.requested_by}
+          submittedAt={receiptFor.created_at}
+          receipt={linkedMeta(receiptFor).saleId ? { id: linkedMeta(receiptFor).saleId || undefined, receipt_number: receiptFor.title, total: receiptFor.amount } : null}
+          consumptionId={linkedMeta(receiptFor).consumptionId}
+          onClose={() => setReceiptFor(null)}
+        />
+      ) : null}
     </AppShell>
   );
 }

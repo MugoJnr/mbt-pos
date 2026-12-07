@@ -30,6 +30,7 @@ from backend.cloud_backup.encryption import (
     EncryptionError,
     encrypt_file,
     ensure_identity_key_material,
+    encrypt_bytes_v2,
     sha256_file,
 )
 from backend.cloud_backup.paths import (
@@ -48,7 +49,11 @@ from backend.cloud_backup.supabase_client import SupabaseClient, SupabaseError
 
 logger = logging.getLogger('cloud_backup.sync')
 
-DEFAULT_INTERVAL_MIN = 5
+DEFAULT_INTERVAL_MIN = 1440
+DEFAULT_KEEP_COUNT = 7
+# Scheduled cloud backups must not run more often than this (free-tier safe).
+MIN_SCHEDULE_INTERVAL_MIN = 60
+LATEST_NAME = 'latest.mbtenc'
 BACKFILL_BATCH_SIZE = 200
 OUTBOX_FLUSH_LIMIT = 200
 OUTBOX_FLUSH_ROUNDS = 25  # up to ~5k rows per loop when backlog is deep
@@ -85,6 +90,7 @@ ENTITY_TABLE_MAP = {
     'debt_invoice': 'debt_invoices',
     'debt_payment': 'debt_payments',
     'stock_movement': 'stock_movements',
+    'stock_receipt': 'stock_receipts',
 }
 
 # Historical backfill covers analytics-required entities only.
@@ -113,8 +119,8 @@ ENTITY_FIELD_ALLOWLIST = {
     },
     'sale_item': {
         'id', 'sale_id', 'product_id', 'product_name', 'sku', 'category',
-        'quantity', 'unit_price', 'unit_cost', 'discount', 'total',
-        'created_at', 'updated_at',
+        'quantity', 'unit_price', 'unit_cost', 'costed_qty', 'line_cost',
+        'returned_qty', 'discount', 'total', 'created_at', 'updated_at',
     },
     'customer': {
         'id', 'name', 'phone', 'email', 'credit_limit', 'customer_type',
@@ -141,7 +147,7 @@ ENTITY_FIELD_ALLOWLIST = {
         'tab_permissions', 'created_at', 'updated_at',
     },
     'supplier': {
-        'id', 'name', 'phone', 'email', 'address', 'is_active',
+        'id', 'name', 'phone', 'email', 'address', 'contact_name', 'is_active',
         'created_at', 'updated_at',
     },
     'expense': {
@@ -228,6 +234,8 @@ def serialize_entity_payload(entity_type: str, row: dict | None) -> dict:
     # Hard strip sensitive fields regardless of allowlist mistakes.
     for denied in ENTITY_FIELD_DENYLIST:
         out.pop(denied, None)
+    if entity_type == 'supplier' and raw.get('address') not in (None, ''):
+        out['address'] = raw.get('address')
     out.pop('password_hash', None)
     out.pop('national_id', None)
     out.pop('mpesa_ref', None)
@@ -289,7 +297,7 @@ def create_sqlite_snapshot(db_path: str | None = None) -> tuple[str, str]:
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     zip_path = os.path.join(tmp_dir, f'mbt_pos_{stamp}.zip')
 
-    src = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=30)
+    src = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
     dst = sqlite3.connect(snap_db)
     try:
         configure_sqlite_connection(src)
@@ -409,13 +417,19 @@ class SyncManager:
             'enabled': bool(cfg.get('enabled')),
             'configured': is_cloud_configured(),
             'logged_in': is_logged_in(),
+            'reauth_required': ident.get('auth_state') == 'reauth_required',
             'cloud_skipped': bool(ident.get('cloud_skipped')),
             'device_id': get_or_create_device_id(),
             'business_id': ident.get('business_id') or '',
             'business_name': ident.get('business_name') or '',
             'email': ident.get('email') or '',
             'org_id': ident.get('org_id') or '',
-            'interval_minutes': int(cfg.get('backup_interval_minutes') or DEFAULT_INTERVAL_MIN),
+            'interval_minutes': max(
+                MIN_SCHEDULE_INTERVAL_MIN,
+                int(cfg.get('backup_interval_minutes') or DEFAULT_INTERVAL_MIN),
+            ),
+            'backup_keep_count': max(1, int(cfg.get('backup_keep_count') or DEFAULT_KEEP_COUNT)),
+            'backup_style': 'rolling',
             'last_backup_at': state.get('last_backup_at') or '',
             'last_backup_size': state.get('last_backup_size') or 0,
             'last_backup_id': state.get('last_backup_id') or '',
@@ -490,7 +504,10 @@ class SyncManager:
         self._stop.wait(20)
         while not self._stop.is_set():
             cfg = load_cloud_config()
-            interval_min = max(1, int(cfg.get('backup_interval_minutes') or DEFAULT_INTERVAL_MIN))
+            interval_min = max(
+                MIN_SCHEDULE_INTERVAL_MIN,
+                int(cfg.get('backup_interval_minutes') or DEFAULT_INTERVAL_MIN),
+            )
             try:
                 if self._session_ready_for_backup() and is_cloud_configured():
                     self.ensure_historical_backfill()
@@ -546,6 +563,10 @@ class SyncManager:
             'idempotency_key': batch_key,
             'entities': entities,
         }
+        from backend.cloud.net_gate import mark_network_down, network_up
+        if not network_up(1.0):
+            mark_network_down()
+            raise requests.ConnectionError('Offline — MugoByte Cloud unreachable')
         url = f'{portal_url}/api/cloud/sync/batch'
         response = requests.post(url, headers=headers, json=body, timeout=60)
         if response.status_code not in (401, 403):
@@ -721,6 +742,134 @@ class SyncManager:
         finally:
             conn.close()
 
+def stock_receipt_cloud_payload(conn, receipt_id) -> dict:
+    """One delivery receipt, its lines, batches and payments. Not a stock movement."""
+    header = conn.execute(
+        "SELECT * FROM stock_receipts WHERE id=?", (int(receipt_id),)
+    ).fetchone()
+    if not header:
+        return {}
+    header = dict(header)
+    supplier = conn.execute(
+        "SELECT id, name, phone, email, address, contact_name, is_active, created_at "
+        "FROM suppliers WHERE id=?",
+        (header.get('supplier_id'),),
+    ).fetchone()
+    supplier = dict(supplier) if supplier else {}
+    lines = []
+    for line in conn.execute(
+        "SELECT id, product_id, product_name, quantity, unit_cost, line_total, "
+        "COALESCE(returned_qty,0) AS returned_qty "
+        "FROM stock_receipt_lines WHERE receipt_id=? ORDER BY id",
+        (int(receipt_id),),
+    ).fetchall():
+        lines.append({
+            'id': line['id'],
+            'product_id': line['product_id'],
+            'product_name': line['product_name'],
+            'quantity': line['quantity'],
+            'unit_cost': line['unit_cost'],
+            'line_total': line['line_total'],
+            'returned_qty': line['returned_qty'],
+        })
+    number = str(header.get('receipt_number') or '')
+    batches = []
+    if number:
+        for layer in conn.execute(
+            "SELECT id, product_id, product_name, source_id, original_qty, remaining_qty, "
+            "unit_cost, purchase_unit_cost, extra_unit_cost "
+            "FROM cost_layers WHERE source_type='purchase' AND source_id LIKE ?",
+            (number + ':%',),
+        ).fetchall():
+            batches.append({
+                'id': layer['id'],
+                'product_id': layer['product_id'],
+                'product_name': layer['product_name'],
+                'batch_ref': layer['source_id'],
+                'original_qty': layer['original_qty'],
+                'remaining_qty': layer['remaining_qty'],
+                'landed_unit_cost': layer['unit_cost'],
+                'buying_price': layer['purchase_unit_cost'],
+                'extra_unit_cost': layer['extra_unit_cost'],
+            })
+    from desktop.utils.supplier_payables import receipt_money
+    money_row = receipt_money(conn, int(receipt_id))
+    payments = []
+    for payment in money_row.get('payments') or []:
+        payments.append({
+            'payment_number': payment.get('payment_number'),
+            'amount': payment.get('allocated') if payment.get('allocated') is not None else payment.get('amount'),
+            'method': payment.get('method'),
+            'reference': payment.get('reference'),
+            'paid_at': payment.get('paid_at') or payment.get('created_at'),
+            'username': payment.get('username'),
+            'status': 'reversed' if payment.get('reversed') else 'posted',
+        })
+    return {
+        'record_kind': 'stock_receipt',
+        'id': header.get('id'),
+        'receipt_number': number,
+        'supplier_id': header.get('supplier_id'),
+        'supplier_name': supplier.get('name') or '',
+        'supplier_phone': supplier.get('phone') or '',
+        'supplier_email': supplier.get('email') or '',
+        'supplier_address': supplier.get('address') or '',
+        'supplier_contact': supplier.get('contact_name') or '',
+        'reference': header.get('reference_note') or '',
+        'total': header.get('grand_total'),
+        'status': header.get('status') or 'posted',
+        'username': header.get('username') or '',
+        'created_at': header.get('created_at'),
+        'effective_date': header.get('effective_date') or '',
+        'amount_paid': money_row.get('amount_paid'),
+        'outstanding': money_row.get('outstanding'),
+        'payment_status': money_row.get('payment_status'),
+        'lines': lines,
+        'batches': batches,
+        'payments': payments,
+    }
+
+
+def ensure_stock_receipt_sync(conn) -> None:
+    """Queue the receipt itself. A payment re-queues the receipt it settles."""
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if 'stock_receipts' not in tables or 'sync_outbox' not in tables:
+        return
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS sync_stock_receipts_insert
+        AFTER INSERT ON stock_receipts
+        BEGIN
+          INSERT INTO sync_outbox(event_id, entity_type, row_id, operation)
+          VALUES (lower(hex(randomblob(16))), 'stock_receipt', CAST(NEW.id AS TEXT), 'upsert');
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS sync_stock_receipts_update
+        AFTER UPDATE ON stock_receipts
+        BEGIN
+          INSERT INTO sync_outbox(event_id, entity_type, row_id, operation)
+          VALUES (lower(hex(randomblob(16))), 'stock_receipt', CAST(NEW.id AS TEXT), 'upsert');
+        END
+    """)
+    if 'supplier_payment_allocations' not in tables:
+        return
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS sync_supplier_allocation_insert
+        AFTER INSERT ON supplier_payment_allocations
+        BEGIN
+          INSERT INTO sync_outbox(event_id, entity_type, row_id, operation)
+          VALUES (lower(hex(randomblob(16))), 'stock_receipt', CAST(NEW.receipt_id AS TEXT), 'upsert');
+        END
+    """)
+
+
+class _DoNotUse:
+    """Methods defined here are copied onto SyncManager at import."""
+
     def flush_entity_outbox(self, limit: int = OUTBOX_FLUSH_LIMIT) -> int:
         """Push one transactional, idempotent entity batch to the Portal API."""
         ident = load_identity()
@@ -776,6 +925,17 @@ class SyncManager:
                 elif deleted:
                     payload = serialize_entity_payload(entity_type, {})
 
+                cloud_type = entity_type
+                source_id = str(event['row_id'])
+                if entity_type == 'stock_receipt':
+                    cloud_type = 'purchase'
+                    source_id = f"grn-{event['row_id']}"
+                    if not deleted:
+                        payload = stock_receipt_cloud_payload(conn, event['row_id'])
+                        if not payload:
+                            deleted = True
+                            payload = {'record_kind': 'stock_receipt'}
+
                 source_updated_at = (
                     payload.get('updated_at')
                     or payload.get('created_at')
@@ -790,8 +950,8 @@ class SyncManager:
 
                 entities.append({
                     'branch_id': ident.get('branch_id') or '',
-                    'entity_type': entity_type,
-                    'source_id': str(event['row_id']),
+                    'entity_type': cloud_type,
+                    'source_id': source_id,
                     'source_version': int(event['id']),
                     'source_updated_at': source_updated_at,
                     'payload': payload,
@@ -895,6 +1055,33 @@ class SyncManager:
         save_json(offline_queue_path(), {'items': remaining})
         return done
 
+    def _encrypt_backup(self, zip_path: str, enc_path: str, legacy_key: bytes,
+                        ident: dict, password: str = '') -> int:
+        """Random business key (v2) when it is safely escrowed, else legacy."""
+        if not password:
+            try:
+                from backend.cloud_backup.backup_keys import key_for_backup
+                key_v2, ident2 = key_for_backup(ident, SupabaseClient())
+                ident.update(ident2)
+                save_identity(ident)
+            except Exception as e:
+                logger.warning('backup key unavailable, legacy format kept: %s', e)
+                key_v2 = None
+            if key_v2:
+                from backend.cloud_backup.backup_keys import key_id_for
+                with open(zip_path, 'rb') as f:
+                    data = f.read()
+                blob = encrypt_bytes_v2(data, key_v2, {
+                    'v': 2,
+                    'business_id': str(ident.get('business_id') or ''),
+                    'key_id': key_id_for(key_v2),
+                    'created_at': _utc_now(),
+                })
+                with open(enc_path, 'wb') as f:
+                    f.write(blob)
+                return len(blob)
+        return encrypt_file(zip_path, enc_path, legacy_key)
+
     def run_backup(self, reason: str = 'manual', password: str = '') -> dict:
         """
         Create encrypted snapshot, upload to Supabase Storage, insert metadata.
@@ -949,20 +1136,32 @@ class SyncManager:
 
             enc_path = zip_path + '.mbtenc'
             self._emit('Encrypting backup…', 35)
-            enc_size = encrypt_file(zip_path, enc_path, key)
+            enc_size = self._encrypt_backup(zip_path, enc_path, key, ident, password)
             content_hash = sha256_file(enc_path)
 
             device = get_device_info()
             business_id = ident.get('business_id') or ''
             if not business_id:
                 return {'ok': False, 'error': 'No business linked to this cloud account'}
-            stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            object_path = f'{business_id}/{device["device_id"]}/{stamp}.mbtenc'
+            # Rolling backup style: overwrite fixed slots instead of a new file
+            # every run (that previously filled free-tier storage in days).
+            now = datetime.now(timezone.utc)
+            day = now.strftime('%Y%m%d')
+            stamp = now.strftime('%Y%m%d_%H%M%S')
+            base = f'{business_id}/{device["device_id"]}'
+            latest_path = f'{base}/{LATEST_NAME}'
+            daily_path = f'{base}/daily/{day}.mbtenc'
+            # Manual runs still refresh latest+daily; no unique timestamped blob.
+            object_path = latest_path
 
             client = SupabaseClient()
             self._emit('Uploading to MugoByte Platform…', 55)
             try:
-                client.upload_file(object_path, enc_path, content_type='application/octet-stream')
+                client.upload_file(latest_path, enc_path, content_type='application/octet-stream')
+                try:
+                    client.upload_file(daily_path, enc_path, content_type='application/octet-stream')
+                except Exception as e:
+                    logger.warning('Daily backup slot upload skipped: %s', e)
             except (SupabaseError, OSError, ConnectionError) as e:
                 # Queue for retry when offline / upload fails
                 hold = os.path.join(
@@ -1014,16 +1213,28 @@ class SyncManager:
                 return {'ok': False, 'queued': True, 'error': str(e)}
 
             meta = self._build_meta(
-                business_id, device, object_path, enc_size, content_hash, reason)
+                business_id, device, latest_path, enc_size, content_hash, reason)
+            daily_meta = self._build_meta(
+                business_id, device, daily_path, enc_size, content_hash, reason or 'daily')
             self._emit('Saving backup metadata…', 85)
-            row = client.insert_backup_meta(meta)
+            row = client.upsert_backup_meta(meta)
+            try:
+                client.upsert_backup_meta(daily_meta)
+            except Exception as e:
+                logger.debug('Daily backup meta skipped: %s', e)
             client.log_sync({
                 'business_id': business_id,
                 'device_id': device['device_id'],
                 'event_type': 'backup',
                 'status': 'ok',
                 'message': reason,
-                'detail': json.dumps({'size': enc_size, 'hash': content_hash}),
+                'detail': json.dumps({
+                    'size': enc_size,
+                    'hash': content_hash,
+                    'latest': latest_path,
+                    'daily': daily_path,
+                    'style': 'rolling',
+                }),
             })
 
             # Touch device last_seen
@@ -1047,16 +1258,24 @@ class SyncManager:
                 'last_backup_at': _utc_now(),
                 'last_backup_size': enc_size,
                 'last_backup_id': backup_id or '',
-                'last_storage_path': object_path,
+                'last_storage_path': latest_path,
+                'last_daily_path': daily_path,
                 'last_content_hash': content_hash,
                 'last_plain_size': size_plain,
                 'last_error': '',
                 'last_reason': reason,
+                'backup_style': 'rolling',
             }
             save_json(backup_state_path(), state)
             self._last_error = ''
+            try:
+                pruned = self._prune_old_backups(client, business_id, device['device_id'])
+                if pruned:
+                    logger.info('Pruned %s old cloud backup(s) for %s', pruned, device['device_id'])
+            except Exception as e:
+                logger.warning('Backup prune skipped: %s', e)
             self._emit('Backup complete', 100)
-            logger.info('Cloud backup OK: %s (%.1f KB)', object_path, enc_size / 1024)
+            logger.info('Cloud backup OK: %s (%.1f KB)', latest_path, enc_size / 1024)
             return {'ok': True, 'meta': meta, 'row': row, 'size': enc_size}
         except EncryptionError as e:
             self._last_error = str(e)
@@ -1075,6 +1294,62 @@ class SyncManager:
                 except Exception:
                     pass
 
+    def _prune_old_backups(self, client: SupabaseClient, business_id: str, device_id: str) -> int:
+        """
+        Keep rolling slots only:
+          - {device}/latest.mbtenc
+          - {device}/daily/YYYYMMDD.mbtenc for the newest N days
+        Delete legacy timestamped blobs and older daily slots.
+        """
+        cfg = load_cloud_config()
+        keep = max(1, int(cfg.get('backup_keep_count') or DEFAULT_KEEP_COUNT))
+        rows = client.rest_select(
+            'backups',
+            f'business_id=eq.{quote(business_id, safe="")}'
+            f'&device_id=eq.{quote(device_id, safe="")}'
+            f'&order=created_at.desc&select=id,storage_path,created_at',
+        ) or []
+        if not rows:
+            return 0
+
+        latest_suffix = f'/{LATEST_NAME}'
+        daily_prefix = f'{business_id}/{device_id}/daily/'
+        daily_rows = []
+        doomed = []
+        for r in rows:
+            path = str(r.get('storage_path') or '')
+            if path.endswith(latest_suffix) or path.endswith(f'/{LATEST_NAME}'):
+                continue
+            if '/daily/' in path:
+                daily_rows.append(r)
+                continue
+            # Legacy unique-timestamp uploads — always prune once rolling style is active.
+            doomed.append(r)
+
+        # Keep newest N daily slots; prune the rest.
+        daily_rows.sort(key=lambda r: str(r.get('created_at') or ''), reverse=True)
+        doomed.extend(daily_rows[keep:])
+
+        if not doomed:
+            return 0
+        paths = [str(r.get('storage_path') or '') for r in doomed if r.get('storage_path')]
+        if paths:
+            try:
+                client.delete_files(paths)
+            except Exception as e:
+                logger.warning('Storage prune failed (%s); continuing with metadata cleanup', e)
+        removed = 0
+        for r in doomed:
+            rid = r.get('id')
+            if not rid:
+                continue
+            try:
+                client.rest_delete('backups', f'id=eq.{quote(str(rid), safe="")}')
+                removed += 1
+            except Exception as e:
+                logger.debug('backup row prune skipped: %s', e)
+        return removed
+
     def _build_meta(self, business_id, device, object_path, enc_size, content_hash, reason):
         return {
             'business_id': business_id,
@@ -1088,4 +1363,10 @@ class SyncManager:
             'reason': reason,
             'created_at': _utc_now(),
         }
+
+
+for _sync_name, _sync_value in list(_DoNotUse.__dict__.items()):
+    if _sync_name.startswith('__'):
+        continue
+    setattr(SyncManager, _sync_name, _sync_value)
 

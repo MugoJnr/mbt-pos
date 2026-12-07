@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import platform
-import random
+import secrets
 import string
 from datetime import datetime, timezone
 
@@ -18,11 +18,14 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def _random_suffix(n: int = 4) -> str:
+def _random_suffix(n: int = 8) -> str:
     alphabet = string.ascii_uppercase + string.digits
     # Avoid ambiguous 0/O/1/I
     alphabet = alphabet.replace('0', '').replace('O', '').replace('1', '').replace('I', '')
-    return ''.join(random.choice(alphabet) for _ in range(n))
+    # MBT-031: cryptographic randomness and 8 characters (about 40 bits) for
+    # PCs without a MachineGuid; the old 4-character random.choice id was
+    # easy to guess or collide.
+    return ''.join(secrets.choice(alphabet) for _ in range(n))
 
 
 def generate_device_id() -> str:
@@ -36,7 +39,7 @@ def generate_device_id() -> str:
         import hashlib
         suffix = hashlib.sha256(f'mbt-pc:{mg}'.encode()).hexdigest()[:8].upper()
         return f'MBT-PC-{suffix}'
-    return f'MBT-PC-{_random_suffix(4)}'
+    return f'MBT-PC-{_random_suffix(8)}'
 
 
 def get_or_create_device_id() -> str:
@@ -61,7 +64,8 @@ def get_or_create_device_id() -> str:
     ident['device_id'] = did
     if not ident.get('created_at'):
         ident['created_at'] = _utc_now()
-    ident['hostname'] = platform.node() or ''
+    from backend.cloud.net_gate import local_computer_name
+    ident['hostname'] = local_computer_name()
     ident['platform'] = platform.platform()
     try:
         from licensing.license_engine import _get_device_fingerprint
@@ -78,7 +82,7 @@ def get_device_info() -> dict:
     did = get_or_create_device_id()
     return {
         'device_id': did,
-        'hostname': ident.get('hostname') or platform.node() or '',
+        'hostname': ident.get('hostname') or '',
         'platform': ident.get('platform') or platform.platform(),
         'business_id': ident.get('business_id') or '',
         'business_name': ident.get('business_name') or '',
@@ -120,7 +124,8 @@ def update_business_identity(
     if refresh_token:
         ident['refresh_token'] = refresh_token
     ident['cloud_skipped'] = False
-    ident['hostname'] = platform.node() or ''
+    from backend.cloud.net_gate import local_computer_name
+    ident['hostname'] = local_computer_name()
     ident['platform'] = platform.platform()
     save_identity(ident)
     return ident

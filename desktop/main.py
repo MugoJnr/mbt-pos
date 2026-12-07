@@ -12,7 +12,11 @@ import tempfile
 import logging
 from datetime import datetime
 
-# ?? Path setup (single source: mbt_paths) ?????????????????????????????????????
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+# Path setup (single source: mbt_paths)
 from mbt_paths import get_project_root, get_db_path, ensure_data_dirs
 
 if getattr(sys, 'frozen', False):
@@ -41,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-08-27-v3.0.74"
-APP_VERSION   = "3.0.74"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-11-25-v3.1.93"
+APP_VERSION   = "3.1.93"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -94,6 +98,7 @@ from desktop.tabs.dashboard_tab     import DashboardTab
 from desktop.tabs.sales_tab         import SalesTab
 from desktop.tabs.inventory_tab     import InventoryTab
 from desktop.tabs.consumption_tab   import ConsumptionTab
+from desktop.tabs.receipts_tab      import ReceiptsTab
 from desktop.tabs.debt_tab          import DebtTab
 from desktop.tabs.finance_tab       import FinanceTab, AccountingTab
 from desktop.tabs.reports_tab       import ReportsTab
@@ -146,6 +151,21 @@ def _make_logo_label(max_w: int = 280, max_h: int = 140) -> QLabel:
     return lbl
 
 
+def _screen_for_widget(widget=None):
+    """Screen the window is on, so sidebar width clamps to that monitor."""
+    try:
+        if widget is not None:
+            screen = widget.screen()
+            if screen is not None:
+                return screen
+    except Exception:
+        pass
+    try:
+        return QApplication.primaryScreen()
+    except Exception:
+        return None
+
+
 # ?? Signals ????????????????????????????????????????????????????????????????????
 class AppSignals(QObject):
     connection_changed = pyqtSignal(bool)
@@ -163,7 +183,7 @@ class LoginDialog(QDialog):
         self.user_data = None
         self.setWindowTitle("MBT POS")
         self.setWindowIcon(icon)
-        self.setFixedSize(460, 580)
+        self.setFixedSize(460, 630)
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         # Inherit live QApplication ThemeManager sheet ? do NOT freeze a copy
         # (stale DARK QSS on the dialog caused light-mode hybrid on login).
@@ -302,6 +322,16 @@ class LoginDialog(QDialog):
             f"QPushButton#loginForgotBtn:hover {{ color:{C['gold']}; text-decoration:underline; }}")
         fl.addWidget(self._forgot_btn, 0, Qt.AlignCenter)
 
+        self._recovery_btn = QPushButton("Developer emergency recovery")
+        self._recovery_btn.setObjectName("loginRecoveryBtn")
+        self._recovery_btn.setCursor(Qt.PointingHandCursor)
+        self._recovery_btn.clicked.connect(self._developer_emergency_recovery)
+        self._recovery_btn.setStyleSheet(
+            f"QPushButton#loginRecoveryBtn {{ background:transparent; color:{C['text2']};"
+            f" border:none; font-size:12px; font-weight:600; padding:4px; }}"
+            f"QPushButton#loginRecoveryBtn:hover {{ color:{C['gold']}; text-decoration:underline; }}")
+        fl.addWidget(self._recovery_btn, 0, Qt.AlignCenter)
+
         fl.addStretch()
         fl.addWidget(foot)
         root.addWidget(form)
@@ -311,6 +341,8 @@ class LoginDialog(QDialog):
         self._login_form = form
         self._login_foot = foot
         self.refresh_theme()
+        from desktop.utils.dialog_keys import wire_dialog_keys
+        wire_dialog_keys(self, primary=self._btn, submit_exempt=(self._u, self._p))
 
     def refresh_theme(self):
         """Re-apply live ThemeManager colors to login chrome (no frozen dark copy)."""
@@ -437,7 +469,8 @@ class LoginDialog(QDialog):
         layout.addWidget(title)
 
         desc = QLabel(
-            "Reset an administrator or staff password using your Super-Admin PIN or your device's Activation License Key."
+            "Reset an administrator password using your Super-Admin PIN. "
+            "Lost the PIN? Use Developer Emergency Recovery (a one-time code from MugoByte support)."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet(f"color:{C['text2']}; font-size:12px;")
@@ -462,6 +495,9 @@ class LoginDialog(QDialog):
         btn_key_mode.setStyleSheet(mode_ss)
         mode_box.addWidget(btn_pin_mode)
         mode_box.addWidget(btn_key_mode)
+        # MBT-008: the licence key no longer resets passwords; keep the PIN path only.
+        btn_pin_mode.hide()
+        btn_key_mode.hide()
         layout.addLayout(mode_box)
 
         field_ss = (
@@ -608,6 +644,150 @@ class LoginDialog(QDialog):
 
         dlg.exec_()
 
+    def _developer_emergency_recovery(self):
+        """Offline Super Admin reset. The portal only issued the code."""
+        dlg = QDialog(self)
+        dlg.setObjectName("developerRecoveryDialog")
+        dlg.setWindowTitle("Developer Emergency Recovery")
+        dlg.setMinimumWidth(480)
+        from desktop.utils.theme import apply_themed_dialog
+        apply_themed_dialog(dlg)
+
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(10)
+
+        title = QLabel("Developer Emergency Recovery")
+        title.setStyleSheet(f"color:{C['gold']}; font-size:16px; font-weight:700;")
+        layout.addWidget(title)
+
+        ctx = {}
+        try:
+            ctx = self.api.developer_recovery_context() or {}
+        except Exception:
+            ctx = {'error': 'This computer could not show its shop identity.'}
+
+        desc = QLabel(ctx.get('explanation') or (
+            "A MugoByte developer issues a one-time code for this shop and this computer. "
+            "The portal does not change the password. This till checks the code here, "
+            "with no network, then sets a new Super Admin password."
+        ))
+        desc.setWordWrap(True)
+        desc.setStyleSheet(f"color:{C['text2']}; font-size:12px;")
+        layout.addWidget(desc)
+
+        admins = ctx.get('superadmins') if isinstance(ctx.get('superadmins'), list) else []
+        active = [row for row in admins if row.get('active', True) and row.get('username')]
+        admin_text = ', '.join(
+            f"{row.get('full_name') or row.get('username')} ({row.get('username')})"
+            for row in active
+        ) or 'No active Super Admin'
+
+        facts = QLabel(
+            f"Shop: {ctx.get('shop_name') or '—'}\n"
+            f"Shop id: {ctx.get('shop_id') or '—'}\n"
+            f"Device: {ctx.get('device_id') or '—'}\n"
+            f"Licence: {ctx.get('licence_state') or '—'}\n"
+            f"Super Admin: {admin_text}"
+        )
+        facts.setObjectName("developerRecoveryFacts")
+        facts.setWordWrap(True)
+        facts.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        facts.setStyleSheet(
+            f"color:{C['text']}; background:{C['card']}; border:1px solid {C['border2']};"
+            f" border-radius:10px; padding:10px; font-size:12px;"
+        )
+        layout.addWidget(facts)
+        if ctx.get('error'):
+            err_lbl = QLabel(str(ctx.get('error')))
+            err_lbl.setWordWrap(True)
+            err_lbl.setStyleSheet(f"color:{C['err']}; font-size:12px; font-weight:600;")
+            layout.addWidget(err_lbl)
+
+        field_ss = (
+            f"QLineEdit, QPlainTextEdit {{"
+            f" background:{C['input']}; color:{C['text']};"
+            f" border:1.5px solid {C['border2']}; border-radius:10px;"
+            f" padding:8px 12px; font-size:13px; }}"
+            f"QLineEdit:focus, QPlainTextEdit:focus {{ border-color:{C['gold']}; }}"
+        )
+        token_hint = QLabel("Type the 12-character code. Dashes and spaces are optional.")
+        token_hint.setStyleSheet(f"color:{C['text2']}; font-size:11px;")
+        layout.addWidget(token_hint)
+        token_input = QLineEdit()
+        token_input.setObjectName("developerRecoveryToken")
+        token_input.setPlaceholderText("K7NP-4RWM-9QHD")
+        token_input.setMaxLength(20)
+        token_input.setAlignment(Qt.AlignCenter)
+        token_input.setMinimumHeight(44)
+        token_input.setStyleSheet(
+            field_ss + "QLineEdit { font-family: Consolas, monospace; font-size: 20px; letter-spacing: 2px; }"
+        )
+        layout.addWidget(token_input)
+
+        new_pw = QLineEdit()
+        new_pw.setObjectName("developerRecoveryPassword")
+        new_pw.setPlaceholderText("New Super Admin password")
+        new_pw.setEchoMode(QLineEdit.Password)
+        new_pw.setMinimumHeight(40)
+        new_pw.setStyleSheet(field_ss)
+        layout.addWidget(new_pw)
+
+        confirm_pw = QLineEdit()
+        confirm_pw.setObjectName("developerRecoveryConfirm")
+        confirm_pw.setPlaceholderText("Confirm new password")
+        confirm_pw.setEchoMode(QLineEdit.Password)
+        confirm_pw.setMinimumHeight(40)
+        confirm_pw.setStyleSheet(field_ss)
+        layout.addWidget(confirm_pw)
+
+        err_lbl = QLabel("")
+        err_lbl.setObjectName("developerRecoveryError")
+        err_lbl.setWordWrap(True)
+        err_lbl.setStyleSheet(f"color:{C['err']}; font-size:12px; font-weight:600;")
+        err_lbl.hide()
+        layout.addWidget(err_lbl)
+
+        buttons = QHBoxLayout()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setMinimumHeight(40)
+        cancel_btn.clicked.connect(dlg.reject)
+        submit_btn = QPushButton("SET SUPER ADMIN PASSWORD")
+        submit_btn.setObjectName("developerRecoverySubmit")
+        submit_btn.setMinimumHeight(40)
+        gold_fg = C.get('gold_fg', '#0A0F1A')
+        submit_btn.setStyleSheet(
+            f"QPushButton {{ background:{C['gold']}; color:{gold_fg}; border:none;"
+            f" border-radius:10px; font-size:12px; font-weight:800; padding:8px 14px; }}"
+        )
+
+        def _apply():
+            token = token_input.text()
+            result = self.api.developer_emergency_recover(
+                token, new_pw.text(), confirm_pw.text(),
+            ) or {}
+            if result.get('success'):
+                token_input.clear()
+                QMessageBox.information(
+                    dlg,
+                    "Password updated",
+                    f"The Super Admin password for '{result.get('username')}' was updated.\n"
+                    "Sign in with the new password. The old password was not shown.",
+                )
+                if result.get('username'):
+                    self._u.setText(result.get('username'))
+                self._set_msg("Super Admin password updated. Sign in with the new password.")
+                dlg.accept()
+                return
+            err_lbl.setText(result.get('error') or "Recovery failed.")
+            err_lbl.show()
+
+        submit_btn.clicked.connect(_apply)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(submit_btn)
+        layout.addLayout(buttons)
+        dlg.exec_()
+
     def _set_msg(self, txt, err=False):
         self._msg.setText(txt)
         self._msg.setStyleSheet(
@@ -629,6 +809,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.user_data = user_data
         self.api       = api
+        try:
+            from desktop.utils.wheel_scroll import apply_saved_interval
+            apply_saved_interval(self.api)
+        except Exception:
+            log.exception('Could not apply this account mouse-wheel interval')
         self.signals   = AppSignals()
         self._svc_net  = None
         self._svc_lic  = None
@@ -641,10 +826,14 @@ class MainWindow(QMainWindow):
         self._pending_update_version = ''
         self._pending_installer_path = None
         self._pending_update_notes = ''
+        self._closing = False
+        self._services_started = False
+        self._resume_recovery_pending = False
+        self._windows_session_hwnd = None
 
         self.setWindowTitle("MBT POS - MugoByte Technologies")
         self.setWindowIcon(icon)
-        self.setMinimumSize(1200, 720)
+        self.setMinimumSize(self._responsive_minimum())
         # Do NOT freeze a copy of MBT_STYLESHEET on the window ? it blocks ThemeManager
         # light/dark updates (QApp sheet never reaches #sidebar / #topbar). Inherit QApp.
         self.setStyleSheet('')
@@ -681,6 +870,7 @@ class MainWindow(QMainWindow):
         self._tab_cls = {
             'dashboard':   DashboardTab,
             'sales':       SalesTab,
+            'receipts':    ReceiptsTab,
             'inventory':   InventoryTab,
             'consumption': ConsumptionTab,
             'debt':        DebtTab,
@@ -717,6 +907,7 @@ class MainWindow(QMainWindow):
 
         # Paint chrome first ? defer first-tab show so the maximized frame paints
         self.showMaximized()
+        self._install_windows_session_events()
         # Optional evidence dumps: set MBT_QA_THEME=1 before RUN_DEV
         if os.environ.get('MBT_QA_THEME', '').strip() in ('1', 'true', 'yes'):
             try:
@@ -724,6 +915,10 @@ class MainWindow(QMainWindow):
                 self._qa_dump_theme_evidence()
             except Exception as e:
                 log.warning('QA sync dump: %s', e)
+        self._till_end_timer = QTimer(self)
+        self._till_end_timer.setInterval(4000)
+        self._till_end_timer.timeout.connect(self._poll_till_end)
+        self._till_end_timer.start()
         QTimer.singleShot(120, self._open_first_tab)
         QTimer.singleShot(200, self._load_saved_theme)
         QTimer.singleShot(600, self._start_services)
@@ -740,6 +935,11 @@ class MainWindow(QMainWindow):
         Override with env MBT_SESSION_IDLE_SEC (seconds). Set 0 to disable.
         Activity = mouse / key / wheel / touch on the app.
         """
+        try:
+            from desktop.utils.select_controls import install_combo_popup_fix
+            install_combo_popup_fix()
+        except Exception:
+            pass
         try:
             raw = (os.environ.get('MBT_SESSION_IDLE_SEC') or '').strip()
             if raw == '':
@@ -814,6 +1014,11 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         try:
+            if event.type() == QEvent.Resize and obj is getattr(self, '_sidebar', None):
+                self._on_sidebar_resized()
+        except Exception:
+            pass
+        try:
             et = event.type()
             if et in (
                 QEvent.MouseMove,
@@ -847,7 +1052,10 @@ class MainWindow(QMainWindow):
     def _open_global_search(self):
         try:
             from desktop.dialogs.global_search_dialog import GlobalSearchDialog
-            dlg = GlobalSearchDialog(self.api, self)
+            dlg = GlobalSearchDialog(
+                self.api, self,
+                allowed_modules=set(getattr(self, '_nav', {}).keys()),
+            )
             dlg.navigate.connect(self._on_global_search_nav)
             dlg.exec_()
         except Exception as e:
@@ -930,6 +1138,20 @@ class MainWindow(QMainWindow):
             if hasattr(sales, 'sale_completed') and hasattr(w, 'refresh'):
                 try:
                     sales.sale_completed.connect(w.refresh)
+                except Exception:
+                    pass
+        if tid == 'receipts' and 'sales' in self._tabs:
+            sales = self._tabs['sales']
+            if hasattr(sales, 'sale_completed') and hasattr(w, 'refresh'):
+                try:
+                    sales.sale_completed.connect(w.refresh)
+                except Exception:
+                    pass
+        if tid == 'sales' and 'receipts' in self._tabs:
+            receipts = self._tabs['receipts']
+            if hasattr(w, 'sale_completed') and hasattr(receipts, 'refresh'):
+                try:
+                    w.sale_completed.connect(receipts.refresh)
                 except Exception:
                     pass
         return w
@@ -1018,7 +1240,28 @@ class MainWindow(QMainWindow):
             return {}
 
     # ?? Background services ????????????????????????????????????????????????????
+    def _responsive_minimum(self) -> QSize:
+        """Smallest usable shell size, clamped to the screen actually in use.
+
+        A hard 1200x720 minimum pushed the window wider than a 1024x768 screen.
+        """
+        from PyQt5.QtCore import QSize
+        want_w, want_h = 960, 600
+        screen = _screen_for_widget(self)
+        if screen is not None:
+            available = screen.availableGeometry()
+            if available.width() > 0:
+                want_w = min(want_w, available.width())
+            if available.height() > 0:
+                want_h = min(want_h, available.height())
+        return QSize(max(640, want_w), max(480, want_h))
+
     def _start_services(self):
+        # A retired window must never re-arm services, and a replayed timer must
+        # not start a second copy of every poller.
+        if self._closing or getattr(self, '_services_started', False):
+            return
+        self._services_started = True
         try:
             from backend.internet_monitor import InternetMonitor
             self._svc_net = InternetMonitor(
@@ -1079,6 +1322,7 @@ class MainWindow(QMainWindow):
             self._updater.on_force_required   = self._on_force_update
             self._updater.on_install_failed   = self._on_install_failed
             self._updater.on_download_failed  = self._on_download_failed
+            self._updater.on_download_progress = self._on_download_progress
             self._updater.start()
         except Exception as e:
             log.warning(f"UpdateChecker: {e}")
@@ -1142,10 +1386,13 @@ class MainWindow(QMainWindow):
 
             # 2. Lock the app if revoked / tampered / expired
             if state in (STATE_TAMPERED, STATE_INACTIVE, STATE_EXPIRED):
+                # Expired vs. "needs internet to revalidate" (signed lease).
+                from licensing.license_engine import expired_state_text
+                _exp = expired_state_text(data if isinstance(data, dict) else {})
                 reason = {
                     STATE_TAMPERED:  "WARNING: License Tampered\n\nThis license has been flagged. The application will now close.",
                     STATE_INACTIVE:  "License Revoked\n\nYour license has been revoked by MugoByte Technologies.\nPlease contact support to renew.",
-                    STATE_EXPIRED:   "License Expired\n\nYour subscription has expired.\nPlease contact MugoByte Technologies to renew.",
+                    STATE_EXPIRED: f"{_exp['title']}\n\n{_exp['body']}",
                 }.get(state, "License invalid.")
 
                 # Avoid stealing focus mid-sale: status + license tab first;
@@ -1164,7 +1411,7 @@ class MainWindow(QMainWindow):
                 short = {
                     STATE_TAMPERED: 'License tampered Ã¢â‚¬â€ contact support',
                     STATE_INACTIVE: 'License revoked Ã¢â‚¬â€ contact support',
-                    STATE_EXPIRED: 'License expired Ã¢â‚¬â€ renew to continue',
+                    STATE_EXPIRED: _exp['short'],
                 }.get(state, 'License invalid')
                 try:
                     self._set_status(short)
@@ -1189,7 +1436,8 @@ class MainWindow(QMainWindow):
             else:
                 self._pending_license_alert = None
 
-        QTimer.singleShot(0, _ui_update)
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+        run_on_ui_thread(_ui_update)
 
     def _queue_deferred_license_alert(self, state, reason):
         self._pending_license_alert = (state, reason)
@@ -1228,7 +1476,6 @@ class MainWindow(QMainWindow):
         self._pending_update_version = version
         log.info(f"Update downloaded: v{version}")
         self.signals.update_ready.emit(installer_path, version)
-        QTimer.singleShot(0, self._schedule_unattended_install)
 
     def _on_force_update(self, version, reason):
         self._pending_update_version = version
@@ -1260,7 +1507,8 @@ class MainWindow(QMainWindow):
                     self._sync_lbl.setText(f'Update: {title}'[:40])
             except Exception:
                 pass
-        QTimer.singleShot(3000, _show)
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+        run_on_ui_thread(lambda: QTimer.singleShot(3000, _show))
 
     def _on_download_failed(self, version, title, reason):
         def _show():
@@ -1268,18 +1516,10 @@ class MainWindow(QMainWindow):
             if key == getattr(self, '_update_fail_key', None):
                 return
             self._update_fail_key = key
-            btn = getattr(self, '_update_btn', None)
-            if btn:
-                btn.setText(f'  Update v{version}  ')
-                btn.setToolTip((reason or title or 'Download issue')[:500])
-                btn.show()
-                btn.raise_()
-            try:
-                if hasattr(self, '_sync_lbl') and self._sync_lbl is not None:
-                    self._sync_lbl.setText((title or 'Update')[:40])
-            except Exception:
-                pass
-        QTimer.singleShot(0, _show)
+            self._show_update_session(
+                'failed', version, detail=(reason or title or 'Try again.'))
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+        run_on_ui_thread(_show)
 
     def is_safe_to_auto_update(self) -> bool:
         """True when no sale/payment/dialog/critical UI would be interrupted."""
@@ -1386,21 +1626,12 @@ class MainWindow(QMainWindow):
     def _ui_update_available(self, version, notes):
         self._pending_update_version = version
         self._pending_update_notes = notes
-        btn = getattr(self, '_update_btn', None)
-        if btn:
-            btn.setText(f"  Downloading v{version}...  ")
-            btn.show()
-            btn.raise_()
+        self._show_update_session('available', version)
 
     def _ui_update_ready(self, installer_path, version):
         self._pending_installer_path = installer_path
         self._pending_update_version = version
-        btn = getattr(self, '_update_btn', None)
-        if btn:
-            btn.setText(f"  Update v{version}  ")
-            btn.show()
-            btn.raise_()
-        self._schedule_unattended_install()
+        self._show_update_session('complete', version, percent=100)
 
     def _ui_force_update(self, version, reason):
         # Non-modal: same pattern as install-fail Ã¢â‚¬â€ Update button + status (no surprise OK)
@@ -1410,14 +1641,8 @@ class MainWindow(QMainWindow):
             self._set_status(title)
         except Exception:
             pass
-        btn = getattr(self, '_update_btn', None)
-        if btn is not None:
-            btn.setText(f'  Update required v{version}  ')
-            btn.setToolTip(
-                reason or f'Please update to v{version} to continue using MBT POS.')
-            btn.show()
-            btn.raise_()
-        log.warning('Force update required (non-modal): v%s Ã¢â‚¬â€ %s', version, reason or '')
+        self._show_update_session('available', version)
+        log.warning('Force update required (non-modal): v%s — %s', version, reason or '')
 
     def _restore_pending_update(self):
         """If a update was downloaded while UI was not ready, show the button."""
@@ -1446,6 +1671,7 @@ class MainWindow(QMainWindow):
                 pass
             return
 
+        from backend.update_session import cached_installer_action
         best = None
         best_ver = ''
         for root in search_roots:
@@ -1456,112 +1682,151 @@ class MainWindow(QMainWindow):
                     continue
                 ver = m.group(1)
                 try:
-                    if ver in BLOCKED_VERSIONS or not _version_gt(ver, APP_VERSION):
-                        try:
-                            os.remove(path)
-                            log.info(f'Removed stale cached installer v{ver}')
-                        except Exception:
-                            pass
-                        continue
-                    if os.path.getsize(path) > 1_000_000:
-                        if not best_ver or _version_gt(ver, best_ver):
-                            best, best_ver = path, ver
-                except Exception:
-                    pass
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = 0
+                action = cached_installer_action(
+                    size, ver, APP_VERSION, BLOCKED_VERSIONS)
+                if action != 'keep':
+                    try:
+                        os.remove(path)
+                        log.info(f'Removed cached installer v{ver}: {action}')
+                    except Exception:
+                        pass
+                    continue
+                if not best_ver or _version_gt(ver, best_ver):
+                    best, best_ver = path, ver
         if best:
-            # Discard known-bad onefile installers (v2.3.5 broke silent updates)
-            if best_ver in BLOCKED_VERSIONS or os.path.getsize(best) > 60_000_000:
-                try:
-                    os.remove(best)
-                    log.warning(f"Removed bad cached installer v{best_ver}")
-                except Exception:
-                    pass
-                return
             log.info(f"Restored pending update: v{best_ver} at {best}")
             self._ui_update_ready(best, best_ver)
 
 
-    def _on_update_btn_clicked(self):
-        version = getattr(self, '_pending_update_version', None) or '?'
-        path    = getattr(self, '_pending_installer_path', None) or ''
-        notes   = getattr(self, '_pending_update_notes', None) or ''
+    def _on_download_progress(self, version, percent, message):
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+
+        def _show():
+            text = (message or '').lower()
+            if 'fail' in text:
+                self._show_update_session('failed', version, detail=message or 'Try again.')
+                return
+            if 'close and reopen' in text:
+                self._show_update_session('installing', version)
+                return
+            if 'verif' in text or 'checking the download' in text:
+                self._show_update_session('verifying', version)
+                return
+            if percent == 100 or 'ready' in text or 'complete' in text:
+                self._show_update_session('complete', version, percent=100)
+                return
+            self._show_update_session('downloading', version, percent=percent)
+
+        run_on_ui_thread(_show)
+
+    def _show_update_session(self, state, version='', percent=None, detail=''):
+        banner = getattr(self, '_update_banner', None)
+        ver = version or getattr(self, '_pending_update_version', '') or ''
+        if banner is not None:
+            banner.show_state(state, ver, percent, detail)
+        btn = getattr(self, '_update_btn', None)
+        if btn is not None and state not in ('idle',):
+            btn.hide()
+
+    def _on_update_later(self):
+        banner = getattr(self, '_update_banner', None)
+        if banner is not None:
+            banner.show_state('idle')
+        ver = getattr(self, '_pending_update_version', '') or ''
+        btn = getattr(self, '_update_btn', None)
+        if btn is not None and ver:
+            btn.setText(f'  Update v{ver}  ')
+            btn.show()
+
+    def _on_update_retry(self):
+        ver = getattr(self, '_pending_update_version', '') or ''
+        self._show_update_session('available', ver)
+        updater = getattr(self, '_updater', None)
+        if updater is not None:
+            updater.check_now()
+
+    def _on_update_install_clicked(self):
+        version = getattr(self, '_pending_update_version', None) or ''
+        path = getattr(self, '_pending_installer_path', None) or ''
         if not path or not os.path.isfile(path):
-            QMessageBox.warning(
-                self, 'Update',
-                'The update file is not ready yet. Try again in a few minutes.')
+            self._show_update_session(
+                'failed', version, detail='The update file is not ready yet.')
             return
-        from backend.updater import is_update_helper_registered
-        helper_ok = False
-        try:
-            helper_ok = is_update_helper_registered()
-        except Exception:
-            helper_ok = False
-        dlg = QMessageBox(self)
-        try:
-            from desktop.utils.quiet_ui import style_message_box
-            style_message_box(dlg)
-        except Exception:
-            pass
-        dlg.setWindowTitle(f'Update v{version} Ready')
-        if helper_ok:
-            perm = (
-                'The update will install silently and reopen automatically.<br>'
-                'No Windows permission prompt is needed on this PC.')
-        else:
-            perm = (
-                '<b>Windows will ask for permission once ? click Yes.</b><br>'
-                'That stages silent updates for next time.<br>'
-                'If you see "Windows protected your PC", click <b>More info</b> '
-                'then <b>Run anyway</b>.')
-        dlg.setText(
-            f'<b>Version {version} is ready to install.</b><br><br>'
-            'The app will close briefly, then reopen after a successful install.<br>'
-            f'{perm}<br>'
-            'Do not start MBT POS manually during the update.<br><br>'
-            'Your shop data will not be affected.')
-        if notes:
-            dlg.setDetailedText(notes[:600])
-        dlg.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
-        dlg.button(QMessageBox.Ok).setText('Install Now')
-        dlg.button(QMessageBox.Cancel).setText('Later')
-        if dlg.exec_() != QMessageBox.Ok:
+        self._show_update_session('installing', version)
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        updater = getattr(self, '_updater', None)
+        if updater is None:
+            self._show_update_session('failed', version, detail='Try again.')
             return
         try:
-            if self._updater:
-                ok, err = self._updater.install_and_restart(
-                    path, unattended=False)
-                if not ok:
-                    msg = (err or '').strip()
-                    if not msg:
-                        from desktop.utils.quiet_ui import soft_warn
-                        soft_warn(self, 'Update could not be installed.')
-                        try:
-                            self._set_status('Update could not be installed.')
-                        except Exception:
-                            pass
-                    else:
-                        QMessageBox.warning(self, 'Update Blocked', msg)
-                    return
-                self._pending_installer_path = getattr(
-                    self._updater, '_installer_path', path) or path
-                self._stop_services()
-                QApplication.instance().quit()
+            ok, err = updater.install_and_restart(path, unattended=False)
         except Exception as e:
-            log.error(f'Install update: {e}')
-            QMessageBox.critical(self, 'Update Failed', str(e))
+            log.error('Install update: %s', e)
+            self._show_update_session('failed', version, detail='Try again.')
+            return
+        if not ok:
+            line = (err or 'Try again.').split('\n', 1)[0][:120]
+            self._show_update_session('failed', version, detail=line)
+            return
+        self._pending_installer_path = getattr(updater, '_installer_path', path) or path
+        self._stop_services()
+        if app is not None:
+            app.quit()
+
+    def _on_update_btn_clicked(self):
+        version = getattr(self, '_pending_update_version', None) or ''
+        path = getattr(self, '_pending_installer_path', None) or ''
+        if path and os.path.isfile(path):
+            self._show_update_session('complete', version, percent=100)
+            return
+        self._on_update_retry()
 
     def _stop_services(self):
+        """Tear down everything ``_start_services`` armed.
+
+        Logout hides this window but the object survives until Qt deletes it,
+        so any poller left running keeps hitting the database and the network
+        under the previous user's session.
+        """
+        self._services_started = False
         updater = getattr(self, '_updater', None)
         if updater:
             try:
                 updater.stop()
             except Exception:
                 pass
-        for svc in (self._svc_net, self._svc_lic, self._svc_diag,
-                    getattr(self, '_svc_sched', None)):
+        self._updater = None
+        for attr in ('_svc_net', '_svc_lic', '_svc_diag', '_svc_sched'):
+            svc = getattr(self, attr, None)
             if svc:
-                try: svc.stop()
-                except Exception: pass
+                try:
+                    svc.stop()
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+        for module, func in (
+            ('backend.cloud_backup', 'stop_cloud_backup_service'),
+            ('backend.local_db_backup', 'stop_local_backup_scheduler'),
+            ('backend.cloud.report_engine', 'stop_report_scheduler'),
+            ('backend.cloudflare_setup', 'stop_auto_cloudflare'),
+        ):
+            try:
+                mod = __import__(module, fromlist=[func])
+                getattr(mod, func)()
+            except Exception as e:
+                log.debug('%s.%s: %s', module, func, e)
+        try:
+            from desktop.utils.lifecycle import stop_timers
+            stopped = stop_timers(self)
+            if stopped:
+                log.info('Stopped %d window timer(s) during teardown', stopped)
+        except Exception:
+            pass
 
     # ?? UI ?????????????????????????????????????????????????????????????????????
     def _build_ui(self):
@@ -1572,20 +1837,38 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
+        from desktop.utils.shell_splitter import ShellSplitter
+        split = ShellSplitter(Qt.Horizontal)
+        split.set_reset_callback(self._reset_sidebar_width)
+        self._shell_splitter = split
+
         self._sidebar = self._build_sidebar()
-        root.addWidget(self._sidebar)
+        split.addWidget(self._sidebar)
 
         right = QWidget(); right.setObjectName("content")
         rl = QVBoxLayout(right); rl.setContentsMargins(0,0,0,0); rl.setSpacing(0)
         rl.addWidget(self._build_topbar())
+        from desktop.utils.update_session_banner import UpdateSessionBanner
+        self._update_banner = UpdateSessionBanner()
+        self._update_banner.install_clicked.connect(self._on_update_install_clicked)
+        self._update_banner.later_clicked.connect(self._on_update_later)
+        self._update_banner.retry_clicked.connect(self._on_update_retry)
+        rl.addWidget(self._update_banner)
         self._stack = QStackedWidget(); self._stack.setObjectName("pageStack")
         rl.addWidget(self._stack)
         rl.addWidget(self._build_statusbar())
-        root.addWidget(right, 1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        root.addWidget(split, 1)
+
+        self._restore_sidebar_prefs()
+        self._connect_sidebar()
+        self._apply_sidebar_state(persist=False)
 
     def _build_sidebar(self):
-        # AppShell sidebar ? 240px (matches theme QSS), logo + brand, gold active rail
-        sb = QWidget(); sb.setObjectName("sidebar"); sb.setFixedWidth(240)
+        # Width is applied by _apply_sidebar_state (never fixed here or in QSS).
+        sb = QWidget(); sb.setObjectName("sidebar")
         # QWidget backgrounds need styled-background or light QSS never paints
         sb.setAttribute(Qt.WA_StyledBackground, True)
         sb.setAutoFillBackground(True)
@@ -1603,8 +1886,18 @@ class MainWindow(QMainWindow):
         t1 = QLabel("MBT"); t1.setObjectName("sidebarLogoText")
         t2 = QLabel("POS SYSTEM"); t2.setObjectName("sidebarLogoSub")
         brand.addWidget(t1); brand.addWidget(t2)
-        ll.addWidget(logo); ll.addLayout(brand, 1)
+        toggle = QPushButton()
+        toggle.setObjectName("sidebarToggle")
+        toggle.setCursor(Qt.PointingHandCursor)
+        toggle.setFocusPolicy(Qt.StrongFocus)
+        toggle.setFlat(True)
+        toggle.setToolTip("Collapse navigation")
+        ll.addWidget(logo); ll.addLayout(brand, 1); ll.addWidget(toggle, 0, Qt.AlignVCenter)
         sl.addWidget(lw)
+        self._sidebar_logo_row = lw
+        self._sidebar_logo = logo
+        self._sidebar_brand = (t1, t2)
+        self._sidebar_toggle = toggle
 
         sl.addSpacing(8)
 
@@ -1612,12 +1905,23 @@ class MainWindow(QMainWindow):
         self._nav = {}
         perms = self.user_data.get('user', {}).get('tab_permissions', [])
         role  = self.user_data.get('user', {}).get('role', '')
+        from roles import visible_tabs
+        shown = set(visible_tabs(role, perms))
+        # A cashier or viewer only keeps Inventory when that account can view it.
+        # A saved tab without the permission stays hidden. An explicit grant shows it.
+        if str(role or '').strip().lower() in ('cashier', 'viewer'):
+            from desktop.utils.security import has_permission
+            if has_permission(self.user_data, 'inventory.view'):
+                shown.add('inventory')
+            else:
+                shown.discard('inventory')
         # Painted vector icons (no emoji / ASCII glyph placeholders)
         from desktop.utils.nav_icons import nav_icon
         from PyQt5.QtCore import QSize
         tabs  = [
             ('dashboard',   'Dashboard'),
             ('sales',       'Point of Sale'),
+            ('receipts',    'Receipts'),
             ('inventory',   'Inventory'),
             ('consumption', 'Internal Consumption'),
             ('debt',        'Debt Management'),
@@ -1648,17 +1952,25 @@ class MainWindow(QMainWindow):
         nv.setContentsMargins(0, 6, 0, 6)
         nv.setSpacing(2)
         for tid, lbl in tabs:
-            if tid in ('security', 'license') and role != 'superadmin':
-                continue
-            # AI Operations: manager / admin / superadmin (even if legacy tab_permissions omit it)
-            if tid == 'ai_ops' and role not in ('manager', 'admin', 'superadmin'):
-                continue
-            if tid != 'ai_ops' and role != 'admin' and role != 'superadmin' and tid not in perms:
+            if tid == 'license':
+                if role != 'superadmin':
+                    continue
+            elif tid == 'security':
+                # Security cannot be assigned below Super Admin. Shop managers
+                # who may read the audit trail still reach it through that permission.
+                if role != 'superadmin':
+                    from desktop.utils.security import has_permission
+                    if not has_permission(self.user_data.get('user') or {'role': role}, 'audit.view'):
+                        continue
+            elif tid not in shown:
                 continue
             btn = QPushButton(f"  {lbl}")
             btn.setObjectName("navBtn")
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
+            btn.setProperty('navLabel', lbl)
+            btn.setToolTip(lbl)
+            btn.setAccessibleName(lbl)
             try:
                 btn.setIcon(nav_icon(tid, 18))
                 btn.setIconSize(QSize(18, 18))
@@ -1681,9 +1993,252 @@ class MainWindow(QMainWindow):
         ur.setObjectName("sidebarUserRole")
         lo = QPushButton("Sign Out"); lo.setObjectName("logoutBtn")
         lo.setCursor(Qt.PointingHandCursor); lo.clicked.connect(self._logout)
+        lo.setToolTip('Sign out')
+        lo.setAccessibleName('Sign out')
         ul.addWidget(un); ul.addWidget(ur); ul.addWidget(lo)
         sl.addWidget(uw)
+        self._sidebar_user = uw
+        self._sidebar_user_labels = (un, ur)
+        self._sidebar_logout = lo
         return sb
+
+    def _sidebar_screen_width(self) -> int:
+        try:
+            screen = _screen_for_widget(self)
+            if screen is not None and screen.availableGeometry().width() > 0:
+                return int(screen.availableGeometry().width())
+        except Exception:
+            pass
+        return 0
+
+    def _sidebar_window_width(self) -> int:
+        try:
+            return max(int(self.width()), int(self.minimumWidth()))
+        except Exception:
+            return 0
+
+    def _restore_sidebar_prefs(self):
+        from desktop.utils.sidebar_prefs import load_sidebar_prefs
+        prefs = load_sidebar_prefs(
+            available_width=self._sidebar_screen_width(),
+            window_width=self._sidebar_window_width())
+        self._sidebar_collapsed = bool(prefs['collapsed'])
+        self._sidebar_width = int(prefs['width'])
+
+    def _connect_sidebar(self):
+        if getattr(self, '_sidebar_connected', False):
+            return
+        toggle = getattr(self, '_sidebar_toggle', None)
+        if toggle is not None:
+            toggle.clicked.connect(self._toggle_sidebar)
+        split = getattr(self, '_shell_splitter', None)
+        if split is not None:
+            split.splitterMoved.connect(self._on_sidebar_splitter_moved)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(450)
+        timer.timeout.connect(self._persist_sidebar_prefs)
+        self._sidebar_save_timer = timer
+        sidebar = getattr(self, '_sidebar', None)
+        if sidebar is not None:
+            sidebar.installEventFilter(self)
+        try:
+            from PyQt5.QtWidgets import QShortcut
+            from PyQt5.QtGui import QKeySequence
+            shortcut = QShortcut(QKeySequence('Ctrl+B'), self)
+            shortcut.setContext(Qt.ApplicationShortcut)
+            shortcut.activated.connect(self._toggle_sidebar)
+            self._sidebar_shortcut = shortcut
+        except Exception as e:
+            log.debug('sidebar shortcut: %s', e)
+        self._sidebar_connected = True
+
+    def _toggle_sidebar(self, *_args):
+        self._sidebar_collapsed = not bool(getattr(self, '_sidebar_collapsed', False))
+        self._apply_sidebar_state(persist=True)
+
+    def _reset_sidebar_width(self, *_args):
+        from desktop.utils.sidebar_prefs import default_sidebar_state
+        _collapsed, width = default_sidebar_state(self._sidebar_screen_width())
+        self._sidebar_width = int(width)
+        self._apply_sidebar_state(persist=True)
+
+    @staticmethod
+    def _repolish(widget):
+        try:
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+        except Exception:
+            pass
+
+    _NAV_LABEL_CHROME = 72
+
+    def _elide_nav_label(self, btn, label: str, width: int) -> str:
+        try:
+            from PyQt5.QtGui import QFontMetrics
+            available = max(36, int(width) - self._NAV_LABEL_CHROME)
+            return QFontMetrics(btn.font()).elidedText(
+                str(label), Qt.ElideRight, available)
+        except Exception:
+            return str(label)
+
+    def _on_sidebar_resized(self):
+        if getattr(self, '_sidebar_collapsed', False):
+            return
+        sidebar = getattr(self, '_sidebar', None)
+        if sidebar is None:
+            return
+        width = int(sidebar.width())
+        if width == int(getattr(self, '_nav_label_width', -1) or -1):
+            return
+        self._nav_label_width = width
+        self._relabel_nav(width)
+
+    def _relabel_nav(self, width: int, collapsed: bool = None):
+        if collapsed is None:
+            collapsed = bool(getattr(self, '_sidebar_collapsed', False))
+        for tid, btn in (getattr(self, '_nav', {}) or {}).items():
+            raw = btn.property('navLabel') or self._TAB_LABELS.get(tid, tid.title())
+            title = str(raw).replace('&&', '&')
+            btn.setToolTip(title)
+            btn.setAccessibleName(title)
+            btn.setText('' if collapsed else '  ' + self._elide_nav_label(btn, raw, width))
+
+    def _apply_sidebar_chrome(self, collapsed: bool, width: int):
+        toggle = getattr(self, '_sidebar_toggle', None)
+        if toggle is not None:
+            tip = 'Expand navigation' if collapsed else 'Collapse navigation'
+            toggle.setToolTip(tip)
+            toggle.setAccessibleName(tip)
+            try:
+                from desktop.utils.nav_icons import apply_button_icon
+                apply_button_icon(
+                    toggle, 'sidebar_expand' if collapsed else 'sidebar_collapse', 16)
+            except Exception:
+                pass
+        row = getattr(self, '_sidebar_logo_row', None)
+        if row is not None and row.layout() is not None:
+            row.layout().setContentsMargins(
+                *((12, 12, 12, 12) if collapsed else (16, 12, 16, 12)))
+        logo = getattr(self, '_sidebar_logo', None)
+        if logo is not None:
+            logo.setVisible(not collapsed)
+        for label in (getattr(self, '_sidebar_brand', None) or ()):
+            label.setVisible(not collapsed)
+        self._relabel_nav(width, collapsed=collapsed)
+        for btn in (getattr(self, '_nav', {}) or {}).values():
+            btn.setProperty('navCollapsed', bool(collapsed))
+            self._repolish(btn)
+        for label in (getattr(self, '_sidebar_user_labels', None) or ()):
+            label.setVisible(not collapsed)
+        logout = getattr(self, '_sidebar_logout', None)
+        if logout is not None:
+            logout.setText('' if collapsed else 'Sign Out')
+            logout.setProperty('navCollapsed', bool(collapsed))
+            try:
+                from desktop.utils.nav_icons import apply_button_icon
+                if collapsed:
+                    apply_button_icon(logout, 'signout', 16)
+                else:
+                    logout.setIcon(QIcon())
+            except Exception:
+                pass
+            self._repolish(logout)
+        user = getattr(self, '_sidebar_user', None)
+        if user is not None:
+            user.setProperty('navCollapsed', bool(collapsed))
+            if user.layout() is not None:
+                user.layout().setContentsMargins(
+                    *((10, 10, 10, 10) if collapsed else (16, 14, 16, 14)))
+            self._repolish(user)
+
+    def _apply_sidebar_state(self, persist: bool = True):
+        sidebar = getattr(self, '_sidebar', None)
+        if sidebar is None:
+            return
+        from desktop.utils.sidebar_prefs import (
+            COLLAPSED_WIDTH, EXPANDED_MIN, clamp_sidebar_width, max_width_for_window,
+        )
+        collapsed = bool(getattr(self, '_sidebar_collapsed', False))
+        window_width = self._sidebar_window_width()
+        width = clamp_sidebar_width(
+            getattr(self, '_sidebar_width', None), window_width)
+        self._sidebar_width = width
+        target = COLLAPSED_WIDTH if collapsed else width
+        self._nav_label_width = -1
+        self._sidebar_applying = True
+        sidebar.setUpdatesEnabled(False)
+        try:
+            self._apply_sidebar_chrome(collapsed, target)
+            if collapsed:
+                sidebar.setMinimumWidth(COLLAPSED_WIDTH)
+                sidebar.setMaximumWidth(COLLAPSED_WIDTH)
+            else:
+                sidebar.setMinimumWidth(EXPANDED_MIN)
+                sidebar.setMaximumWidth(max_width_for_window(window_width))
+            split = getattr(self, '_shell_splitter', None)
+            if split is not None:
+                total = max(int(split.width()), window_width, target + 1)
+                split.setSizes([target, max(1, total - target)])
+                handle = split.handle(1)
+                if handle is not None:
+                    handle.setEnabled(not collapsed)
+                    handle.setCursor(Qt.ArrowCursor if collapsed else Qt.SplitHCursor)
+                    handle.update()
+        finally:
+            sidebar.setUpdatesEnabled(True)
+            self._sidebar_applying = False
+        if persist:
+            self._queue_sidebar_save()
+
+    def _on_sidebar_splitter_moved(self, _pos: int = 0, _index: int = 0):
+        if getattr(self, '_sidebar_applying', False) or getattr(self, '_sidebar_collapsed', False):
+            return
+        sidebar = getattr(self, '_sidebar', None)
+        if sidebar is None:
+            return
+        from desktop.utils.sidebar_prefs import clamp_sidebar_width
+        width = clamp_sidebar_width(sidebar.width(), self._sidebar_window_width())
+        if width != int(getattr(self, '_sidebar_width', 0) or 0):
+            self._sidebar_width = width
+            self._relabel_nav(width)
+        self._queue_sidebar_save()
+
+    def _reclamp_sidebar_for_window(self):
+        sidebar = getattr(self, '_sidebar', None)
+        split = getattr(self, '_shell_splitter', None)
+        if sidebar is None or split is None or getattr(self, '_sidebar_applying', False):
+            return
+        if getattr(self, '_sidebar_collapsed', False):
+            return
+        from desktop.utils.sidebar_prefs import EXPANDED_MIN, max_width_for_window
+        allowed = max_width_for_window(self._sidebar_window_width())
+        sidebar.setMinimumWidth(EXPANDED_MIN)
+        sidebar.setMaximumWidth(allowed)
+        if sidebar.width() > allowed:
+            self._sidebar_applying = True
+            try:
+                total = max(int(split.width()), self._sidebar_window_width())
+                split.setSizes([allowed, max(1, total - allowed)])
+            finally:
+                self._sidebar_applying = False
+            self._relabel_nav(allowed)
+
+    def _queue_sidebar_save(self):
+        timer = getattr(self, '_sidebar_save_timer', None)
+        if timer is None:
+            self._persist_sidebar_prefs()
+            return
+        timer.start()
+
+    def _persist_sidebar_prefs(self):
+        from desktop.utils.sidebar_prefs import save_sidebar_prefs
+        if not save_sidebar_prefs(
+            bool(getattr(self, '_sidebar_collapsed', False)),
+            getattr(self, '_sidebar_width', None),
+        ):
+            log.debug('sidebar preference not saved')
 
     def _build_topbar(self):
         bar = QWidget(); bar.setObjectName("topbar"); bar.setFixedHeight(56)
@@ -1733,14 +2288,21 @@ class MainWindow(QMainWindow):
         self._update_btn.clicked.connect(self._on_update_btn_clicked)
         self._update_btn.hide()
         lay.addWidget(self._update_btn)
+        self._update_bar = QProgressBar()
+        self._update_bar.setObjectName('updateBar')
+        self._update_bar.setFixedSize(120, 8)
+        self._update_bar.setTextVisible(False)
+        self._update_bar.setRange(0, 100)
+        self._update_bar.setValue(0)
+        self._update_bar.hide()
+        lay.addWidget(self._update_bar)
 
         web_btn = QPushButton("Live Dashboard")
         web_btn.setObjectName("refreshBtn")
         web_btn.setCursor(Qt.PointingHandCursor)
         web_btn.setToolTip(
-            "Open the live web dashboard in your browser.\n"
-            "Uses local http://127.0.0.1:5050 when available;\n"
-            "falls back to your mugobyte.com remote URL if configured.")
+            "Choose which dashboard to open:\n"
+            "this shop, the owner portal, or the remote shop address.")
         web_btn.clicked.connect(self._open_web_dashboard)
         try:
             from desktop.utils.nav_icons import apply_button_icon
@@ -1839,7 +2401,8 @@ class MainWindow(QMainWindow):
 
     # ?? Navigation ??????????????????????????????????????????????????????????????
     _TAB_LABELS = {
-        'dashboard':'Dashboard', 'sales':'Point of Sale', 'inventory':'Inventory',
+        'dashboard':'Dashboard', 'sales':'Point of Sale', 'receipts':'Receipts',
+        'inventory':'Inventory',
         'consumption':'Internal Consumption',
         'debt':'Debt Management',
         'accounting':'Finance',
@@ -1850,7 +2413,21 @@ class MainWindow(QMainWindow):
     }
 
     def _goto(self, tid: str):
+        if tid not in getattr(self, '_nav', {}):
+            return
         prev = getattr(self, '_active_tab_id', None)
+        if prev == 'settings' and tid != 'settings':
+            settings = (getattr(self, '_tabs', {}) or {}).get('settings')
+            if settings is not None and hasattr(settings, 'has_unsaved') and settings.has_unsaved():
+                answer = QMessageBox.question(
+                    self, 'Unsaved settings',
+                    'Settings has changes that are not saved. Leave without saving?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    nav = getattr(self, '_nav', {}) or {}
+                    for bid, btn in nav.items():
+                        btn.setChecked(bid == 'settings')
+                    return
         # Leaving sales while maximized ? restore shell chrome + cart split
         if prev == 'sales' and tid != 'sales':
             sales = self._tabs.get('sales')
@@ -2013,6 +2590,11 @@ class MainWindow(QMainWindow):
         self._ai_ws_active = False
         ws = getattr(self, '_ai_workspace', None)
         if ws is not None:
+            try:
+                from desktop.utils.lifecycle import stop_timers
+                stop_timers(ws)
+            except Exception:
+                pass
             ws.hide()
         fab = getattr(self, '_ai_fab', None)
         if fab is not None:
@@ -2034,7 +2616,7 @@ class MainWindow(QMainWindow):
             # on top of them. AI stays one click away via the sidebar (AI
             # Operations) — quiet-POS wins over an overlay during checkout.
             active = getattr(self, '_active_tab_id', None) or ''
-            if active in ('dashboard', 'sales'):
+            if active in ('dashboard', 'sales', 'consumption'):
                 fab.hide()
             else:
                 fab.show()
@@ -2139,6 +2721,10 @@ class MainWindow(QMainWindow):
                 ws.setGeometry(self.centralWidget().rect())
             except Exception:
                 pass
+        try:
+            self._reclamp_sidebar_for_window()
+        except Exception:
+            pass
         try:
             self._position_ai_chrome()
         except Exception:
@@ -2382,7 +2968,8 @@ class MainWindow(QMainWindow):
                     self._tabs['settings']._refresh_cf_status()
                 except Exception:
                     pass
-        QTimer.singleShot(0, _ui)
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+        run_on_ui_thread(_ui)
 
     def _on_auto_cloudflare_failed(self, result: dict):
         role = self.user_data.get('user', {}).get('role', '')
@@ -2405,7 +2992,8 @@ class MainWindow(QMainWindow):
                     self._set_status(f'Remote dashboard: {err[:120]}')
             except Exception:
                 pass
-        QTimer.singleShot(0, _ui)
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+        run_on_ui_thread(_ui)
 
     def _on_sync(self, s: str):
         self._sync_lbl.setText(
@@ -2455,14 +3043,13 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(80, self._do_refresh)
 
     def _do_refresh(self):
-        ok = False
+        # The probe opens sockets. Running it here froze the till for several
+        # seconds whenever the shop was offline. The monitor thread owns it.
         if self._svc_net:
-            ok = self._svc_net.force_sync()
+            self._svc_net.request_probe()
+            ok = bool(self._svc_net.is_connected)
         else:
-            import socket
-            try:
-                s = socket.create_connection(("8.8.8.8", 53), timeout=3); s.close(); ok = True
-            except Exception: pass
+            ok = False
         self._on_conn(ok)
         cur = self._stack.currentWidget()
         if cur and hasattr(cur, 'refresh'):
@@ -2481,14 +3068,66 @@ class MainWindow(QMainWindow):
         ok = self._svc_net.is_connected if self._svc_net else False
         self._on_conn(ok)
 
+    def _dashboard_choice(self):
+        """Ask which dashboard to open. Returns shop, portal, remote, or ''."""
+        remote_url = ''
+        try:
+            from backend.cloudflare_setup import load_web_config
+            wcfg = load_web_config() or {}
+            domain = (wcfg.get('tunnel_domain') or '').strip()
+            if domain:
+                remote_url = f'https://{domain}'
+        except Exception:
+            remote_url = ''
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle('Open dashboard')
+        box.setText('Which dashboard do you want to open?')
+        box.setInformativeText(
+            'This shop is the live dashboard on this computer.\n'
+            'Owner portal is the cloud shop at portal.mugobyte.com.'
+            + (f'\nRemote shop is {remote_url}.' if remote_url else '')
+        )
+        shop = box.addButton('This shop', QMessageBox.AcceptRole)
+        portal = box.addButton('Owner portal', QMessageBox.ActionRole)
+        remote = box.addButton('Remote shop', QMessageBox.ActionRole) if remote_url else None
+        box.addButton('Cancel', QMessageBox.RejectRole)
+        box.exec_()
+        picked = box.clickedButton()
+        if picked == shop:
+            return 'shop'
+        if picked == portal:
+            return 'portal'
+        if remote is not None and picked == remote:
+            return 'remote'
+        return ''
+
     def _open_web_dashboard(self):
-        """Ensure embedded Flask is up, then open local (prefer) or remote URL.
+        """Ask which dashboard, then open that one.
 
         Handles the race where the button is clicked before the background
         WebDashStart thread finishes binding :5050.
         """
         import urllib.request
         import webbrowser
+
+        choice = self._dashboard_choice()
+        if choice == 'portal':
+            webbrowser.open('https://portal.mugobyte.com')
+            log.info('Opened owner portal')
+            return
+        if choice == 'remote':
+            try:
+                from backend.cloudflare_setup import load_web_config
+                domain = ((load_web_config() or {}).get('tunnel_domain') or '').strip()
+            except Exception:
+                domain = ''
+            if domain:
+                webbrowser.open(f'https://{domain}')
+                log.info('Opened remote shop dashboard: %s', domain)
+                return
+        if choice != 'shop':
+            return
 
         _start_web_dashboard()
 
@@ -2544,6 +3183,53 @@ class MainWindow(QMainWindow):
         )
 
     # ?? Auth ????????????????????????????????????????????????????????????????????
+    def _change_my_password(self):
+        from PyQt5.QtWidgets import QDialog, QFormLayout, QLineEdit, QDialogButtonBox
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Change my password')
+        form = QFormLayout(dlg)
+        current = QLineEdit(); current.setEchoMode(QLineEdit.Password)
+        new = QLineEdit(); new.setEchoMode(QLineEdit.Password)
+        confirm = QLineEdit(); confirm.setEchoMode(QLineEdit.Password)
+        current.setPlaceholderText('Current password')
+        new.setPlaceholderText('New password, at least 6 characters')
+        confirm.setPlaceholderText('Confirm new password')
+        form.addRow('Current password', current)
+        form.addRow('New password', new)
+        form.addRow('Confirm', confirm)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        form.addRow(buttons)
+        buttons.rejected.connect(dlg.reject)
+
+        def _save():
+            result = self.api.change_own_password(current.text(), new.text(), confirm.text())
+            if result.get('success'):
+                QMessageBox.information(self, 'Password changed', 'Your password has been changed.')
+                dlg.accept()
+                return
+            QMessageBox.warning(self, 'Password not changed', result.get('error') or 'Could not change the password.')
+
+        buttons.accepted.connect(_save)
+        dlg.exec_()
+
+    def _poll_till_end(self):
+        if getattr(self, '_closing', False):
+            return
+        try:
+            ended = self.api.poll_till_logout()
+        except Exception:
+            return
+        if not ended:
+            return
+        timer = getattr(self, '_till_end_timer', None)
+        if timer is not None:
+            timer.stop()
+        QMessageBox.information(
+            self, 'Signed out',
+            'This till sign-in was ended from the dashboard.',
+        )
+        self._perform_logout(confirm=False)
+
     def _perform_logout(self, *, confirm: bool = True):
         if confirm:
             if QMessageBox.question(
@@ -2551,20 +3237,132 @@ class MainWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No,
             ) != QMessageBox.Yes:
                 return
+        global _main_window
+        self._closing = True
         try:
             t = getattr(self, '_idle_timer', None)
             if t is not None:
                 t.stop()
         except Exception:
             pass
+        workspace = getattr(self, '_ai_workspace', None)
+        if workspace is not None:
+            try:
+                from desktop.utils.lifecycle import stop_timers
+                stop_timers(workspace)
+                workspace.close()
+                workspace.deleteLater()
+            except Exception:
+                pass
+            self._ai_workspace = None
+            self._ai_ws_active = False
         self._stop_services()
+        api = self.api
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(False)
         self.hide()
-        _show_login(self.api)
+        if _main_window is self:
+            _main_window = None
+        self.close()
+        self.deleteLater()
+        QTimer.singleShot(0, lambda: _show_login(api))
 
     def _logout(self):
         self._perform_logout(confirm=True)
 
+    def _install_windows_session_events(self):
+        """Register this window for sleep, unlock, and session-switch events."""
+        if sys.platform != 'win32':
+            return
+        try:
+            from desktop.utils.windows_session import register_session_notifications
+            hwnd = int(self.winId())
+            if register_session_notifications(hwnd):
+                self._windows_session_hwnd = hwnd
+                log.info('Windows power/session event handling enabled')
+        except Exception as e:
+            log.warning('Windows session event setup: %s', e)
+
+    def nativeEvent(self, event_type, message):
+        """Wake the till after Windows sleep or unlock without a cloud call."""
+        try:
+            from desktop.utils.windows_session import (
+                classify_message, decode_native_message,
+            )
+            message_id, event_code = decode_native_message(message)
+            action = classify_message(message_id, event_code)
+            if action in ('resume', 'session-resume'):
+                self._schedule_resume_recovery(action)
+        except Exception as e:
+            log.debug('Windows native event decode skipped: %s', e)
+        return False, 0
+
+    def _schedule_resume_recovery(self, reason: str):
+        if self._closing or self._resume_recovery_pending:
+            return
+        self._resume_recovery_pending = True
+        QTimer.singleShot(250, lambda: self._recover_after_windows_resume(reason))
+
+    def _recover_after_windows_resume(self, reason: str):
+        """Recheck the local license and database after sleep. No cloud call."""
+        self._resume_recovery_pending = False
+        if self._closing:
+            return
+        try:
+            service = self._svc_lic
+            if service is not None:
+                previous = service._last_state
+                state = service.engine.revalidate()
+                service._last_state = state
+                status = service.engine.get_status_dict()
+                if state != previous:
+                    self._on_license_state(state, status)
+        except Exception as e:
+            log.warning('Post-resume license revalidation: %s', e)
+        self._probe_database_after_resume(0)
+        try:
+            if self._svc_net is not None:
+                self._on_conn(bool(self._svc_net.is_connected))
+            self._set_status('Session resumed')
+        except Exception as e:
+            log.warning('Post-resume status refresh: %s', e)
+
+    def _probe_database_after_resume(self, attempt: int):
+        if self._closing:
+            return
+        try:
+            from desktop.utils.api_client import _db_light
+            db = _db_light()
+            try:
+                db.execute('SELECT 1').fetchone()
+            finally:
+                db.close()
+        except Exception as e:
+            if attempt < 3:
+                QTimer.singleShot(
+                    1500 * (attempt + 1),
+                    lambda n=attempt + 1: self._probe_database_after_resume(n),
+                )
+            else:
+                log.error('Post-resume database reconnect failed: %s', e)
+                self._set_status('Database reconnect pending', transient=False)
+
     def closeEvent(self, event):
+        self._closing = True
+        hwnd = self._windows_session_hwnd
+        if hwnd:
+            try:
+                from desktop.utils.windows_session import unregister_session_notifications
+                unregister_session_notifications(hwnd)
+            except Exception:
+                pass
+            self._windows_session_hwnd = None
+        try:
+            from desktop.utils.lifecycle import stop_timers
+            stop_timers(self)
+        except Exception:
+            pass
         self._stop_services(); event.accept()
 
 
@@ -2625,6 +3423,9 @@ def _show_login(api: APIClient = None):
 
     dlg = LoginDialog(api, icon)
     # Centre it
+    app = QApplication.instance()
+    if app is not None:
+        app.setQuitOnLastWindowClosed(True)
     s = QApplication.primaryScreen().geometry()
     dlg.move(s.center().x() - dlg.width()//2, s.center().y() - dlg.height()//2)
 
@@ -2643,11 +3444,77 @@ def _show_login(api: APIClient = None):
         pass
 
 
+def _shutdown_and_exit(code):
+    """Stop owned services and leave without CPython finalizing PyQt.
+
+    On this build, returning from the event loop lets sip walk a wrapper map
+    that is already gone and faults the process on the way out. Everything the
+    app owns is stopped here, then the process exits immediately.
+    """
+    try:
+        _stop_web_dashboard()
+    except Exception:
+        pass
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
+    try:
+        exit_code = int(code)
+    except Exception:
+        exit_code = 0
+    os._exit(exit_code)
+
+
+def _read_boot_theme_is_light(settings) -> bool:
+    theme = str((settings or {}).get('theme') or (settings or {}).get('ui_theme') or 'dark').lower()
+    return theme == 'light'
+
+
+def _isolated_disposable_till() -> bool:
+    """True only when this process is a QA till pointed away from the live shop.
+
+    Production never sets MBT_TEST_INSTANCE. A test that still uses the live
+    ProgramData licence store or the live shop folder is not isolated.
+    """
+    if os.environ.get('MBT_TEST_INSTANCE') != '1':
+        return False
+    root = (os.environ.get('MBT_DATA_ROOT') or '').strip()
+    if not root:
+        return False
+    try:
+        data = os.path.normcase(os.path.abspath(root))
+    except Exception:
+        return False
+    profile = os.environ.get('USERPROFILE') or ''
+    live_shop = os.path.normcase(os.path.join(profile, 'AppData', 'Local', 'MugoByte', 'MBT POS'))
+    if data == live_shop or data.startswith(live_shop + os.sep):
+        return False
+    programdata = os.environ.get('PROGRAMDATA') or r'C:\ProgramData'
+    try:
+        store = os.path.normcase(os.path.abspath(programdata))
+    except Exception:
+        store = os.path.normcase(programdata)
+    live_store = os.path.normcase(r'C:\ProgramData')
+    if store == live_store or store.startswith(live_store + os.sep):
+        return False
+    return True
+
+
 def main():
     # Single instance ? prevent duplicate POS during update restart
     try:
         from backend.updater import acquire_single_instance
-        if not acquire_single_instance():
+        test_mutex = None
+        if os.environ.get('MBT_TEST_INSTANCE') == '1' and os.environ.get('MBT_DATA_ROOT'):
+            test_mutex = 'Global\\MBT_POS_TestInstance'
+        if not acquire_single_instance(test_mutex):
             sys.exit(0)
     except Exception:
         pass
@@ -2662,12 +3529,20 @@ def main():
             pass
 
     # Force consistent high-DPI behavior so text isn't tiny on some PCs.
+    if hasattr(Qt, 'HighDpiScaleFactorRoundingPolicy'):
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     if hasattr(Qt, 'AA_EnableHighDpiScaling'):
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     if hasattr(Qt, 'AA_UseHighDpiPixmaps'):
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+    try:
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+        install_ui_dispatcher(app)
+    except Exception:
+        pass
     # Fusion makes QSS colors/borders reliable on Windows (native style ignores many rules)
     try:
         app.setStyle('Fusion')
@@ -2685,6 +3560,12 @@ def main():
         install_no_wheel_small_scroll(app)
     except Exception:
         log.exception('Failed to install no-wheel small-scroll filter')
+    try:
+        from desktop.utils.wheel_scroll import install_wheel_scroll, set_wheel_scroll_interval
+        install_wheel_scroll(app)
+        set_wheel_scroll_interval(3)
+    except Exception:
+        log.exception('Failed to install mouse-wheel scroll interval')
     try:
         from desktop.utils.quiet_ui import (
             install_dark_messagebox_style,
@@ -2715,12 +3596,13 @@ def main():
     _boot_light = False
     try:
         _cfg0 = APIClient(BACKEND_URL).get_settings() or {}
-        _boot_light = str(
-            _cfg0.get('theme') or _cfg0.get('ui_theme') or 'dark'
-        ).lower() == 'light'
+        _boot_light = _read_boot_theme_is_light(_cfg0)
     except Exception:
-        pass
-    app.setStyleSheet(ThemeManager.apply(_boot_light, force=True))
+        _boot_light = False
+    if _boot_light:
+        app.setStyleSheet(ThemeManager.apply(True, force=True))
+    else:
+        app.setStyleSheet(ThemeManager.apply(False, force=True))
 
     icon = _load_icon()
     if not icon.isNull():
@@ -2732,6 +3614,7 @@ def main():
     splash.set_status("Starting MBT POS...", 5)
     QApplication.processEvents()
 
+    isolated = _isolated_disposable_till()
     splash.set_status("Initialising database...", 30)
     QApplication.processEvents()
     # Init DB directly ? no HTTP server needed
@@ -2741,20 +3624,27 @@ def main():
     except Exception as e:
         log.error(f"DB init: {e}")
 
-    try:
-        from backend.cloud.device_service import get_device_service
-        from backend.cloud.command_center import get_command_center
-        from mbt_paths import get_db_path
-        get_device_service(lambda: APIClient(BACKEND_URL).get_settings() or {}).start_heartbeat()
-        get_command_center(get_db_path(), lambda: APIClient(BACKEND_URL).get_settings() or {}).start_poller(
-            lambda: __import__('backend.cloud_backup.device_manager', fromlist=['get_or_create_device_id']).get_or_create_device_id()
+    if isolated:
+        log.info(
+            'Disposable till. Embedded dashboard, cloud poller, and activation screen are not started. Data root %s',
+            os.environ.get('MBT_DATA_ROOT'),
         )
-    except Exception as e:
-        log.warning(f"Cloud services: {e}")
+    else:
+        try:
+            from backend.cloud.device_service import get_device_service
+            from backend.cloud.command_center import get_command_center
+            from mbt_paths import get_db_path
+            get_device_service(lambda: APIClient(BACKEND_URL).get_settings() or {}).start_heartbeat()
+            get_command_center(get_db_path(), lambda: APIClient(BACKEND_URL).get_settings() or {}).start_poller(
+                lambda: __import__('backend.cloud_backup.device_manager', fromlist=['get_or_create_device_id']).get_or_create_device_id()
+            )
+        except Exception as e:
+            log.warning(f"Cloud services: {e}")
 
     splash.set_status("Starting web dashboard...", 55)
     QApplication.processEvents()
-    _start_web_dashboard()
+    if not isolated:
+        _start_web_dashboard()
 
     splash.set_status("Loading interface...", 80)
     QApplication.processEvents()
@@ -2775,13 +3665,27 @@ def main():
             if wiz.exec_() != QDialog.Accepted:
                 QApplication.instance().quit(); return
 
+        if _isolated_disposable_till():
+            licensed = True
+            log.info('Disposable till opened without the shop licence store')
+        else:
+            try:
+                from launcher import ensure_licensed
+                licensed = ensure_licensed()
+            except Exception:
+                log.exception('License gate failed')
+                licensed = False
+        if not licensed:
+            QApplication.instance().quit()
+            return
+
         _show_login()
 
     splash.finish_and_close(300)
     QTimer.singleShot(700, _launch)
 
     app.aboutToQuit.connect(_stop_web_dashboard)
-    sys.exit(app.exec_())
+    _shutdown_and_exit(app.exec_())
 
 
 if __name__ == '__main__':

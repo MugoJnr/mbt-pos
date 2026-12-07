@@ -2,11 +2,13 @@
 MBT POS — Auto Update Engine
 MugoByte Technologies | mugobyte.com
 
-Checks GitHub Releases for a newer version, downloads it silently
-in the background, verifies SHA-256, and installs when POS is idle.
+Checks the public releases repository for a newer version, downloads it
+silently in the background, verifies SHA-256, and installs when POS is idle.
+The source repository is only a fallback, so tills keep updating after
+MugoJnr/mbt-pos is made private.
 
 Flow:
-  1. 60s after startup → check GitHub API for latest release
+  1. 60s after startup → check the public releases feed, then the legacy one
   2. If newer → download installer (resumable) to TEMP / updates folder
   3. Verify SHA-256 (release metadata or sidecar asset)
   4. When idle (no cart/modal/critical UI) → silent install via elevated
@@ -38,32 +40,41 @@ from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
-# ── GitHub repo — change to your actual repo ──────────────────────────────────
-GITHUB_REPO     = "MugoJnr/mbt-pos"
-GITHUB_API      = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-ASSET_NAME      = "MBT_POS_Setup.exe"
-GITHUB_LATEST_DOWNLOAD = (
-    f"https://github.com/{GITHUB_REPO}/releases/latest/download/{ASSET_NAME}"
+# Public installer feed first, legacy source repo second. See release_repos.py.
+from backend.release_repos import (  # noqa: E402
+    ASSET_NAME,
+    CHECKSUM_ASSET_NAMES,
+    PUBLIC_RELEASE_REPO,
+    RELEASE_REPOS,
+    latest_installer_url,
+    pick_best_release,
+    release_api_url,
 )
-CHECKSUM_ASSET_NAMES = (
-    'MBT_POS_Setup.exe.sha256',
-    'MBT_POS_Setup.sha256',
-    'checksums.sha256',
-    'SHA256SUMS',
-    'checksums.txt',
-)
+
+GITHUB_REPO = PUBLIC_RELEASE_REPO
+GITHUB_API = release_api_url(PUBLIC_RELEASE_REPO)
+GITHUB_LATEST_DOWNLOAD = latest_installer_url(PUBLIC_RELEASE_REPO)
+# A private repo, or a public repo with no releases yet, answers 404.
+# 403 is also used for rate limits, so it is retried like any other error.
+_MISSING_RELEASE_STATUS = frozenset({404})
 # Broken onefile release — never offer or install (Python DLL error on update)
 BLOCKED_VERSIONS = frozenset({'2.3.5'})
 
 # ── Retry / interval settings ─────────────────────────────────────────────────
-FIRST_CHECK_DELAY = 60          # seconds after startup
-RECHECK_INTERVAL  = 4 * 3600   # recheck every 4 hours
-RETRY_INTERVAL    = 15 * 60    # retry sooner after a failed check
+# First look is one minute after the till is open. Later looks are every few
+# minutes, on a background thread, so the sale screen does not wait.
+from backend.update_session import (  # noqa: E402
+    DOWNLOAD_RETRY_INTERVAL,
+    FIRST_CHECK_DELAY,
+    MAX_INSTALLER_BYTES,
+    MIN_INSTALLER_BYTES,
+    RECHECK_INTERVAL,
+    RETRY_INTERVAL,
+    cached_installer_action,
+)
 DOWNLOAD_TIMEOUT  = 3600        # 1 hour — tolerate very slow shop networks (~12 KB/s)
-DOWNLOAD_RETRY_INTERVAL = 30 * 60  # retry failed/partial downloads every 30 min
 REQUEST_TIMEOUT   = 8           # API call timeout (fail-open when GitHub/Portal down)
 FETCH_RETRIES     = 3
-MIN_INSTALLER_BYTES = 1_000_000
 EXPECTED_INSTALLER_BYTES = 40_000_000  # ~45 MB; used for resume detection
 DOWNLOAD_CHUNK = 65536
 MAX_DOWNLOAD_ATTEMPTS = 5
@@ -111,6 +122,7 @@ def _version_lt(a: str, b: str) -> bool:
 UPDATE_LOG = os.path.join(tempfile.gettempdir(), 'mbt_update.log')
 
 _MUTEX_HANDLE = None
+_MUTEX_HANDLES = []
 
 
 def _log_update(msg: str):
@@ -446,6 +458,8 @@ def acquire_single_instance(mutex_name: str | None = None) -> bool:
         import ctypes
         handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)
         err = ctypes.windll.kernel32.GetLastError()
+        # Keep every handle alive. Dropping it releases the mutex.
+        _MUTEX_HANDLES.append(handle)
         if mutex_name is None:
             _MUTEX_HANDLE = handle
         return err != 183  # ERROR_ALREADY_EXISTS
@@ -502,12 +516,22 @@ def _brand_data_root() -> str:
     return os.path.join(base, 'MugoByte', 'MBT POS')
 
 
+def _update_job_dir() -> str:
+    # The elevated helper runs as SYSTEM, whose LOCALAPPDATA is the system
+    # profile, so on Windows the job is exchanged under ProgramData. The
+    # helper treats the job as untrusted and checks the release signature.
+    if sys.platform == 'win32':
+        prog = os.environ.get('ProgramData') or r'C:\ProgramData'
+        return os.path.join(prog, 'MugoByte', 'MBT POS', 'update_jobs')
+    return _brand_data_root()
+
+
 def update_job_path() -> str:
-    return os.path.join(_brand_data_root(), 'update_job.json')
+    return os.path.join(_update_job_dir(), 'update_job.json')
 
 
 def update_job_result_path() -> str:
-    return os.path.join(_brand_data_root(), 'update_job_result.json')
+    return os.path.join(_update_job_dir(), 'update_job_result.json')
 
 
 def install_state_path() -> str:
@@ -660,6 +684,19 @@ def mark_install_finished(version: str, success: bool, error: str = '') -> None:
 _UPDATER_MUTEX = None
 
 
+def updates_suppressed_for_isolated_test() -> bool:
+    """A disposable till must not take the shop updater lock or download an installer.
+
+    This is only true when the process was started as an isolated test instance
+    with its own data root. A normal shop till never sets those variables, so
+    production updates keep running.
+    """
+    return (
+        os.environ.get('MBT_TEST_INSTANCE') == '1'
+        and bool((os.environ.get('MBT_DATA_ROOT') or '').strip())
+    )
+
+
 def acquire_updater_lock() -> bool:
     """Prevent concurrent updater download/install engines on this PC."""
     global _UPDATER_MUTEX
@@ -742,8 +779,13 @@ def build_helper_register_command(helper_script: str) -> list[str]:
     ]
 
 
-def write_update_job(installer_path: str, sha256: str, version: str) -> str:
-    """Write constrained job file for the elevated helper. Returns request_id."""
+def write_update_job(installer_path: str, sha256: str, version: str,
+                     signature: str = '') -> str:
+    """Write constrained job file for the elevated helper. Returns request_id.
+
+    The helper re-checks everything here against the release signature, so
+    a hand-written job file cannot get an unsigned installer run as SYSTEM.
+    """
     if not is_safe_installer_path(installer_path):
         raise ValueError('installer path not allowlisted')
     want = normalize_checksum(sha256)
@@ -755,6 +797,7 @@ def write_update_job(installer_path: str, sha256: str, version: str) -> str:
         'installer_path': os.path.abspath(installer_path),
         'sha256': want,
         'version': (version or '').lstrip('v'),
+        'signature': ''.join((signature or '').split()),
         'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
         # Explicitly no command / args field — helper hardcodes /S only
     }
@@ -884,15 +927,29 @@ def _parse_version_from_download_url(url: str) -> str:
     return m.group(1).lstrip('v').strip()
 
 
-def fetch_release_via_github_redirect(headers: dict | None = None) -> dict:
+def _http_status(exc: BaseException) -> int | None:
+    """Status from urllib or requests, when the failure was an HTTP response."""
+    code = getattr(exc, 'code', None)
+    if isinstance(code, int):
+        return code
+    response = getattr(exc, 'response', None)
+    status = getattr(response, 'status_code', None)
+    return status if isinstance(status, int) else None
+
+
+def fetch_release_via_github_redirect(
+        headers: dict | None = None, repo: str | None = None) -> dict:
     """
     Resolve latest release without api.github.com (often blocked on shop LANs).
 
     Follows releases/latest/download → .../download/vX.Y.Z/MBT_POS_Setup.exe
     and loads checksum from the published .sha256 sidecar on github.com.
+    ``repo`` defaults to the public releases repository.
     """
     headers = dict(headers or {})
     headers.setdefault('User-Agent', 'MBT-POS/update-check')
+    repo = repo or PUBLIC_RELEASE_REPO
+    download_url = latest_installer_url(repo)
     asset_url = ''
     version = ''
     redirect_urls: list[str] = []
@@ -900,7 +957,7 @@ def fetch_release_via_github_redirect(headers: dict | None = None) -> dict:
     try:
         import requests
         resp = requests.head(
-            GITHUB_LATEST_DOWNLOAD,
+            download_url,
             headers=headers,
             timeout=REQUEST_TIMEOUT,
             allow_redirects=True,
@@ -912,7 +969,7 @@ def fetch_release_via_github_redirect(headers: dict | None = None) -> dict:
         logger.debug('redirect HEAD via requests failed: %s', e)
         try:
             req = urllib.request.Request(
-                GITHUB_LATEST_DOWNLOAD, method='HEAD', headers=headers)
+                download_url, method='HEAD', headers=headers)
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
                 if resp.url:
                     redirect_urls.append(resp.url)
@@ -936,10 +993,18 @@ def fetch_release_via_github_redirect(headers: dict | None = None) -> dict:
         'asset_url': asset_url,
         'min_required_version': '0.0.0',
         'checksum_sha256': checksum,
+        'repo': repo,
     }
 
 
 # ── Main updater class ─────────────────────────────────────────────────────────
+
+def should_trigger_reconnect_check(last_online, now_online, check_running=False) -> bool:
+    """One update check when the network returns. An in-flight check is left alone."""
+    if check_running:
+        return False
+    return bool(now_online) and not bool(last_online)
+
 
 class UpdateChecker:
     """
@@ -966,11 +1031,13 @@ class UpdateChecker:
         self._pending_version = None
         self._pending_asset_url = ''
         self._pending_checksum = ''
+        self._pending_signature = ''
         self._pending_notes = ''
         self._expected_bytes = 0
         self._download_warned_version = ''
         self._has_updater_lock = False
         self._install_lock = threading.Lock()
+        self._checking = False
 
         # Callbacks — set by caller (MainWindow)
         self.on_update_available = None   # (version, notes, url)
@@ -979,8 +1046,61 @@ class UpdateChecker:
         self.on_error            = None   # (msg) optional
         self.on_install_failed   = None   # (version, reason)
         self.on_download_failed  = None   # (version, title, reason)
+        self.on_download_progress = None  # (version, percent or None, message)
+        self._progress_state = ''
+        self._progress_pct = None
+        self._progress_at = 0.0
+
+    def _report_download_progress(self, written, *, complete=False, state='downloading', message=''):
+        """Record real bytes. 100% is sent only after the file is complete."""
+        from backend.update_progress import percent_for_bytes, write_update_progress
+        version = self._pending_version or ''
+        pct = percent_for_bytes(written, self._expected_bytes, complete=complete)
+        if state in ('failed', 'idle', 'installing'):
+            pct = None
+        now = time.time()
+        if (
+            not complete
+            and state == self._progress_state
+            and pct == self._progress_pct
+            and now - self._progress_at < 0.35
+        ):
+            return
+        self._progress_state = state
+        self._progress_pct = pct
+        self._progress_at = now
+        if not message:
+            if state == 'downloading':
+                message = 'You can keep selling.'
+            elif state == 'verifying':
+                message = 'Checking the download.'
+            elif state == 'complete':
+                message = 'Ready to install.'
+            elif state == 'installing':
+                message = 'The till will close and reopen.'
+            elif state == 'failed':
+                message = 'Update did not finish.'
+            elif state == 'installing':
+                message = 'Installing'
+        try:
+            write_update_progress(
+                state=state, version=version, percent=pct,
+                written=int(written or 0), expected=int(self._expected_bytes or 0),
+                message=message,
+            )
+        except Exception:
+            logger.debug('Could not record update progress', exc_info=True)
+        if self.on_download_progress:
+            try:
+                self.on_download_progress(version, pct, message)
+            except Exception:
+                pass
 
     def start(self):
+        if updates_suppressed_for_isolated_test():
+            logger.info('Isolated test instance — updater engine not started')
+            self._has_updater_lock = False
+            return
         self._has_updater_lock = acquire_updater_lock()
         if not self._has_updater_lock:
             logger.warning('Another updater engine is active — skipping start')
@@ -995,6 +1115,9 @@ class UpdateChecker:
 
     def check_now(self):
         """Manual / on-demand check (e.g. from Settings)."""
+        if updates_suppressed_for_isolated_test():
+            logger.info('Isolated test instance — manual update check skipped')
+            return
         threading.Thread(
             target=self._check, daemon=True, name='UpdateCheckerNow'
         ).start()
@@ -1007,6 +1130,26 @@ class UpdateChecker:
 
     def has_verified_checksum(self) -> bool:
         return bool(normalize_checksum(self._pending_checksum))
+
+    def _ensure_release_signature(self) -> str:
+        """Fetch <asset>.sig once if the release has one. '' when absent."""
+        if not self._pending_signature and self._pending_asset_url:
+            from backend.update_signing import fetch_sidecar_signature
+            headers = {'User-Agent': f'MBT-POS/{self.current_version}'}
+            try:
+                self._pending_signature = fetch_sidecar_signature(
+                    self._pending_asset_url,
+                    lambda url: _http_get_text(url, headers))
+            except Exception as e:
+                logger.info('release signature fetch failed: %s', e)
+        return self._pending_signature or ''
+
+    def release_signature_status(self, checksum: str | None = None) -> tuple[bool, str]:
+        """(ok, detail) for the pending release against the pinned key."""
+        from backend.update_signing import verify_release
+        want = normalize_checksum(checksum or self._pending_checksum)
+        return verify_release(self._pending_version or '', want,
+                              self._ensure_release_signature())
 
     def can_unattended_install(self) -> tuple[bool, str]:
         """Whether silent auto-install is allowed right now (no UAC path)."""
@@ -1024,6 +1167,9 @@ class UpdateChecker:
             return False, detail
         if not is_update_helper_registered():
             return False, 'helper_not_registered'
+        ok_sig, sig_detail = self.release_signature_status()
+        if not ok_sig:
+            return False, f'release_not_signed:{sig_detail}'
         return True, ''
 
     # ── Core loop ──────────────────────────────────────────────────────────────
@@ -1082,10 +1228,16 @@ class UpdateChecker:
                     if not m:
                         continue
                     ver = m.group(1)
-                    if ver in BLOCKED_VERSIONS or not _version_gt(ver, self.current_version):
+                    try:
+                        size = os.path.getsize(path)
+                    except OSError:
+                        size = 0
+                    action = cached_installer_action(
+                        size, ver, self.current_version, BLOCKED_VERSIONS)
+                    if action != 'keep':
                         try:
                             os.remove(path)
-                            logger.info(f'Removed stale installer: {path}')
+                            logger.info(f'Removed cached installer v{ver}: {action}')
                         except Exception:
                             pass
             except Exception:
@@ -1093,21 +1245,55 @@ class UpdateChecker:
 
     def _run(self):
         self._stop.wait(FIRST_CHECK_DELAY)
-        last_online = self._is_online()
+        try:
+            last_online = bool(self._is_online())
+        except Exception:
+            last_online = False
         while not self._stop.is_set():
-            ok = self._check()
-            deadline = time.time() + (RECHECK_INTERVAL if ok else RETRY_INTERVAL)
-            while time.time() < deadline and not self._stop.is_set():
-                self._stop.wait(30)
-                now_online = self._is_online()
-                if now_online and not last_online:
-                    logger.info('Internet reconnected — rechecking for updates')
-                    break
-                last_online = now_online
+            # One failed online/status call must not end the engine. The shop
+            # otherwise keeps the update lock and never notices a new release.
+            try:
+                if self._checking:
+                    self._stop.wait(1)
+                    continue
+                self._checking = True
+                try:
+                    ok = self._check()
+                finally:
+                    self._checking = False
+                deadline = time.time() + (RECHECK_INTERVAL if ok else RETRY_INTERVAL)
+                while time.time() < deadline and not self._stop.is_set():
+                    self._stop.wait(30)
+                    try:
+                        now_online = bool(self._is_online())
+                    except Exception:
+                        now_online = last_online
+                    if should_trigger_reconnect_check(last_online, now_online, self._checking):
+                        last_online = True
+                        logger.info('Internet reconnected — rechecking for updates')
+                        break
+                    last_online = now_online
+            except Exception as exc:
+                self._checking = False
+                logger.warning('Update check loop recovered: %s', exc)
+                self._stop.wait(RETRY_INTERVAL)
 
     def _check(self) -> bool:
         """Return True when GitHub was reached (even if already up to date)."""
         try:
+            from backend.cloud.net_gate import network_up
+            if not network_up(1.0):
+                logger.info(
+                    f"Update check skipped — offline (current=v{self.current_version})")
+                return False
+            try:
+                reported = bool(self._is_online())
+            except Exception:
+                reported = False
+            if not reported:
+                logger.info(
+                    f"Update check skipped — offline (current=v{self.current_version})")
+                return False
             logger.info(f"Update check starting (current=v{self.current_version})")
             info = self._fetch_release_info()
             if not info:
@@ -1167,9 +1353,10 @@ class UpdateChecker:
 
     def _fetch_release_info(self) -> dict:
         """
-        Fetch latest release from GitHub API, with Portal Update Center fallback.
+        Fetch the latest release from the public feed, then the legacy feed.
+
         Returns dict with keys: version, notes, asset_url, min_required_version,
-        checksum_sha256
+        checksum_sha256, repo. Portal Update Center is the last fallback.
         """
         _ensure_ssl_certs()
         headers = {
@@ -1187,87 +1374,37 @@ class UpdateChecker:
         except Exception:
             cloud = None
 
-        for attempt in range(1, FETCH_RETRIES + 1):
-            try:
-                data = self._http_get_json(GITHUB_API, headers)
-                if not data:
-                    continue
-                tag     = data.get('tag_name', '0.0.0')
-                version = tag.lstrip('v')
-                notes   = data.get('body', '')[:2000]
-                assets  = data.get('assets', []) or []
-
-                asset_url = ''
-                for asset in assets:
-                    if asset.get('name', '').lower() == ASSET_NAME.lower():
-                        asset_url = asset.get('browser_download_url', '')
-                        size = int(asset.get('size') or 0)
-                        if size > MIN_INSTALLER_BYTES:
-                            self._expected_bytes = size
-                        break
-
-                # Prefer cloud download URL when GitHub asset missing
-                if not asset_url and cloud and cloud.get('download_url'):
-                    asset_url = cloud.get('download_url') or ''
-                    notes = notes or (cloud.get('release_notes') or '')
-
-                min_version = '0.0.0'
-                if '[min_version:' in notes:
-                    try:
-                        start = notes.index('[min_version:') + len('[min_version:')
-                        end   = notes.index(']', start)
-                        min_version = notes[start:end].strip()
-                    except Exception:
-                        pass
-                if cloud and cloud.get('min_version'):
-                    min_version = str(cloud.get('min_version') or min_version)
-
-                checksum = resolve_release_checksum(
-                    notes, assets, asset_url, headers, cloud_checksum)
-
-                if not asset_url:
-                    logger.warning(
-                        f"GitHub release v{version} missing asset {ASSET_NAME}")
-                if not checksum:
-                    logger.warning(
-                        f"GitHub release v{version} missing SHA-256 checksum "
-                        f"(unattended install will be blocked)")
-
-                return {
-                    'version':              version,
-                    'notes':                notes,
-                    'asset_url':            asset_url,
-                    'min_required_version': min_version,
-                    'checksum_sha256':      checksum,
-                }
-            except Exception as e:
-                last_err = e
-                logger.warning(
-                    f"Update API attempt {attempt}/{FETCH_RETRIES} failed: {e}")
-                time.sleep(min(attempt * 2, 6))
+        found = []
+        for repo in RELEASE_REPOS:
+            info, err = self._fetch_repo_release(repo, headers, cloud, cloud_checksum)
+            if err is not None:
+                last_err = err
+            if info and info.get('version'):
+                found.append(info)
+        best = pick_best_release(found)
+        if best.get('version'):
+            size = int(best.get('asset_size') or 0)
+            if size > MIN_INSTALLER_BYTES:
+                self._expected_bytes = size
+            logger.info(
+                'Update feed %s v%s', best.get('repo') or PUBLIC_RELEASE_REPO,
+                best.get('version'))
+            return best
 
         # api.github.com blocked/rate-limited — resolve via github.com redirect
-        redirect_info = fetch_release_via_github_redirect(headers)
-        if redirect_info.get('version') and redirect_info.get('asset_url'):
-            version = redirect_info['version']
-            asset_url = redirect_info['asset_url']
-            notes = (cloud or {}).get('release_notes') or redirect_info.get('notes') or ''
-            checksum = redirect_info.get('checksum_sha256') or cloud_checksum or ''
-            if not checksum:
-                checksum = fetch_sidecar_checksum(asset_url, headers)
-            if cloud and cloud.get('download_url') and not asset_url:
-                asset_url = cloud.get('download_url') or asset_url
-            if cloud and cloud.get('checksum_sha256') and not checksum:
-                checksum = normalize_checksum(cloud.get('checksum_sha256') or '') or checksum
+        redirected = []
+        for repo in RELEASE_REPOS:
+            redirect_info = fetch_release_via_github_redirect(headers, repo=repo)
+            shaped = self._shape_redirect_release(
+                redirect_info, cloud, cloud_checksum, headers)
+            if shaped.get('version') and shaped.get('asset_url'):
+                redirected.append(shaped)
+        best = pick_best_release(redirected)
+        if best.get('version') and best.get('asset_url'):
             logger.info(
-                'Using GitHub redirect fallback for v%s (API unavailable)', version)
-            return {
-                'version':              version,
-                'notes':                notes[:2000],
-                'asset_url':            asset_url,
-                'min_required_version': str((cloud or {}).get('min_version') or '0.0.0'),
-                'checksum_sha256':      normalize_checksum(checksum) or '',
-            }
+                'Using GitHub redirect fallback %s v%s (API unavailable)',
+                best.get('repo') or '', best.get('version'))
+            return best
 
         # GitHub unreachable — use Portal Update Center if it has a newer build
         if cloud and cloud.get('download_url'):
@@ -1282,11 +1419,125 @@ class UpdateChecker:
                 'min_required_version': str(cloud.get('min_version') or '0.0.0'),
                 'checksum_sha256':      normalize_checksum(
                     cloud.get('checksum_sha256') or '') or '',
+                'repo':                 'portal',
             }
 
         if last_err:
             logger.warning(f"Update check gave up: {last_err}")
         return {}
+
+    def _cloud_checksum_for(self, cloud: dict | None, cloud_checksum: str,
+                            version: str) -> str:
+        """Use the portal checksum only when it belongs to this version."""
+        if not cloud_checksum:
+            return ''
+        cloud_ver = str((cloud or {}).get('version') or '').lstrip('vV')
+        if cloud_ver and cloud_ver != str(version or '').lstrip('vV'):
+            return ''
+        return cloud_checksum
+
+    def _fetch_repo_release(self, repo: str, headers: dict,
+                            cloud: dict | None, cloud_checksum: str) -> tuple:
+        """Return (info or None, last error or None). 404/401/403 is not retried."""
+        url = release_api_url(repo)
+        last_err = None
+        for attempt in range(1, FETCH_RETRIES + 1):
+            try:
+                data = self._http_get_json(url, headers)
+                if not data:
+                    continue
+                return self._info_from_api_payload(
+                    data, headers, cloud, cloud_checksum, repo), None
+            except Exception as e:
+                status = _http_status(e)
+                if status in _MISSING_RELEASE_STATUS:
+                    logger.info(
+                        'Release API %s returned HTTP %s — trying the next feed',
+                        repo, status)
+                    return None, e
+                last_err = e
+                logger.warning(
+                    f"Update API {repo} attempt {attempt}/{FETCH_RETRIES} failed: {e}")
+                if attempt < FETCH_RETRIES:
+                    time.sleep(min(attempt * 2, 6))
+        return None, last_err
+
+    def _info_from_api_payload(self, data: dict, headers: dict,
+                               cloud: dict | None, cloud_checksum: str,
+                               repo: str) -> dict:
+        tag = data.get('tag_name', '0.0.0')
+        version = str(tag).lstrip('v')
+        notes = (data.get('body') or '')[:2000]
+        assets = data.get('assets', []) or []
+
+        asset_url = ''
+        asset_size = 0
+        for asset in assets:
+            if asset.get('name', '').lower() == ASSET_NAME.lower():
+                asset_url = asset.get('browser_download_url', '')
+                asset_size = int(asset.get('size') or 0)
+                break
+
+        if not asset_url and cloud and cloud.get('download_url'):
+            asset_url = cloud.get('download_url') or ''
+            notes = notes or (cloud.get('release_notes') or '')
+
+        min_version = '0.0.0'
+        if '[min_version:' in notes:
+            try:
+                start = notes.index('[min_version:') + len('[min_version:')
+                end = notes.index(']', start)
+                min_version = notes[start:end].strip()
+            except Exception:
+                pass
+        if cloud and cloud.get('min_version'):
+            min_version = str(cloud.get('min_version') or min_version)
+
+        checksum = resolve_release_checksum(
+            notes, assets, asset_url, headers,
+            self._cloud_checksum_for(cloud, cloud_checksum, version))
+
+        if not asset_url:
+            logger.warning(
+                f"GitHub release v{version} on {repo} missing asset {ASSET_NAME}")
+        if not checksum:
+            logger.warning(
+                f"GitHub release v{version} on {repo} missing SHA-256 checksum "
+                f"(unattended install will be blocked)")
+
+        return {
+            'version':              version,
+            'notes':                notes,
+            'asset_url':            asset_url,
+            'min_required_version': min_version,
+            'checksum_sha256':      checksum,
+            'repo':                 repo,
+            'asset_size':           asset_size,
+        }
+
+    def _shape_redirect_release(self, redirect_info: dict, cloud: dict | None,
+                                cloud_checksum: str, headers: dict) -> dict:
+        if not redirect_info.get('version') or not redirect_info.get('asset_url'):
+            return {}
+        version = redirect_info['version']
+        asset_url = redirect_info['asset_url']
+        notes = (cloud or {}).get('release_notes') or redirect_info.get('notes') or ''
+        checksum = redirect_info.get('checksum_sha256') or ''
+        matched = self._cloud_checksum_for(cloud, cloud_checksum, version)
+        if not checksum:
+            checksum = matched
+        if not checksum:
+            checksum = fetch_sidecar_checksum(asset_url, headers)
+        if cloud and cloud.get('download_url') and not asset_url:
+            asset_url = cloud.get('download_url') or asset_url
+        return {
+            'version':              version,
+            'notes':                notes[:2000],
+            'asset_url':            asset_url,
+            'min_required_version': str((cloud or {}).get('min_version') or '0.0.0'),
+            'checksum_sha256':      normalize_checksum(checksum) or '',
+            'repo':                 redirect_info.get('repo') or '',
+        }
 
     def _http_get_json(self, url: str, headers: dict) -> dict:
         """HTTPS GET returning parsed JSON — requests first, urllib fallback."""
@@ -1323,6 +1574,9 @@ class UpdateChecker:
         if self._download_warned_version == version:
             return
         self._download_warned_version = version
+        self._report_download_progress(
+            0, state='failed', message=title or 'Download failed',
+        )
         if self.on_download_failed:
             try:
                 self.on_download_failed(version, title, message)
@@ -1334,7 +1588,7 @@ class UpdateChecker:
             except Exception:
                 pass
 
-    def _write_download_stream(self, resp, dest: str, append: bool = False) -> int:
+    def _write_download_stream(self, resp, dest: str, append: bool = False, already: int = 0) -> int:
         """Stream response body to dest. Returns bytes written."""
         mode = 'ab' if append else 'wb'
         written = 0
@@ -1345,6 +1599,7 @@ class UpdateChecker:
                     break
                 f.write(chunk)
                 written += len(chunk)
+                self._report_download_progress(already + written)
         return written
 
     def _http_download_file(self, url: str, dest: str, headers: dict) -> int:
@@ -1402,11 +1657,13 @@ class UpdateChecker:
                     existing = 0
                 written = 0
                 mode = 'ab' if append else 'wb'
+                base = existing if append else 0
                 with open(dest, mode) as f:
                     for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK):
                         if chunk:
                             f.write(chunk)
                             written += len(chunk)
+                            self._report_download_progress(base + written)
                 return (existing + written) if append else written
         except Exception as req_err:
             logger.debug(f'requests download failed, trying urllib: {req_err}')
@@ -1423,7 +1680,9 @@ class UpdateChecker:
             append = code == 206 and can_resume
             if not append and os.path.isfile(dest):
                 existing = 0
-            written = self._write_download_stream(resp, dest, append=append)
+            written = self._write_download_stream(
+                resp, dest, append=append, already=existing if append else 0,
+            )
             return (existing + written) if append else written
 
     def _download_complete_enough(self, size: int) -> bool:
@@ -1533,6 +1792,7 @@ class UpdateChecker:
                     time.sleep(min(attempt * 3, 15))
                     continue
 
+                self._report_download_progress(size, state='verifying', message='Verifying download')
                 if self._pending_checksum:
                     ok, detail = verify_installer_checksum(dest, self._pending_checksum)
                     if not ok:
@@ -1555,6 +1815,9 @@ class UpdateChecker:
                 self._download_warned_version = ''
                 _unblock_windows_file(dest)
                 self._installer_path = dest
+                self._report_download_progress(
+                    size, complete=True, state='complete', message='Download complete',
+                )
                 if self.on_download_ready:
                     self.on_download_ready(dest, version)
                 return
@@ -1604,8 +1867,12 @@ class UpdateChecker:
                 'An update install is already in progress.\n\n'
                 'Wait for it to finish before trying again.')
 
+        self._report_download_progress(0, state='installing', message='Installing')
         try:
-            return self._install_and_restart_locked(installer_path, unattended)
+            ok, err = self._install_and_restart_locked(installer_path, unattended)
+            if not ok:
+                self._report_download_progress(0, state='failed', message='Install failed')
+            return ok, err
         finally:
             try:
                 self._install_lock.release()
@@ -1656,7 +1923,24 @@ class UpdateChecker:
                 'Publish SHA-256 with the GitHub release (notes tag or '
                 '.sha256 sidecar), then check for updates again.')
 
+        ok_sig, sig_detail = self.release_signature_status(checksum)
+        if not ok_sig and sig_detail == 'bad_signature':
+            # A signature is there but does not match: treat as tampered.
+            return False, (
+                'Update file failed signature verification.\n\n'
+                'The installer will not run. MBT POS will re-download it.')
+
         use_helper = is_update_helper_registered()
+        if use_helper and not ok_sig:
+            if unattended:
+                return False, (
+                    'Automatic install blocked: this release is not signed '
+                    f'with the MBT POS release key ({sig_detail}).\n\n'
+                    'Click Update and approve the Windows permission prompt '
+                    'to install it.')
+            # Manual Update: the elevated helper only runs signed releases,
+            # so fall back to the Windows UAC prompt the user approves.
+            use_helper = False
         if unattended and not use_helper:
             return False, (
                 'Automatic install blocked: elevated update helper is not '
@@ -1690,10 +1974,12 @@ class UpdateChecker:
                             'Elevated helper requires a SHA-256 checksum.\n\n'
                             'Re-download the update after the release publishes '
                             'checksum metadata, or install manually from USB.')
-                    write_update_job(installer_path, checksum, install_ver)
+                    write_update_job(installer_path, checksum, install_ver,
+                                     signature=self._pending_signature)
                 except Exception as e:
                     return False, f'Could not prepare update job: {e}'
 
+                result_file = update_job_result_path()
                 lines = [
                     '@echo off',
                     f':: MBT POS unattended update — PID {pid}',
@@ -1715,14 +2001,14 @@ class UpdateChecker:
                     ':: Wait for helper result (up to ~10 minutes)',
                     'set /a waits=0',
                     ':waitresult',
-                    f'if exist "%LOCALAPPDATA%\\MugoByte\\MBT POS\\update_job_result.json" goto gotresult',
+                    f'if exist "{result_file}" goto gotresult',
                     'timeout /t 2 /nobreak >nul',
                     'set /a waits+=1',
                     'if %waits% lss 300 goto waitresult',
                     f'echo [%date% %time%] Install FAILED v{install_ver} err=timeout >> "{update_log}"',
                     'goto end',
                     ':gotresult',
-                    f'findstr /C:"\\"ok\\": true" /C:"\\"ok\\":true" "%LOCALAPPDATA%\\MugoByte\\MBT POS\\update_job_result.json" >nul',
+                    f'findstr /C:"\\"ok\\": true" /C:"\\"ok\\":true" "{result_file}" >nul',
                     'if errorlevel 1 (',
                     f'  echo [%date% %time%] Install FAILED v{install_ver} err=helper_result >> "{update_log}"',
                     '  goto end',
@@ -1861,5 +2147,6 @@ class UpdateChecker:
         self._installer_path  = None
         self._pending_version = None
         self._pending_checksum = ''
+        self._pending_signature = ''
         self._pending_asset_url = ''
         self._expected_bytes = 0

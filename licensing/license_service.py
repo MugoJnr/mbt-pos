@@ -134,17 +134,9 @@ class LicenseService(threading.Thread):
                 self.engine.enforce_offline_grace(self._grace_days())
 
     def _check_internet(self) -> bool:
-        import socket
-        for host in (('8.8.8.8', 53), ('1.1.1.1', 53)):
-            try:
-                s = socket.create_connection(host, timeout=1.5)
-                s.close()
-                self._connected = True
-                return True
-            except OSError:
-                pass
-        self._connected = False
-        return False
+        from backend.cloud.net_gate import network_up
+        self._connected = network_up(1.0)
+        return self._connected
 
     def _do_remote_sync(self):
         """Phone home: validate license with MugoByte Platform and sync expiry/status."""
@@ -158,6 +150,9 @@ class LicenseService(threading.Thread):
 
             # Cloud license validation (revoked / suspended / expiry sync)
             self._cloud_validate_license()
+            # Signed lease (MBT-033): fetch on first contact (migration of a
+            # pre-lease install) and before the current lease runs short.
+            self._refresh_lease_if_due()
 
             self.engine.store.set('last_sync_ts', now)
             self.engine.store.log('SYNC', f'Remote sync OK at {datetime.now().strftime("%H:%M")}')
@@ -167,6 +162,20 @@ class LicenseService(threading.Thread):
         except Exception as e:
             logger.warning(f"Remote sync error: {e}")
 
+    def _refresh_lease_if_due(self):
+        try:
+            if self.engine.lease_refresh_due():
+                before = self.engine.state
+                ok, msg = self.engine.refresh_lease()
+                if ok:
+                    logger.info('Licence lease refreshed')
+                else:
+                    logger.info('Licence lease not refreshed: %s', msg)
+                if self.engine.state != before:
+                    self._on_remote_state_change()
+        except Exception as e:
+            logger.debug('Lease refresh skipped: %s', e)
+
     def _cloud_validate_license(self):
         """Confirm this device's license is still valid in Supabase."""
         try:
@@ -175,7 +184,24 @@ class LicenseService(threading.Thread):
                 # No cloud — treat local-only installs as OK for grace clock
                 self.engine.store.set('last_cloud_ok_ts', int(time.time()))
                 return
-            key = self.engine.store.get('cloud_license_key') or (self.engine._license_data or {}).get('license_key')
+            from backend.cloud.net_gate import network_up
+            if not network_up(1.0):
+                logger.info('Cloud license check skipped — offline')
+                return
+            lic = self.engine._license_data or {}
+            embedded_key = str(lic.get('license_key') or '').strip()
+            source = str(lic.get('source') or '').strip().lower()
+            # A locally signed license must not phone home with a stale trial key.
+            # That call is what locked a paid till after the network dropped.
+            if lic and not embedded_key and source != 'mbt_cloud':
+                now = int(time.time())
+                self.engine.store.set('last_cloud_ok_ts', now)
+                self.engine.store.set('last_cloud_check_ts', now)
+                self.engine.store.set('requires_online', False)
+                self.engine.store.set('offline_lock', False)
+                logger.info('Local signed license validated offline')
+                return
+            key = embedded_key or str(self.engine.store.get('cloud_license_key') or '').strip()
             if not key:
                 # Local signed key only — stamp OK so offline grace doesn't false-lock
                 self.engine.store.set('last_cloud_ok_ts', int(time.time()))

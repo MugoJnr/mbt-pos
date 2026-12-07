@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 import math
 import re
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 from backend.cloud_backup.paths import is_cloud_configured, load_cloud_config, load_identity
 from backend.cloud_backup.supabase_client import SupabaseClient, SupabaseError
 from backend.cloud.license_server import get_license_server
+from backend.cloud.pgrest import eq_value as _pg_eq, ilike_list as _pg_ilike, list_value as _pg_list
 
 logger = logging.getLogger('cloud.platform')
 
@@ -37,12 +39,37 @@ _SENSITIVE_DEBT_KEYS = frozenset({
 _COST_KEYS = frozenset({
     'cost_price', 'unit_cost', 'cost', 'cost_of_goods', 'cogs', 'sold_cost',
     'gross_profit', 'profit', 'gross_margin_pct', 'margin_pct', 'inventory_value',
-    'inventory_cost_value',
+    'inventory_cost_value', 'stock_value',
+    'gross_profit_fully_paid', 'gross_profit_credit', 'gross_profit_part_payment',
+    'gross_profit_credit_and_part', 'gross_profit_collected', 'gross_profit_outstanding',
+    'profit_collected', 'profit_outstanding', 'profit_sales',
 })
 
 
+_SVC_CLIENT = None
+_SVC_CONFIG_KEY = ()
+
+
 def _svc() -> SupabaseClient:
-    return SupabaseClient()
+    global _SVC_CLIENT, _SVC_CONFIG_KEY
+    cfg = load_cloud_config()
+    key = (
+        str(cfg.get('supabase_url') or ''),
+        str(cfg.get('anon_key') or ''),
+        str(cfg.get('service_key') or ''),
+        str(cfg.get('bucket') or ''),
+    )
+    # A test double patched in as SupabaseClient must not stay cached after the
+    # patch ends: has_service_role() would then see a truthy mock service key.
+    if (
+        _SVC_CLIENT is not None
+        and _SVC_CONFIG_KEY == key
+        and isinstance(_SVC_CLIENT, SupabaseClient)
+    ):
+        return _SVC_CLIENT
+    _SVC_CONFIG_KEY = key
+    _SVC_CLIENT = SupabaseClient(config=cfg)
+    return _SVC_CLIENT
 
 
 def has_service_role() -> bool:
@@ -208,12 +235,62 @@ def service_rpc(function_name: str, payload: dict) -> Any:
     return r.json() if r.content else None
 
 
+SYNC_MAX_SOURCE_VERSION = 2_147_483_647
+SYNC_MAX_FUTURE = timedelta(days=1)
+
+
+def sync_payload_hash(payload: dict) -> str:
+    import hashlib
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def clean_sync_entities(entities: list, now: datetime | None = None) -> list[dict]:
+    """Check client entities before ingest (MBT-016). Raises ValueError.
+
+    payload_hash is always recomputed here; the client value is dropped.
+    source_version must be a whole number 1..2^31-1 (a huge version used to
+    freeze a row against later updates). source_updated_at may not be more
+    than a day ahead.
+    """
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for i, ent in enumerate(entities or []):
+        if not isinstance(ent, dict):
+            raise ValueError(f'entity {i}: must be an object')
+        payload = ent.get('payload')
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError(f'entity {i}: payload must be an object')
+        ver = ent.get('source_version')
+        if isinstance(ver, bool) or not isinstance(ver, int):
+            raise ValueError(f'entity {i}: source_version must be a whole number')
+        if not 1 <= ver <= SYNC_MAX_SOURCE_VERSION:
+            raise ValueError(f'entity {i}: source_version out of range')
+        raw_ts = str(ent.get('source_updated_at') or '').strip()
+        try:
+            ts = datetime.fromisoformat(raw_ts.replace('Z', '+00:00'))
+        except ValueError:
+            raise ValueError(f'entity {i}: source_updated_at is not a date') from None
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if ts > now + SYNC_MAX_FUTURE:
+            raise ValueError(f'entity {i}: source_updated_at is in the future')
+        clean = dict(ent)
+        clean['payload'] = payload
+        clean['payload_hash'] = sync_payload_hash(payload)
+        out.append(clean)
+    return out
+
+
 def ingest_sync_batch(
     org_id: str,
     device_identifier: str,
     idempotency_key: str,
     entities: list[dict],
 ) -> dict:
+    entities = clean_sync_entities(entities)
     devices = service_select(
         'devices',
         f'device_id=eq.{quote(str(device_identifier), safe="")}'
@@ -238,13 +315,19 @@ def get_org_membership(user_id: str, org_id: str) -> dict | None:
         return None
     uid = quote(str(user_id), safe='')
     oid = quote(str(org_id), safe='')
-    owners = service_select(
+    def membership_rows(table: str, query: str) -> list:
+        try:
+            return service_select_strict(table, query)
+        except SupabaseError:
+            return service_select_strict(table, query)
+
+    owners = membership_rows(
         'organizations',
         f'id=eq.{oid}&owner_user_id=eq.{uid}&select=id&limit=1',
     )
     if owners:
         return {'org_id': str(org_id), 'user_id': str(user_id), 'role': 'owner'}
-    members = service_select(
+    members = membership_rows(
         'org_members',
         f'org_id=eq.{oid}&user_id=eq.{uid}&is_active=eq.true'
         '&select=org_id,user_id,role&limit=1',
@@ -323,7 +406,7 @@ def ensure_org_for_business(business: dict, owner_user_id: str) -> dict:
         org = existing[0]
         if biz_id and not business.get('org_id'):
             try:
-                service_update('businesses', f'id=eq.{biz_id}', {'org_id': org['id']})
+                service_update('businesses', f'id=eq.{_pg_eq(biz_id)}', {'org_id': org['id']})
             except Exception:
                 pass
         return org
@@ -377,7 +460,7 @@ def ensure_org_for_business(business: dict, owner_user_id: str) -> dict:
         logger.warning('branch seed: %s', e)
     if biz_id:
         try:
-            service_update('businesses', f'id=eq.{biz_id}', {'org_id': org['id']})
+            service_update('businesses', f'id=eq.{_pg_eq(biz_id)}', {'org_id': org['id']})
         except Exception:
             pass
     return org
@@ -675,6 +758,55 @@ def cloud_update_password(access_token: str, new_password: str) -> bool:
     return True
 
 
+def list_platform_users(max_users: int = 1000) -> list[dict]:
+    """Portal accounts (Supabase Auth) with their server-controlled platform role.
+
+    Platform admin is app_metadata.platform_role == 'platform_admin'. It can
+    only be set with the service role; a shop POS 'admin' is a different thing.
+    Returns only display fields, never tokens or identities.
+    """
+    client = _svc()
+    if not has_service_role():
+        raise SupabaseError('MugoByte Cloud admin access is not configured on this server', 503)
+    cap = max(1, min(int(max_users or 1000), 5000))
+    per_page = 200
+    out: list[dict] = []
+    page = 1
+    while len(out) < cap:
+        r = client._session.get(
+            client._url('/auth/v1/admin/users'),
+            headers=_service_headers(client),
+            params={'page': page, 'per_page': per_page},
+            timeout=30,
+        )
+        if r.status_code >= 400:
+            raise SupabaseError(f'Listing Portal users failed ({r.status_code})', r.status_code)
+        payload = r.json() if r.content else {}
+        users = payload.get('users') if isinstance(payload, dict) else payload
+        if not isinstance(users, list) or not users:
+            break
+        for u in users:
+            app_meta = u.get('app_metadata') or {}
+            meta = u.get('user_metadata') or {}
+            email = (u.get('email') or '').strip().lower()
+            out.append({
+                'id': u.get('id') or '',
+                'email': email,
+                'full_name': meta.get('full_name') or meta.get('name') or '',
+                'platform_role': str(app_meta.get('platform_role') or 'member'),
+                'email_confirmed': bool(u.get('email_confirmed_at') or u.get('confirmed_at')),
+                'banned': bool(u.get('banned_until')),
+                'created_at': u.get('created_at') or '',
+                'last_sign_in_at': u.get('last_sign_in_at') or '',
+            })
+        if len(users) < per_page:
+            break
+        page += 1
+    out = out[:cap]
+    out.sort(key=lambda x: (x['platform_role'] != 'platform_admin', x['email']))
+    return out
+
+
 def list_licenses_for_org(org_id: str) -> list[dict]:
     return service_select('licenses', f'org_id=eq.{quote(org_id, safe="")}&select=*&order=created_at.desc') or []
 
@@ -697,7 +829,7 @@ def list_devices_for_org(org_id: str) -> list[dict]:
     biz = service_select('businesses', f'org_id=eq.{quote(org_id, safe="")}&select=id') or []
     out = []
     for b in biz:
-        out.extend(service_select('devices', f'business_id=eq.{b["id"]}&select=*&order=last_seen_at.desc') or [])
+        out.extend(service_select('devices', f'business_id=eq.{_pg_eq(b["id"])}&select=*&order=last_seen_at.desc') or [])
     return out
 
 
@@ -800,7 +932,7 @@ def register_or_refresh_device(
     if existing:
         if _device_is_revoked(existing):
             # Heartbeat metadata only — never undo an explicit revocation.
-            service_update('devices', f'id=eq.{existing["id"]}', patch)
+            service_update('devices', f'id=eq.{_pg_eq(existing["id"])}', patch)
             row = {**existing, **patch}
             _log_device_event(org_id, existing['id'], 'heartbeat', actor_user_id, {
                 'device_id': device_id,
@@ -825,7 +957,7 @@ def register_or_refresh_device(
             patch['is_active'] = True
             event = 'heartbeat'
 
-        service_update('devices', f'id=eq.{existing["id"]}', patch)
+        service_update('devices', f'id=eq.{_pg_eq(existing["id"])}', patch)
         row = {**existing, **patch}
         _log_device_event(org_id, existing['id'], event, actor_user_id, {
             'device_id': device_id,
@@ -872,7 +1004,7 @@ def register_or_refresh_device(
             'last_seen_at': now,
         }
         if inserted.get('id'):
-            service_update('devices', f'id=eq.{inserted["id"]}', approve_patch)
+            service_update('devices', f'id=eq.{_pg_eq(inserted["id"])}', approve_patch)
             inserted = {**inserted, **approve_patch}
     _log_device_event(org_id, inserted.get('id'), 'registered', actor_user_id, {
         'device_id': device_id,
@@ -926,7 +1058,7 @@ def set_device_approval(
             'updated_at': now,
         }
         event = 'rejected'
-    service_update('devices', f'id=eq.{device["id"]}', patch)
+    service_update('devices', f'id=eq.{_pg_eq(device["id"])}', patch)
     _log_device_event(org_id, device['id'], event, actor_user_id, {
         'device_id': device.get('device_id'),
         'reason': reason or '',
@@ -948,7 +1080,7 @@ def rename_device(org_id: str, device_identifier: str, computer_name: str,
         'hostname': name,
         'updated_at': now,
     }
-    service_update('devices', f'id=eq.{device["id"]}', patch)
+    service_update('devices', f'id=eq.{_pg_eq(device["id"])}', patch)
     _log_device_event(org_id, device['id'], 'renamed', actor_user_id, {
         'device_id': device.get('device_id'),
         'computer_name': name,
@@ -968,7 +1100,7 @@ def deactivate_device(org_id: str, device_identifier: str,
         'approval_status': 'deactivated',
         'updated_at': now,
     }
-    service_update('devices', f'id=eq.{device["id"]}', patch)
+    service_update('devices', f'id=eq.{_pg_eq(device["id"])}', patch)
     _log_device_event(org_id, device['id'], 'deactivated', actor_user_id, {
         'device_id': device.get('device_id'),
         'reason': reason or '',
@@ -1059,13 +1191,15 @@ def activate_license_on_device(
     device_aliases: list | None = None,
 ) -> dict:
     """Activate a cloud license key onto a device; also update local license engine when possible."""
+    # MBT-001/MBT-033: seats and leases are issued only by the Portal (service
+    # role + lease signing key). A shop PC never writes licence rows with the
+    # owner's JWT; it always asks the Portal.
+    if not has_service_role():
+        return _activate_license_via_portal(
+            license_key, device_id, actor_email=actor_email, product_id=product_id,
+        )
     rows = service_select('licenses', f'license_key=eq.{quote(license_key, safe="")}&select=*')
     if not rows:
-        # Shop installs cannot read foreign-org keys via RLS — use Portal.
-        if not has_service_role():
-            return _activate_license_via_portal(
-                license_key, device_id, actor_email=actor_email, product_id=product_id,
-            )
         raise SupabaseError('License key not found', 404)
     lic = rows[0]
     if lic.get('status') in ('revoked', 'suspended'):
@@ -1084,20 +1218,27 @@ def activate_license_on_device(
         device_aliases=device_aliases,
     )
     if not ok:
-        # Seat/reservation failures stay local; missing write rights → Portal.
-        if (not has_service_role()) and 'not found' in (msg or '').lower():
-            return _activate_license_via_portal(
-                license_key, device_id, actor_email=actor_email, product_id=product_id,
-            )
         raise SupabaseError(msg or 'Activation failed', 403)
     # Refresh license row after activation (claim_status etc.)
     refreshed = service_select('licenses', f'license_key=eq.{quote(license_key, safe="")}&select=*')
-    return {
+    out = {
         'ok': True,
         'message': msg,
         'license': refreshed[0] if refreshed else lic,
         'activation': data,
     }
+    # Signed lease for the new seat (MBT-033). Older tills ignore the field.
+    try:
+        from backend.cloud import lease_signer
+        if lease_signer.signer_configured():
+            _status, body = get_license_server().lease_for_device(
+                license_key, device_id, device_aliases,
+            )
+            if body.get('lease'):
+                out['lease'] = body['lease']
+    except Exception as e:
+        logger.warning('lease issue after activation failed: %s', e)
+    return out
 
 
 def claim_license_via_portal(
@@ -1216,13 +1357,24 @@ def claim_license_for_identity(
     expanded = server._expand_device_aliases(ids)
 
     def _on_this_pc(lic: dict) -> bool:
+        # MBT-031: match seats with the server-checked id list for this licence.
+        if hasattr(server, 'resolve_device_ids'):
+            here = server.resolve_device_ids(lic, device_id, device_aliases)
+            try:
+                found = server._find_active_activation(
+                    str(lic.get('id') or ''), here, expand=False)
+            except Exception:
+                found = None
+        else:
+            here = expanded
+            try:
+                found = server._find_active_activation(str(lic.get('id') or ''), ids)
+            except Exception:
+                found = None
         reserved_dev = str(lic.get('reserved_device_id') or '').strip()
-        if reserved_dev and reserved_dev in expanded:
+        if reserved_dev and reserved_dev in here:
             return True
-        try:
-            return bool(server._find_active_activation(str(lic.get('id') or ''), ids))
-        except Exception:
-            return False
+        return bool(found)
 
     chosen = None
     # Same till already licensed — remirror locally. Do not require a free seat
@@ -1561,12 +1713,9 @@ def analytics_redact_payload(payload: Any, *, can_see_finance: bool, role: str =
         else:
             out[key] = value
     if manager:
-        if 'customer_phone' in out:
-            out['customer_phone'] = None
-        if 'phone' in out and ('customer_name' in out or 'name' in out):
-            # Only scrub when this looks like a customer/debt party row.
-            if any(k in out for k in ('invoice_number', 'balance', 'due_date', 'customer_id')):
-                out['phone'] = None
+        for key in ('customer_phone', 'supplier_phone', 'phone'):
+            if key in out:
+                out[key] = None
     return out
 
 
@@ -1575,7 +1724,7 @@ def _org_eq(org_id: str) -> str:
 
 
 def _ilike_or(columns: list[str], q: str) -> str:
-    term = quote(f'*{q}*', safe='*')
+    term = _pg_ilike(q)  # double-quoted: a comma or bracket in q cannot add conditions
     parts = ','.join(f'{col}.ilike.{term}' for col in columns)
     return f'or=({parts})'
 
@@ -1730,11 +1879,36 @@ def analytics_sale_detail(org_id: str, device_id: str, source_id: str) -> dict:
     items = service_select_strict(
         'cloud_sale_items',
         f'{oid}&device_id=eq.{sale_device}'
-        f'&or=(sale_source_id.eq.{sid},sale_id.eq.{sid})'
+        f'&or=(sale_source_id.eq.{_pg_list(source_id)},sale_id.eq.{_pg_list(source_id)})'
         f'&select=*&order=source_id.asc',
     )
     sale['items'] = [analytics_normalize_row(i) for i in (items or [])]
     sale['line_items'] = sale['items']
+    sale['voided'] = analytics_is_void(sale)
+    try:
+        invoices = service_select(
+            'cloud_debt_invoices',
+            f'{oid}&device_id=eq.{sale_device}&sale_source_id=eq.{sid}&select=*',
+        )
+    except Exception:
+        invoices = []
+    invoice = analytics_normalize_row(invoices[0]) if invoices else None
+    payments = []
+    if invoice:
+        inv_source = _pg_list(invoice.get('source_id') or '')
+        try:
+            pay_rows = service_select(
+                'cloud_debt_payments',
+                f'{oid}&device_id=eq.{sale_device}'
+                f'&or=(invoice_source_id.eq.{inv_source},invoice_id.eq.{inv_source})'
+                f'&select=*&order=source_created_at.asc,source_id.asc',
+            )
+        except Exception:
+            pay_rows = []
+        payments = [analytics_normalize_row(p) for p in (pay_rows or [])]
+    sale['debt_invoice'] = invoice
+    sale['outstanding_balance'] = None if not invoice else invoice.get('balance')
+    sale['repayments'] = payments
     return sale
 
 
@@ -1750,6 +1924,7 @@ def analytics_list_debts(
     status: str = '',
     customer: str = '',
     q: str = '',
+    age: str = '',
     include_payments: bool = True,
 ) -> dict:
     parts = [_org_eq(org_id), 'select=*']
@@ -1769,12 +1944,14 @@ def analytics_list_debts(
         },
         default='source_created_at',
     ))
-    if status:
+    logical_status = (status or '').strip().lower()
+    logical = logical_status in ('open', 'partial', 'partly paid', 'paid', 'overdue')
+    if status and not logical:
         parts.append(f'status=eq.{quote(status, safe="")}')
     if customer:
         parts.append(
-            f'or=(customer_name.ilike.{quote(f"*{customer}*", safe="*")},'
-            f'customer_phone.ilike.{quote(f"*{customer}*", safe="*")})'
+            f'or=(customer_name.ilike.{_pg_ilike(customer)},'
+            f'customer_phone.ilike.{_pg_ilike(customer)})'
         )
     if q:
         parts.append(_ilike_or(
@@ -1783,7 +1960,23 @@ def analytics_list_debts(
         ))
     query = '&'.join(parts)
     offset = (page - 1) * page_size
-    rows, total = service_select_page('cloud_debt_invoices', query, limit=page_size, offset=offset)
+    age_key = (age or '').strip().lower().replace('-', '_')
+    if logical or age_key:
+        from backend.cloud.owner_profit import debt_age_key, logical_debt_status
+        wanted = 'partial' if logical_status == 'partly paid' else logical_status
+        matched = []
+        for row in analytics_fetch_all(
+            'cloud_debt_invoices', query, max_rows=ANALYTICS_EXPORT_MAX,
+        ):
+            if logical and logical_debt_status(row) != wanted:
+                continue
+            if age_key and debt_age_key(row) != age_key:
+                continue
+            matched.append(row)
+        total = len(matched)
+        rows = matched[offset:offset + page_size]
+    else:
+        rows, total = service_select_page('cloud_debt_invoices', query, limit=page_size, offset=offset)
     debts = []
     for inv in rows:
         clean = analytics_normalize_row(inv)
@@ -1794,9 +1987,12 @@ def analytics_list_debts(
             'phone': clean.get('customer_phone'),
         }
         clean['customer'] = party
+        from backend.cloud.owner_profit import debt_age_key, logical_debt_status
+        clean['debt_status'] = logical_debt_status(clean)
+        clean['age_bucket'] = debt_age_key(clean) or ''
         if include_payments:
-            inv_source = quote(str(clean.get('source_id') or ''), safe='')
-            inv_id = quote(str(clean.get('id') or clean.get('source_id') or ''), safe='')
+            inv_source = _pg_list(clean.get('source_id') or '')
+            inv_id = _pg_list(clean.get('id') or clean.get('source_id') or '')
             device = str(clean.get('device_id') or '').strip()
             pay_parts = [
                 _org_eq(org_id),
@@ -1949,6 +2145,8 @@ def analytics_list_inventory(
             row['stock_status'] = 'low stock'
         else:
             row['stock_status'] = 'in stock'
+        row['stock_value'] = round(stock_qty * _fnum(row.get('cost_price')), 2)
+        row['valuation_method'] = 'latest_product_cost_times_quantity'
     pages = max(1, int(math.ceil(total / page_size))) if page_size else 1
     return {
         'org_id': org_id,
@@ -2011,7 +2209,7 @@ def analytics_filter_options(org_id: str) -> dict:
     }
 
 
-def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
+def analytics_overview(org_id: str, *, start: str, end: str = '', compare: bool = True) -> dict:
     start_s, end_s, start_iso, end_iso = analytics_day_bounds(start, end)
     sales_q = (
         f'{_org_eq(org_id)}'
@@ -2039,8 +2237,15 @@ def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
         max_rows=ANALYTICS_EXPORT_MAX,
     )
 
-    active_sales = [s for s in sales if not analytics_is_void(s)]
     void_sales = [s for s in sales if analytics_is_void(s)]
+    return_sales = [
+        s for s in sales
+        if not analytics_is_void(s) and str(s.get('status') or '').lower() == 'return'
+    ]
+    active_sales = [
+        s for s in sales
+        if not analytics_is_void(s) and str(s.get('status') or '').lower() != 'return'
+    ]
     gross_sales = round(sum(_fnum(s.get('total')) for s in active_sales), 2)
     collected_from_sales = round(
         sum(analytics_sale_collected_amount(s) for s in active_sales), 2,
@@ -2088,16 +2293,11 @@ def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
             if key in sale_keys:
                 item_rows.append(item)
 
+    from backend.cloud.owner_profit import apply_product_card_costs
+    card_priced_lines = apply_product_card_costs(item_rows, products)
+
     items_sold = round(sum(_fnum(i.get('quantity')) for i in item_rows), 3)
     line_items = len(item_rows)
-    cost_of_goods = round(sum(
-        _fnum(i.get('quantity')) * _fnum(i.get('unit_cost', i.get('cost_price')))
-        for i in item_rows
-    ), 2)
-    # Prefer sale-time cost snapshot; fall back is already unit_cost/cost_price.
-    item_revenue = round(sum(_fnum(i.get('total')) for i in item_rows), 2)
-    gross_profit = round(item_revenue - cost_of_goods, 2)
-    gross_margin_pct = round((gross_profit / item_revenue) * 100, 2) if item_revenue else 0.0
 
     # Payment mix uses collected tender (not unpaid credit totals)
     pay_map: dict[str, dict] = {}
@@ -2136,20 +2336,31 @@ def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
         cat = str(i.get('category') or '').strip() or 'Uncategorized'
         rev = _fnum(i.get('total'))
         qty = _fnum(i.get('quantity'))
-        cost = qty * _fnum(i.get('unit_cost', i.get('cost_price')))
+        from backend.cloud.owner_profit import line_economics
+        parts = line_economics(i)
         p = prod_map.setdefault(name, {
             'name': name, 'category': cat, 'qty': 0.0, 'revenue': 0.0, 'cost': 0.0, 'profit': 0.0,
         })
         p['qty'] = round(p['qty'] + qty, 3)
         p['revenue'] = round(p['revenue'] + rev, 2)
-        p['cost'] = round(p['cost'] + cost, 2)
-        p['profit'] = round(p['revenue'] - p['cost'], 2)
+        p['cost'] = round(p['cost'] + parts['cost'], 2)
+        p['profit'] = round(p['profit'] + parts['profit'], 2)
         c = cat_map.setdefault(cat, {'category': cat, 'qty': 0.0, 'revenue': 0.0})
         c['qty'] = round(c['qty'] + qty, 3)
         c['revenue'] = round(c['revenue'] + rev, 2)
 
     top_products = sorted(prod_map.values(), key=lambda r: -r['revenue'])[:25]
     top_categories = sorted(cat_map.values(), key=lambda r: -r['revenue'])[:20]
+    from backend.cloud.owner_profit import (
+        allocate_sale_profits,
+        debt_ageing,
+        previous_window,
+        sync_freshness,
+    )
+    profit_split = allocate_sale_profits(active_sales, item_rows, debt_invoices)
+    for day, profit_value in profit_split['by_day'].items():
+        if day in by_day:
+            by_day[day]['gross_profit'] = profit_value
 
     active_products = [
         p for p in products
@@ -2160,15 +2371,21 @@ def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
         if _fnum(p.get('stock')) <= _fnum(p.get('min_stock'), 0) and _fnum(p.get('stock')) > 0
     ]
     out_stock = [p for p in active_products if _fnum(p.get('stock')) <= 0]
-    inventory_value = round(sum(
-        _fnum(p.get('stock')) * _fnum(p.get('cost_price')) for p in active_products
-    ), 2)
+    # Remaining value belongs to the batches still on hand. The product-card
+    # buying price is one number and is not that value. Until those batches
+    # are on this portal, the figure stays unverified rather than invented.
+    inventory_value = None
+    inventory_cost_state = 'unverified'
 
+    last_sync = analytics_last_sync_at(org_id)
     summary = {
         'currency': 'KES',
         'gross_sales': gross_sales,
         'sales_total': gross_sales,
         'revenue': gross_sales,
+        'refunds': round(sum(abs(_fnum(s.get('total'))) for s in return_sales), 2),
+        'return_transactions': len(return_sales),
+        'net_sales': round(gross_sales - sum(abs(_fnum(s.get('total'))) for s in return_sales), 2),
         'collected_revenue': collected_revenue,
         'collected': collected_revenue,
         'collected_from_sales': collected_from_sales,
@@ -2191,16 +2408,40 @@ def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
         'debt_overdue': debt_overdue,
         'overdue_count': len(overdue),
         'outstanding_count': len(outstanding_invoices),
-        'cost_of_goods': cost_of_goods,
-        'gross_profit': gross_profit,
-        'gross_margin_pct': gross_margin_pct,
+        'cost_of_goods': profit_split['cost_of_goods'],
+        'gross_profit': profit_split['gross_profit'],
+        'gross_margin_pct': round(
+            (profit_split['gross_profit'] / (profit_split['gross_profit'] + profit_split['cost_of_goods'])) * 100,
+            2,
+        ) if (profit_split['gross_profit'] + profit_split['cost_of_goods']) else 0.0,
+        'uncosted_sales': profit_split.get('uncosted_sales', 0.0),
+        'uncosted_lines': profit_split.get('uncosted_lines', 0),
+        'card_priced_lines': card_priced_lines,
+        'gross_profit_fully_paid': profit_split['gross_profit_fully_paid'],
+        'gross_profit_credit': profit_split['gross_profit_credit'],
+        'gross_profit_part_payment': profit_split['gross_profit_part_payment'],
+        'gross_profit_credit_and_part': profit_split['gross_profit_credit_and_part'],
+        'gross_profit_collected': profit_split['gross_profit_collected'],
+        'gross_profit_outstanding': profit_split['gross_profit_outstanding'],
+        'debt_ageing': debt_ageing(outstanding_invoices),
+        'sync': sync_freshness(last_sync),
         'inventory_value': inventory_value,
+        'inventory_cost_state': inventory_cost_state,
         'low_stock_count': len(low_stock) + len(out_stock),
         'out_of_stock_count': len(out_stock),
         'low_only_count': len(low_stock),
-        'last_sync_at': analytics_last_sync_at(org_id),
+        'last_sync_at': last_sync,
     }
-    return {
+    staff_map: dict[str, dict] = {}
+    for sale_row in active_sales:
+        cashier = str(sale_row.get('cashier_name') or '').strip() or 'Unknown'
+        staff_row = staff_map.setdefault(cashier, {
+            'cashier_name': cashier, 'transactions': 0, 'revenue': 0.0,
+        })
+        staff_row['transactions'] += 1
+        staff_row['revenue'] = round(staff_row['revenue'] + _fnum(sale_row.get('total')), 2)
+    staff = sorted(staff_map.values(), key=lambda row: -row['revenue'])
+    payload = {
         'org_id': org_id,
         'start': start_s,
         'end': end_s,
@@ -2233,7 +2474,516 @@ def analytics_overview(org_id: str, *, start: str, end: str = '') -> dict:
                 key=lambda r: (_fnum(r.get('stock')), str(r.get('name') or '')),
             )
         ],
+        'staff': staff,
         'last_sync_at': summary['last_sync_at'],
+    }
+    if compare:
+        prev_start, prev_end = previous_window(start_s, end_s)
+        previous = analytics_overview(
+            org_id, start=prev_start, end=prev_end, compare=False,
+        )
+        payload['previous'] = {
+            'start': prev_start,
+            'end': prev_end,
+            'summary': previous.get('summary') or {},
+        }
+    return payload
+
+
+def analytics_debt_ageing(org_id: str) -> dict:
+    """All open invoices, not the sales date range."""
+    from backend.cloud.owner_profit import debt_ageing
+    rows = analytics_fetch_all(
+        'cloud_debt_invoices',
+        f'{_org_eq(org_id)}&select=*&order=due_date.asc,source_id.asc',
+        max_rows=ANALYTICS_EXPORT_MAX,
+    )
+    return {'org_id': org_id, 'ageing': debt_ageing(rows)}
+
+
+def analytics_debt_detail(org_id: str, device_id: str, source_id: str) -> dict:
+    oid = _org_eq(org_id)
+    did = quote(str(device_id), safe='')
+    sid = quote(str(source_id), safe='')
+    rows = service_select_strict(
+        'cloud_debt_invoices',
+        f'{oid}&device_id=eq.{did}&source_id=eq.{sid}&select=*&limit=1',
+    )
+    if not rows:
+        raise LookupError('Debt invoice not found')
+    invoice = analytics_normalize_row(rows[0])
+    from backend.cloud.owner_profit import logical_debt_status
+    invoice['debt_status'] = logical_debt_status(invoice)
+    pay_rows = service_select(
+        'cloud_debt_payments',
+        f'{oid}&device_id=eq.{did}'
+        f'&or=(invoice_source_id.eq.{_pg_list(source_id)},invoice_id.eq.{_pg_list(source_id)})'
+        f'&select=*&order=source_created_at.asc,source_id.asc',
+    )
+    invoice['payments'] = [analytics_normalize_row(p) for p in (pay_rows or [])]
+    return invoice
+
+
+def analytics_payment_detail(org_id: str, device_id: str, source_id: str) -> dict:
+    oid = _org_eq(org_id)
+    did = quote(str(device_id), safe='')
+    sid = quote(str(source_id), safe='')
+    rows = service_select_strict(
+        'cloud_debt_payments',
+        f'{oid}&device_id=eq.{did}&source_id=eq.{sid}&select=*&limit=1',
+    )
+    if not rows:
+        raise LookupError('Repayment not found')
+    payment = analytics_normalize_row(rows[0])
+    invoice_source = quote(str(payment.get('invoice_source_id') or ''), safe='')
+    invoice = None
+    if invoice_source:
+        found = service_select(
+            'cloud_debt_invoices',
+            f'{oid}&device_id=eq.{did}&source_id=eq.{invoice_source}&select=*&limit=1',
+        )
+        if found:
+            invoice = analytics_normalize_row(found[0])
+    payment['invoice'] = invoice
+    return payment
+
+
+def analytics_product_detail(org_id: str, device_id: str, source_id: str) -> dict:
+    oid = _org_eq(org_id)
+    did = quote(str(device_id), safe='')
+    sid = quote(str(source_id), safe='')
+    rows = service_select_strict(
+        'cloud_products',
+        f'{oid}&device_id=eq.{did}&source_id=eq.{sid}&select=*&limit=1',
+    )
+    if not rows:
+        raise LookupError('Product not found')
+    product = analytics_normalize_row(rows[0])
+    stock_qty = _fnum(product.get('stock'))
+    product['stock_value'] = round(stock_qty * _fnum(product.get('cost_price')), 2)
+    product['valuation_method'] = 'latest_product_cost_times_quantity'
+    sales = service_select(
+        'cloud_sale_items',
+        f'{oid}&device_id=eq.{did}&product_source_id=eq.{sid}'
+        f'&select=*&order=source_created_at.desc,source_id.asc&limit=20',
+    )
+    moves = service_select(
+        'cloud_stock_movements',
+        f'{oid}&device_id=eq.{did}&product_source_id=eq.{sid}'
+        f'&select=*&order=source_created_at.desc,source_id.asc&limit=20',
+    )
+    product['recent_sales'] = [analytics_normalize_row(r) for r in (sales or [])]
+    product['recent_movements'] = [analytics_normalize_row(r) for r in (moves or [])]
+    return product
+
+
+def _delivery_row(row: dict) -> dict:
+    from backend.cloud.owner_profit import supplier_name_from_reason
+    clean = analytics_normalize_row(row)
+    name = str(clean.get('supplier_name') or '').strip() or supplier_name_from_reason(
+        str(clean.get('reason') or '')
+    )
+    clean['supplier_name'] = name or 'No supplier name'
+    clean['product_name'] = clean.get('product_name') or 'Product'
+    return clean
+
+
+def analytics_list_deliveries(org_id: str, *, limit: int = 200) -> dict:
+    from backend.cloud.owner_profit import movement_is_delivery
+    rows = analytics_fetch_all(
+        'cloud_stock_movements',
+        f'{_org_eq(org_id)}&select=*&order=source_created_at.desc,source_id.asc',
+        max_rows=min(max(limit, 1), ANALYTICS_EXPORT_MAX),
+    )
+    deliveries = [_delivery_row(row) for row in rows if movement_is_delivery(row)]
+    receipts = []
+    for row in _synced_payloads(org_id, 'purchase'):
+        if row.get('record_kind') != 'stock_receipt':
+            continue
+        item = dict(row)
+        item['source'] = 'stock_receipt'
+        item['supplier_phone'] = row.get('supplier_phone') or ''
+        receipts.append(item)
+    combined = receipts + deliveries
+    return {
+        'org_id': org_id,
+        'source': 'cloud',
+        'receipts': combined[:limit],
+        'items': combined[:limit],
+        'delivery_receipts': receipts[:limit],
+        'stock_movements': deliveries[:limit],
+    }
+
+
+def _synced_payloads(org_id: str, entity_type: str) -> list[dict]:
+    """Rows the shop uploaded. A missing table or entity comes back empty."""
+    rows = analytics_fetch_all(
+        'sync_entities',
+        (
+            f'{_org_eq(org_id)}&entity_type=eq.{_pg_eq(entity_type)}&deleted=eq.false'
+            '&select=device_id,source_id,payload,source_updated_at'
+            '&order=source_updated_at.desc,source_id.asc'
+        ),
+        max_rows=ANALYTICS_EXPORT_MAX,
+    )
+    out = []
+    for row in rows or []:
+        payload = row.get('payload') or {}
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except json.JSONDecodeError:
+                payload = {}
+        if not isinstance(payload, dict):
+            continue
+        item = dict(payload)
+        item['device_id'] = row.get('device_id')
+        item['source_id'] = row.get('source_id')
+        item['source_updated_at'] = row.get('source_updated_at')
+        out.append(item)
+    return out
+
+
+def _money_field(row: dict, *keys: str) -> float | None:
+    for key in keys:
+        if row.get(key) not in (None, ''):
+            return round(_fnum(row.get(key)), 2)
+    return None
+
+
+def _row_day(row: dict) -> str:
+    raw = str(row.get('paid_at') or row.get('created_at') or row.get('date') or row.get('source_updated_at') or '')
+    day = raw[:10]
+    return day if len(day) == 10 and day[4] == '-' else ''
+
+
+def _period_total(rows: list[dict], start: str, end: str, *keys: str) -> dict:
+    """Sum dated rows in the range. Undated rows stay out and are not zero."""
+    if not rows:
+        return {'total': None, 'undated': 0, 'outside': 0, 'in_range': 0}
+    included = []
+    undated = 0
+    outside = 0
+    for row in rows:
+        day = _row_day(row)
+        if not day:
+            undated += 1
+            continue
+        if start <= day <= end:
+            included.append(row)
+        else:
+            outside += 1
+    if undated and not included:
+        return {'total': None, 'undated': undated, 'outside': outside, 'in_range': 0}
+    total = round(sum(_money_field(row, *keys) or 0 for row in included), 2)
+    return {'total': total, 'undated': undated, 'outside': outside, 'in_range': len(included)}
+
+
+def analytics_finance(org_id: str, *, start: str, end: str = '') -> dict:
+    """Separate the money categories. Supplier payments are not treated as cost."""
+    overview = analytics_overview(org_id, start=start, end=end, compare=False)
+    summary = overview.get('summary') or {}
+    expenses = _synced_payloads(org_id, 'expense')
+    purchases = _synced_payloads(org_id, 'purchase')
+    period_start = str(overview.get('start') or start)
+    period_end = str(overview.get('end') or end or period_start)
+    receipt_payments = []
+    for receipt in _synced_payloads(org_id, 'purchase'):
+        if receipt.get('record_kind') != 'stock_receipt':
+            continue
+        for payment in receipt.get('payments') or []:
+            if isinstance(payment, dict) and str(payment.get('status') or 'posted') != 'reversed':
+                receipt_payments.append(payment)
+    payment_period = _period_total(receipt_payments, period_start, period_end, 'amount')
+    expense_period = _period_total(expenses, period_start, period_end, 'amount', 'total')
+    purchase_period = _period_total(
+        purchases, period_start, period_end, 'total', 'grand_total', 'amount',
+    )
+    gross = _fnum(summary.get('gross_sales'))
+    refunds = _fnum(summary.get('refunds'))
+    cogs = _fnum(summary.get('cost_of_goods'))
+    profit = _fnum(summary.get('gross_profit'))
+    uncosted_lines = int(summary.get('uncosted_lines') or 0)
+    cost_unknown = uncosted_lines > 0 and cogs <= 0 and profit <= 0
+    return {
+        'org_id': org_id,
+        'start': overview.get('start'),
+        'end': overview.get('end'),
+        'currency': 'KES',
+        'sales_revenue': gross,
+        'returns': refunds,
+        'refunds': refunds,
+        'net_sales': round(gross - refunds, 2),
+        'cost_of_goods': None if cost_unknown else cogs,
+        'gross_profit': None if cost_unknown else profit,
+        'cost_state': 'unknown' if cost_unknown else ('partial' if uncosted_lines else 'verified'),
+        'uncosted_sales': summary.get('uncosted_sales'),
+        'uncosted_lines': summary.get('uncosted_lines'),
+        'expenses': expense_period['total'],
+        'expense_count': len(expenses),
+        'expenses_in_range': expense_period['in_range'],
+        'expenses_outside': expense_period['outside'],
+        'undated_expenses': expense_period['undated'],
+        'supplier_purchases': purchase_period['total'],
+        'purchase_count': len(purchases),
+        'purchases_in_range': purchase_period['in_range'],
+        'purchases_outside': purchase_period['outside'],
+        'undated_purchases': purchase_period['undated'],
+        'supplier_payments': payment_period['total'],
+        'supplier_payments_outside': payment_period['outside'],
+        'customer_credit_sales': summary.get('debt_issued'),
+        'debt_repayments': summary.get('debt_collected'),
+        'outstanding_customer_debts': summary.get('debt_outstanding'),
+        'cash_collected': summary.get('collected_from_sales'),
+        'note': (
+            'Profit is sales minus the uploaded batch cost. '
+            + ('No sale in this range has a batch cost, so cost and profit stay unknown. ' if cost_unknown else '')
+            + 'Supplier payments, expenses and inventory value are not subtracted from sales. '
+            'A blank figure was not uploaded, so it is not shown as zero.'
+        ),
+    }
+
+
+def analytics_list_suppliers(org_id: str) -> dict:
+    deliveries = analytics_list_deliveries(org_id, limit=ANALYTICS_EXPORT_MAX)['receipts']
+    uploaded = _synced_payloads(org_id, 'supplier')
+    purchases = _synced_payloads(org_id, 'purchase')
+    purchase_items = _synced_payloads(org_id, 'purchase_item')
+    by_source = {str(row.get('source_id') or row.get('id') or ''): row for row in uploaded}
+    grouped: dict[str, dict] = {}
+    for row in uploaded:
+        name = str(row.get('name') or 'No supplier name')
+        grouped[name] = {
+            'name': name,
+            'phone': row.get('phone') or '',
+            'email': row.get('email') or '',
+            'address': row.get('address') or '',
+            'contact': row.get('contact_name') or row.get('contact') or '',
+            'status': 'Active' if row.get('is_active') in (None, '', 1, True, '1') else 'Inactive',
+            'source_id': row.get('source_id'),
+            'created_at': row.get('created_at') or row.get('source_updated_at'),
+            'updated_at': row.get('updated_at') or row.get('source_updated_at'),
+            'deliveries': 0,
+            'products': [],
+            'recent': [],
+            'purchase_total': 0.0,
+            'purchases_uploaded': False,
+            'payments_uploaded': False,
+            'payment_total': None,
+            'outstanding': None,
+        }
+    for row in deliveries:
+        name = str(row.get('supplier_name') or 'No supplier name')
+        bucket = grouped.setdefault(name, {
+            'name': name,
+            'phone': row.get('supplier_phone') or '',
+            'email': '',
+            'address': '',
+            'contact': '',
+            'status': 'Seen on a delivery',
+            'source_id': '',
+            'created_at': row.get('source_created_at'),
+            'updated_at': row.get('source_created_at'),
+            'deliveries': 0,
+            'products': [],
+            'recent': [],
+            'purchase_total': 0.0,
+            'purchases_uploaded': False,
+            'payments_uploaded': False,
+            'payment_total': None,
+            'outstanding': None,
+        })
+        if not bucket.get('phone') and row.get('supplier_phone'):
+            bucket['phone'] = row.get('supplier_phone')
+        bucket['deliveries'] += 1
+        product = str(row.get('product_name') or '')
+        if product and product not in bucket['products']:
+            bucket['products'].append(product)
+        if len(bucket['recent']) < 12:
+            bucket['recent'].append(row)
+    receipt_rows = [row for row in purchases if row.get('record_kind') == 'stock_receipt']
+    purchases = [row for row in purchases if row.get('record_kind') != 'stock_receipt']
+    for purchase in purchases:
+        supplier_id = str(purchase.get('supplier_id') or '')
+        supplier = by_source.get(supplier_id)
+        name = str((supplier or {}).get('name') or purchase.get('supplier_name') or 'No supplier name')
+        bucket = grouped.setdefault(name, {
+            'name': name,
+            'phone': '',
+            'email': '',
+            'address': '',
+            'contact': '',
+            'status': 'Seen on a purchase',
+            'source_id': supplier_id,
+            'created_at': purchase.get('created_at'),
+            'updated_at': purchase.get('updated_at'),
+            'deliveries': 0,
+            'products': [],
+            'recent': [],
+            'purchase_total': 0.0,
+            'purchases_uploaded': False,
+            'payments_uploaded': False,
+            'payment_total': None,
+            'outstanding': None,
+        })
+        amount = _money_field(purchase, 'total', 'grand_total', 'amount')
+        if amount is not None:
+            bucket['purchases_uploaded'] = True
+            bucket['purchase_total'] = round(bucket['purchase_total'] + amount, 2)
+    for receipt in receipt_rows:
+        name = str(receipt.get('supplier_name') or 'No supplier name')
+        bucket = grouped.setdefault(name, {
+            'name': name,
+            'phone': receipt.get('supplier_phone') or '',
+            'email': receipt.get('supplier_email') or '',
+            'address': receipt.get('supplier_address') or '',
+            'contact': receipt.get('supplier_contact') or '',
+            'status': 'Active',
+            'source_id': receipt.get('supplier_id'),
+            'created_at': receipt.get('created_at'),
+            'updated_at': receipt.get('created_at'),
+            'deliveries': 0,
+            'products': [],
+            'recent': [],
+            'purchase_total': 0.0,
+            'purchases_uploaded': False,
+            'payments_uploaded': False,
+            'payment_total': None,
+            'outstanding': None,
+        })
+        bucket['receipts_uploaded'] = True
+        bucket['deliveries'] += 1
+        amount = _money_field(receipt, 'total')
+        if amount is not None:
+            bucket['purchases_uploaded'] = True
+            bucket['purchase_total'] = round(float(bucket.get('purchase_total') or 0) + amount, 2)
+        paid = _money_field(receipt, 'amount_paid')
+        if paid is not None:
+            bucket['payments_uploaded'] = True
+            bucket['payment_total'] = round(float(bucket.get('payment_total') or 0) + paid, 2)
+        owed = receipt.get('outstanding')
+        if owed not in (None, '') and bucket.get('payments_uploaded'):
+            bucket['outstanding'] = round(float(bucket.get('outstanding') or 0) + _fnum(owed), 2)
+        if len(bucket['recent']) < 12:
+            bucket['recent'].append(receipt)
+    del purchase_items
+    suppliers = sorted(grouped.values(), key=lambda item: (-item['deliveries'], item['name']))
+    note = (
+        'A delivery movement is the shop record, not the supplier paper invoice. '
+        'No supplier payment has been uploaded, so a balance is not shown as paid or unpaid.'
+    )
+    if receipt_rows:
+        note = (
+            'Each uploaded delivery receipt stays separate. '
+            'Paid and outstanding amounts come from the payments recorded on those receipts. '
+            'A stock movement that is not one of those receipts is not a supplier invoice.'
+        )
+    return {
+        'org_id': org_id,
+        'suppliers': suppliers,
+        'purchase_records': len(purchases),
+        'delivery_receipts': len(receipt_rows),
+        'supplier_records': len(uploaded),
+        'note': note,
+    }
+
+
+def analytics_activity(org_id: str, *, limit: int = 8) -> dict:
+    """Recent synced records. A failed batch is not shown as a success."""
+    cap = max(1, min(int(limit or 8), 25))
+    sales = service_select(
+        'cloud_sales',
+        f'{_org_eq(org_id)}&select=device_id,source_id,receipt_number,cashier_name,'
+        f'total,status,payment_method,source_created_at,synced_at'
+        f'&order=source_created_at.desc,source_id.asc&limit={cap}',
+    )
+    payments = service_select(
+        'cloud_debt_payments',
+        f'{_org_eq(org_id)}&select=device_id,source_id,amount,payment_method,'
+        f'cashier_name,invoice_source_id,source_created_at'
+        f'&order=source_created_at.desc,source_id.asc&limit={cap}',
+    )
+    voids = [
+        row for row in (sales or [])
+        if str(row.get('status') or '').lower() in ('void', 'voided')
+    ]
+    deliveries = analytics_list_deliveries(org_id, limit=cap)['receipts']
+    batches = service_select(
+        'sync_batches',
+        f'{_org_eq(org_id)}&select=id,status,error,entity_count,started_at,completed_at'
+        f'&order=started_at.desc&limit={cap}',
+    )
+    devices = service_select(
+        'devices',
+        f'{_org_eq(org_id)}&select=id,computer_name,last_sync_at,sync_status,last_seen_at'
+        f'&order=last_sync_at.desc.nullslast&limit=5',
+    )
+    return {
+        'org_id': org_id,
+        'sales': [analytics_normalize_row(r) for r in (sales or [])],
+        'repayments': [analytics_normalize_row(r) for r in (payments or [])],
+        'voids': [analytics_normalize_row(r) for r in voids],
+        'deliveries': deliveries[:cap],
+        'sync_batches': [analytics_normalize_row(r) for r in (batches or [])],
+        'devices': [analytics_normalize_row(r) for r in (devices or [])],
+    }
+
+
+def compose_custom_report(
+    org_id: str,
+    *,
+    start: str,
+    end: str,
+    sections: list[str],
+    can_see_finance: bool,
+) -> dict:
+    from backend.cloud.owner_profit import (
+        FINANCE_SECTIONS,
+        flatten_report_text,
+        normalize_sections,
+        report_lines,
+    )
+    chosen = normalize_sections(sections)
+    if not chosen:
+        raise ValueError('Select at least one report section.')
+    blocked = [key for key in chosen if key in FINANCE_SECTIONS and not can_see_finance]
+    if blocked:
+        raise PermissionError('Gross profit and cost of goods are limited to the owner and an administrator.')
+    overview = analytics_overview(org_id, start=start, end=end, compare=False)
+    deliveries = []
+    if 'deliveries' in chosen:
+        deliveries = analytics_list_deliveries(org_id, limit=100)['receipts']
+    summary = overview.get('summary') or {}
+    if not can_see_finance:
+        summary = {
+            key: value for key, value in summary.items()
+            if key not in _COST_KEYS
+        }
+    extras = {
+        'top_products': overview.get('top_products') or [],
+        'by_category': overview.get('by_category') or [],
+        'payment_methods': overview.get('payment_methods') or [],
+        'staff': overview.get('staff') or [],
+        'low_stock': overview.get('low_stock') or [],
+        'deliveries': deliveries,
+    }
+    if not can_see_finance:
+        for row in extras['top_products']:
+            row.pop('cost', None)
+            row.pop('profit', None)
+        for row in extras['low_stock']:
+            row.pop('cost_price', None)
+    blocks = report_lines(summary, extras, chosen)
+    period = f"{overview.get('start')} to {overview.get('end')}"
+    lines = flatten_report_text(
+        blocks, title='MBT POS owner report', period=period,
+    )
+    return {
+        'sections': chosen,
+        'lines': lines,
+        'blocks': blocks,
+        'period': period,
+        'protected': False,
     }
 
 
@@ -2285,8 +3035,8 @@ def analytics_export_rows(
             parts.append(f'status=eq.{quote(status, safe="")}')
         if customer:
             parts.append(
-                f'or=(customer_name.ilike.{quote(f"*{customer}*", safe="*")},'
-                f'customer_phone.ilike.{quote(f"*{customer}*", safe="*")})'
+                f'or=(customer_name.ilike.{_pg_ilike(customer)},'
+                f'customer_phone.ilike.{_pg_ilike(customer)})'
             )
         if q:
             parts.append(_ilike_or(

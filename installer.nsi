@@ -10,8 +10,8 @@
 ;=============================================================================
 ; General Settings
 ;=============================================================================
-!define APP_VERSION "3.0.74"
-!define APP_VERSION_QUAD "3.0.74.0"
+!define APP_VERSION "3.1.93"
+!define APP_VERSION_QUAD "3.1.93.0"
 Unicode True
 Name "MBT POS"
 OutFile "dist\MBT_POS_Setup.exe"
@@ -151,7 +151,16 @@ Section "MBT POS" SecMain
     SetOutPath "$INSTDIR\deploy"
     File "deploy\MBT_UpdateHelper.ps1"
     File "deploy\register_update_helper.ps1"
+    ; Release public key (MBT-009). Without it the helper refuses every job
+    ; and updates go through the UAC prompt instead.
+    File /nonfatal "deploy\update_pubkey.xml"
+    File /nonfatal "deploy\update_pubkey.pem"
     SetOutPath "$INSTDIR"
+
+    ; Job exchange folder for the SYSTEM helper. Users may write jobs; the
+    ; helper does not trust them and checks the release signature.
+    CreateDirectory "$LicenseMachineDir\..\update_jobs"
+    nsExec::ExecToLog 'icacls "$LicenseMachineDir\..\update_jobs" /grant *S-1-5-32-545:(OI)(CI)M /C /Q'
 
     ; Record install mode for support / diagnostics
     CreateDirectory "$LOCALAPPDATA\MugoByte\MBT POS"

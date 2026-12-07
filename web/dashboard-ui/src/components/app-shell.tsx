@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   LayoutDashboard,
@@ -21,21 +22,32 @@ import {
   Bell,
   Activity,
   ClipboardCheck,
+  Inbox,
+  Ban,
+  CalendarClock,
+  ClipboardList,
+  ListChecks,
+  AlertTriangle,
+  Receipt,
   HeartPulse,
   HardDrive,
   GitBranch,
   Sparkles,
   MoreHorizontal,
   Search,
+  PanelLeft,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTheme } from "./theme";
 import { useAuth } from "@/lib/auth";
 import { GET } from "@/lib/api";
+import { installWheelScroll, scrollInterval } from "@/lib/wheel-scroll";
+import { updateSessionCopy } from "@/lib/update-session";
 import { KES } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { BrandLogo } from "@/components/brand/BrandLogo";
+import { DashboardRefreshControl } from "@/components/dashboard-release";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { LIVE_PRODUCT, pageTitle } from "@/lib/brand";
 
@@ -45,27 +57,119 @@ type NavItem = {
   icon: typeof LayoutDashboard;
   super?: boolean;
   group?: string;
+  roles?: string[];
 };
 
+const ROUTE_TAB: Record<string, string> = {
+  "/": "dashboard",
+  "/requests": "sales",
+  "/live": "dashboard",
+  "/approvals": "dashboard",
+  "/void-requests": "sales",
+  "/backdating": "sales",
+  "/pos": "sales",
+  "/receipts": "receipts",
+  "/inventory": "inventory",
+  "/restock": "inventory",
+  "/issues": "inventory",
+  "/consumption": "consumption",
+  "/debt": "debt",
+  "/reports": "reports",
+  "/finance": "accounting",
+  "/mpesa": "sales",
+  "/notifications": "dashboard",
+  "/health": "diagnostics",
+  "/backup": "settings",
+  "/branches": "settings",
+  "/ai": "ai_ops",
+  "/notes": "notes",
+  "/users": "admin",
+  "/settings": "settings",
+  "/security": "security",
+  "/license": "license",
+  "/diagnostics": "diagnostics",
+};
+
+const ALL_TABS = [
+  "dashboard", "sales", "receipts", "inventory", "consumption", "debt", "accounting",
+  "reports", "notes", "settings", "admin", "license", "diagnostics", "security", "ai_ops",
+];
+
+function grantedTabs(user: { role?: string; tab_permissions?: unknown } | null): Set<string> {
+  const role = String(user?.role || "").toLowerCase();
+  if (role === "superadmin") return new Set(ALL_TABS);
+  const raw = Array.isArray(user?.tab_permissions) ? user.tab_permissions.map(String) : [];
+  const blocked = new Set(role === "cashier" || role === "viewer" ? ["security", "license", "ai_ops"] : ["security", "license"]);
+  return new Set(raw.filter((tab) => !blocked.has(tab)));
+}
+
+function routeTab(path: string): string | undefined {
+  if (ROUTE_TAB[path]) return ROUTE_TAB[path];
+  const match = Object.keys(ROUTE_TAB)
+    .filter((key) => key !== "/" && path.startsWith(key))
+    .sort((a, b) => b.length - a.length)[0];
+  return match ? ROUTE_TAB[match] : undefined;
+}
+
+function inventoryView(user: { effective_permissions?: unknown } | null): boolean | null {
+  const actions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
+  if (!actions) return null;
+  return actions.includes("inventory.view");
+}
+
+function pageAllowed(user: { role?: string; tab_permissions?: unknown; effective_permissions?: unknown } | null, path: string): boolean {
+  const role = String(user?.role || "").toLowerCase();
+  const actions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
+  if (path === "/inventory" || path === "/issues") {
+    const view = inventoryView(user);
+    if (role === "cashier" || role === "viewer") return view === true;
+    if (view === false) return false;
+  }
+  // License is Super Admin only. Security cannot be stored on a lower role,
+  // but a shop manager who may read the audit trail still reaches it.
+  if (path === "/users") {
+    if (actions) return actions.includes("users.view");
+    return role === "manager" || role === "admin" || role === "superadmin";
+  }
+  if (path === "/license") return role === "superadmin";
+  if (path === "/security") return role === "superadmin" || !!(actions && actions.includes("audit.view"));
+  const tab = routeTab(path);
+  if (tab && !grantedTabs(user).has(tab)) return false;
+  if (["/live", "/approvals", "/notifications"].includes(path) && !["manager", "admin", "superadmin"].includes(role)) return false;
+  if (["/health", "/backup", "/branches"].includes(path) && !["admin", "superadmin"].includes(role)) return false;
+  if (path === "/restock" && !["viewer", "manager", "admin", "superadmin"].includes(role)) return false;
+  if (path === "/reports" && actions && !actions.includes("reports.view_all")) return false;
+  return true;
+}
+
 const NAV: NavItem[] = [
-  { to: "/", label: "Dashboard", icon: LayoutDashboard, group: "Overview" },
-  { to: "/live", label: "Live", icon: Activity, group: "Overview" },
-  { to: "/approvals", label: "Approvals", icon: ClipboardCheck, group: "Overview" },
-  { to: "/pos", label: "Point of Sale", icon: ShoppingCart, group: "Operations" },
-  { to: "/inventory", label: "Inventory", icon: Package, group: "Operations" },
-  { to: "/debt", label: "Debt Management", icon: Banknote, group: "Operations" },
-  { to: "/reports", label: "Reports", icon: BarChart3, group: "Operations" },
-  { to: "/notifications", label: "Notifications", icon: Bell, group: "Command" },
-  { to: "/health", label: "System Health", icon: HeartPulse, group: "Command" },
-  { to: "/backup", label: "Backup", icon: HardDrive, group: "Command" },
-  { to: "/branches", label: "Branches", icon: GitBranch, group: "Command" },
-  { to: "/ai", label: "AI Center", icon: Sparkles, group: "Command" },
-  { to: "/notes", label: "Notes", icon: NotebookPen, group: "Admin" },
-  { to: "/users", label: "Users & Access", icon: Users, group: "Admin" },
-  { to: "/settings", label: "Settings", icon: Settings, group: "Admin" },
-  { to: "/security", label: "Security", icon: ShieldCheck, super: true, group: "Admin" },
-  { to: "/license", label: "License", icon: KeyRound, super: true, group: "Admin" },
-  { to: "/diagnostics", label: "Diagnostics", icon: Wrench, group: "Admin" },
+  { to: "/", label: "Dashboard", icon: LayoutDashboard, group: "Overview", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/requests", label: "Requests Centre", icon: Inbox, group: "Overview", roles: ["cashier", "manager", "admin", "superadmin"] },
+  { to: "/live", label: "Live", icon: Activity, group: "Overview", roles: ["manager", "admin", "superadmin"] },
+  { to: "/approvals", label: "Approvals", icon: ClipboardCheck, group: "Overview", roles: ["manager", "admin", "superadmin"] },
+  { to: "/void-requests", label: "Void Requests", icon: Ban, group: "Overview", roles: ["cashier", "manager", "admin", "superadmin"] },
+  { to: "/backdating", label: "Backdating Requests", icon: CalendarClock, group: "Overview", roles: ["cashier", "manager", "admin", "superadmin"] },
+  { to: "/pos", label: "Point of Sale", icon: ShoppingCart, group: "Operations", roles: ["cashier", "manager", "admin", "superadmin"] },
+  { to: "/receipts", label: "All Receipts", icon: Receipt, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/inventory", label: "Inventory", icon: Package, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/restock", label: "Restock Lists", icon: ListChecks, group: "Operations", roles: ["viewer", "manager", "admin", "superadmin"] },
+  { to: "/issues", label: "Issues", icon: AlertTriangle, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/consumption", label: "Internal Consumption", icon: ClipboardList, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/debt", label: "Debt Management", icon: Banknote, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/reports", label: "Reports", icon: BarChart3, group: "Operations", roles: ["viewer", "manager", "admin", "superadmin"] },
+  { to: "/finance", label: "Finance", icon: Banknote, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/mpesa", label: "M-Pesa", icon: Banknote, group: "Operations", roles: ["cashier", "manager", "admin", "superadmin"] },
+  { to: "/notifications", label: "Notifications", icon: Bell, group: "Command", roles: ["manager", "admin", "superadmin"] },
+  { to: "/health", label: "System Health", icon: HeartPulse, group: "Command", roles: ["admin", "superadmin"] },
+  { to: "/backup", label: "Backup", icon: HardDrive, group: "Command", roles: ["admin", "superadmin"] },
+  { to: "/branches", label: "Branches", icon: GitBranch, group: "Command", roles: ["admin", "superadmin"] },
+  { to: "/ai", label: "AI Center", icon: Sparkles, group: "Command", roles: ["manager", "admin", "superadmin"] },
+  { to: "/notes", label: "Notes", icon: NotebookPen, group: "Admin", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/users", label: "Users & Access", icon: Users, group: "Admin", roles: ["manager", "admin", "superadmin"] },
+  { to: "/settings", label: "Settings", icon: Settings, group: "Admin", roles: ["manager", "admin", "superadmin"] },
+  { to: "/security", label: "Security", icon: ShieldCheck, group: "Admin", roles: ["admin", "superadmin"] },
+  { to: "/license", label: "License", icon: KeyRound, super: true, group: "Admin", roles: ["superadmin"] },
+  { to: "/diagnostics", label: "Diagnostics", icon: Wrench, group: "Admin", roles: ["admin", "superadmin"] },
 ];
 
 const MOBILE_NAV = [
@@ -108,16 +212,19 @@ function SidebarContent({
   todayOrders = 0,
   todayProfit = 0,
   versionLabel,
+  collapsed = false,
 }: {
   onNavigate?: () => void;
   showTodaySummary?: boolean;
   todaySales?: number;
   todayOrders?: number;
   todayProfit?: number;
+  collapsed?: boolean;
   versionLabel?: string;
 }) {
   const location = useLocation();
   const { user, logout } = useAuth();
+  const qc = useQueryClient();
   const displayName = user?.full_name || user?.username || "Staff";
   const role = String(user?.role || "cashier").toUpperCase();
   const groups = ["Overview", "Operations", "Command", "Admin"] as const;
@@ -130,11 +237,26 @@ function SidebarContent({
 
       <nav className="flex-1 overflow-y-auto scrollbar-thin py-3 px-2.5">
         {groups.map((group) => {
-          const items = NAV.filter((n) => n.group === group);
+          const roleKey = String(user?.role || "").toLowerCase();
+          const actions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
+          const items = NAV.filter((n) => {
+            if (n.group !== group) return false;
+            if (!pageAllowed(user, n.to)) return false;
+            if (actions) {
+              if (n.to === "/restock") return actions.some((action) => ["restock.view", "restock.create", "restock.manage", "restock.purchase"].includes(action));
+              if (n.to === "/users") return actions.includes("users.view");
+              if (n.to === "/finance") {
+                return actions.includes("accounting.view") || actions.includes("accounting.create_expenses") || actions.includes("reports.view_all");
+              }
+            }
+            if (n.roles && !n.roles.includes(roleKey)) return false;
+            if (n.super && roleKey !== "superadmin") return false;
+            return true;
+          });
           if (!items.length) return null;
           return (
             <div key={group} className="mb-3">
-              <div className="px-3 pt-1.5 pb-1.5 text-eyebrow text-muted-fg">{group}</div>
+              {collapsed ? null : <div className="px-3 pt-1.5 pb-1.5 text-eyebrow text-muted-fg">{group}</div>}
               <div className="space-y-0.5">
                 {items.map((item) => {
                   const active =
@@ -172,7 +294,7 @@ function SidebarContent({
                           active && (showTodaySummary ? "text-info" : "text-gold"),
                         )}
                       />
-                      <span className="truncate">{item.label}</span>
+                      {collapsed ? <span className="sr-only">{item.label}</span> : <span className="truncate">{item.label}</span>}
                     </Link>
                   );
                 })}
@@ -195,10 +317,12 @@ function SidebarContent({
             <span className="text-text2">Orders</span>
             <span className="font-semibold text-text tabular-nums">{todayOrders}</span>
           </div>
+          {["manager", "admin", "superadmin"].includes(String(user?.role || "").toLowerCase()) ? (
           <div className="flex justify-between text-[12px]">
             <span className="text-text2">Profit</span>
             <span className="font-semibold text-ok tabular-nums">{KES(todayProfit)}</span>
           </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -210,7 +334,10 @@ function SidebarContent({
         <div className="text-eyebrow text-gold mb-2.5 mt-0.5">{role}</div>
         <button
           type="button"
-          onClick={() => logout()}
+          onClick={() => {
+            qc.clear();
+            logout();
+          }}
           className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-text hover:bg-hover hover:border-err/40 hover:text-err transition-ui min-h-[44px]"
         >
           <LogOut className="h-3.5 w-3.5" /> Sign Out
@@ -220,12 +347,12 @@ function SidebarContent({
   );
 }
 
-function HwDot({ label }: { label: string }) {
+function HwDot({ label, state, ready = false }: { label: string; state: string; ready?: boolean }) {
   return (
     <span className="inline-flex items-center gap-1.5">
-      <Circle className="h-2 w-2 fill-ok text-ok" />
+      <Circle className={cn("h-2 w-2", ready ? "fill-ok text-ok" : "fill-text2 text-text2")} />
       <span>
-        {label}: <span className="text-ok">Connected</span>
+        {label}: <span className={ready ? "text-ok" : "text-text"}>{state}</span>
       </span>
     </span>
   );
@@ -463,6 +590,66 @@ function GlobalSearch({ wide = false }: { wide?: boolean }) {
   );
 }
 
+function TillUpdateNotice() {
+  const updateQ = useQuery({
+    queryKey: ["update-status"],
+    queryFn: () => GET<{
+      state?: string;
+      message?: string;
+      installed_version?: string;
+      available_version?: string;
+      action?: string;
+      download_url?: string;
+      till_download?: {
+        state?: string;
+        percent?: number | null;
+        message?: string;
+        version?: string;
+      };
+    }>("/updates/status"),
+    staleTime: 3_000,
+    refetchInterval: 3_000,
+    retry: 0,
+  });
+  const data = updateQ.data;
+  const download = data?.till_download;
+  const downloadState = download?.state || "idle";
+  const active = ["downloading", "verifying", "failed", "complete", "installing"].includes(downloadState);
+  const available = data?.state === "available" && !active;
+  const state = active ? downloadState : available ? "available" : "idle";
+  const version = download?.version || data?.available_version || "";
+  const view = updateSessionCopy(state, version, download?.percent, download?.message || "");
+  if (!view.visible) return null;
+  return (
+    <div
+      role="status"
+      className="border-b border-gold/50 bg-gold/10 px-4 py-2.5"
+    >
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm font-semibold text-text">{view.title}</p>
+        {view.bar === "percent" && view.percent != null ? (
+          <span className="font-mono text-xs font-semibold text-text">{view.percent}%</span>
+        ) : null}
+      </div>
+      <p className="mt-0.5 text-xs text-text2">{view.detail}</p>
+      {view.bar !== "hidden" ? (
+        <div
+          className="mt-2 h-2 overflow-hidden rounded-full bg-panel"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={view.bar === "percent" ? view.percent ?? 0 : undefined}
+        >
+          <div
+            className={view.bar === "busy" ? "h-full w-1/3 animate-pulse bg-gold" : "h-full bg-gold"}
+            style={view.bar === "percent" ? { width: `${view.percent ?? 0}%` } : undefined}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function AppShell({
   title,
   children,
@@ -479,16 +666,61 @@ export function AppShell({
   const qc = useQueryClient();
   const { user } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebar, setSidebar] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("mbt-sidebar") || "{}");
+      const width = Number(saved.width);
+      return {
+        collapsed: Boolean(saved.collapsed),
+        width: Number.isFinite(width) ? Math.min(420, Math.max(180, width)) : 240,
+      };
+    } catch {
+      return { collapsed: false, width: 240 };
+    }
+  });
+  function saveSidebar(next: { collapsed: boolean; width: number }) {
+    setSidebar(next);
+    localStorage.setItem("mbt-sidebar", JSON.stringify(next));
+  }
   const isPos = density === "pos";
+  const roleKey = String(user?.role || "").toLowerCase();
 
+  useEffect(() => {
+    if (!user) return;
+    const path = location.pathname;
+    const inventoryPage = path === "/inventory" || path === "/issues";
+    const blocked = (inventoryPage || path === "/restock") && !pageAllowed(user, path);
+    if (!blocked) return;
+    if (roleKey === "cashier") {
+      toast.message("Inventory is not on this cashier account.");
+      navigate({ to: "/pos" });
+      return;
+    }
+    if (roleKey === "viewer" && inventoryPage) {
+      toast.message("Inventory is not on this account.");
+      navigate({ to: "/" });
+    }
+  }, [location.pathname, navigate, roleKey, user]);
+
+  const scrollQ = useQuery({
+    queryKey: ["account-scroll"],
+    queryFn: () => GET<{ wheel_scroll_interval?: number }>("/account/scroll"),
+    enabled: Boolean(user),
+    staleTime: 30_000,
+  });
+  useEffect(() => {
+    return installWheelScroll(scrollInterval(scrollQ.data?.wheel_scroll_interval));
+  }, [scrollQ.data?.wheel_scroll_interval]);
   const versionQ = useQuery({
     queryKey: ["app-version"],
     queryFn: () => GET<{ version?: string; build?: string; exe?: string }>("/version"),
     staleTime: 60_000 * 10,
   });
+  const canNotify = ["manager", "admin", "superadmin"].includes(roleKey);
   const notifQ = useQuery({
     queryKey: ["notifications-badge"],
     queryFn: () => GET<{ unread?: number }>("/notifications", { limit: "1" }),
+    enabled: canNotify,
     refetchInterval: 45_000,
   });
   const todayQ = useQuery({
@@ -502,16 +734,24 @@ export function AppShell({
         total?: number;
         count?: number;
         revenue?: number;
+        summary?: { total_revenue?: number; total_sales?: number; total_transactions?: number; profit?: number };
       }>("/reports/summary", { start: d, end: d });
     },
     enabled: isPos,
     refetchInterval: 60_000,
     retry: 0,
   });
+  const pendingQ = useQuery({
+    queryKey: ["pending-requests"],
+    queryFn: () => GET<{ pending?: number }>("/requests-centre/pending-count"),
+    enabled: canNotify,
+    refetchInterval: 30_000,
+  });
+  const pendingReviews = Number(pendingQ.data?.pending || 0);
   const unread = Number(notifQ.data?.unread || 0);
-  const ver = versionQ.data?.version || "2.3.92";
-  const build = versionQ.data?.build || "PROD-2026-07-19-v2.3.92";
-  const exe = versionQ.data?.exe || "MBT_POS.exe";
+  const ver = versionQ.isLoading ? "…" : versionQ.data?.version || "unavailable";
+  const build = versionQ.data?.build || "";
+  const exe = versionQ.data?.exe || "";
   const displayName = user?.full_name || user?.username || "Staff";
   const initials = displayName
     .split(/\s+/)
@@ -519,11 +759,15 @@ export function AppShell({
     .slice(0, 2)
     .map((w) => w[0]?.toUpperCase() || "")
     .join("") || "MB";
+  const todaySummary = todayQ.data?.summary;
   const todaySales = Number(
-    todayQ.data?.sales_total ?? todayQ.data?.total ?? todayQ.data?.revenue ?? 0,
+    todayQ.data?.sales_total ?? todayQ.data?.total ?? todayQ.data?.revenue
+      ?? todaySummary?.total_revenue ?? todaySummary?.total_sales ?? 0,
   );
-  const todayOrders = Number(todayQ.data?.orders ?? todayQ.data?.count ?? 0);
-  const todayProfit = Number(todayQ.data?.profit ?? 0);
+  const todayOrders = Number(
+    todayQ.data?.orders ?? todayQ.data?.count ?? todaySummary?.total_transactions ?? 0,
+  );
+  const todayProfit = Number(todayQ.data?.profit ?? todaySummary?.profit ?? 0);
 
   useDocumentTitle(pageTitle(LIVE_PRODUCT, title));
 
@@ -570,11 +814,48 @@ export function AppShell({
   }, [location.pathname]);
 
   return (
-    <div className="min-h-screen flex flex-col bg-app text-text">
+    <div className={cn("flex flex-col bg-app text-text", isPos ? "h-dvh overflow-hidden" : "min-h-screen")}>
       <div className="flex flex-1 min-h-0">
         {/* Desktop Sidebar */}
-        <aside className="hidden lg:flex w-[240px] shrink-0 flex-col bg-sidebar border-r border-border">
+        <aside
+          className="hidden lg:flex relative shrink-0 flex-col bg-sidebar border-r border-border"
+          style={{ width: sidebar.collapsed ? 72 : sidebar.width }}
+        >
+          <button
+            type="button"
+            aria-label={sidebar.collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="absolute right-2 top-2 z-10 inline-flex h-8 w-8 items-center justify-center rounded-lg text-text2 hover:bg-hover"
+            onClick={() => saveSidebar({ ...sidebar, collapsed: !sidebar.collapsed })}
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+          {!sidebar.collapsed ? (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize sidebar"
+              className="absolute right-0 top-0 z-10 h-full w-1.5 cursor-col-resize"
+              onMouseDown={(event) => {
+                event.preventDefault();
+                const startX = event.clientX;
+                const startW = sidebar.width;
+                const move = (ev: MouseEvent) => {
+                  const width = Math.min(420, Math.max(180, startW + ev.clientX - startX));
+                  setSidebar((cur) => ({ ...cur, width }));
+                };
+                const up = (ev: MouseEvent) => {
+                  const width = Math.min(420, Math.max(180, startW + ev.clientX - startX));
+                  saveSidebar({ collapsed: false, width });
+                  window.removeEventListener("mousemove", move);
+                  window.removeEventListener("mouseup", up);
+                };
+                window.addEventListener("mousemove", move);
+                window.addEventListener("mouseup", up);
+              }}
+            />
+          ) : null}
           <SidebarContent
+            collapsed={sidebar.collapsed}
             showTodaySummary={isPos}
             todaySales={todaySales}
             todayOrders={todayOrders}
@@ -638,6 +919,7 @@ export function AppShell({
                   </span>
                 </div>
               ) : null}
+              {canNotify ? (
               <Link
                 to="/notifications"
                 className="relative inline-flex items-center justify-center h-11 w-11 sm:h-9 sm:w-9 rounded-lg border border-border bg-card text-text hover:bg-hover transition-ui"
@@ -650,6 +932,8 @@ export function AppShell({
                   </span>
                 ) : null}
               </Link>
+              ) : null}
+              <DashboardRefreshControl />
               <button
                 type="button"
                 onClick={refresh}
@@ -664,30 +948,47 @@ export function AppShell({
               </div>
             </div>
           </header>
+          <TillUpdateNotice />
 
           <main
             className={cn(
-              "flex-1 min-h-0 overflow-y-auto scrollbar-thin overflow-x-hidden",
-              isPos ? "pb-[52px] lg:pb-9" : "pb-[76px] lg:pb-0",
+              "flex-1 min-h-0 overflow-x-hidden",
+              isPos
+                ? "overflow-hidden pb-[76px] lg:pb-0"
+                : "overflow-y-auto scrollbar-thin pb-[76px] lg:pb-0",
             )}
           >
             <div
               key={location.pathname}
               className={cn(
                 "page-enter",
-                isPos ? "p-2.5 sm:p-3 max-w-none" : "p-3 sm:p-6 max-w-[1400px]",
+                isPos ? "flex h-full min-h-0 flex-col p-2 sm:p-2.5 max-w-none" : "p-3 sm:p-6 max-w-[1400px]",
               )}
             >
-              {children}
+              {canNotify && pendingReviews > 0 ? (
+                <Link
+                  to="/requests"
+                  className="mb-3 block rounded-xl border border-gold/40 bg-gold/10 px-4 py-3 text-sm font-semibold text-text"
+                >
+                  {pendingReviews} request{pendingReviews === 1 ? "" : "s"} waiting. Open Request Centre.
+                </Link>
+              ) : null}
+              <div className={isPos ? "min-h-0 flex-1" : undefined}>
+                {pageAllowed(user, location.pathname) ? children : (
+                  <div className="rounded-xl border border-border bg-card p-6 text-sm text-text">
+                    You cannot open this page. It is not in this account&apos;s tabs.
+                  </div>
+                )}
+              </div>
             </div>
           </main>
 
           {isPos ? (
             <footer className="hidden lg:flex min-h-9 shrink-0 items-center justify-between gap-3 px-4 py-1.5 border-t border-border bg-panel/80 text-[11px] text-text2">
               <div className="flex items-center gap-4">
-                <HwDot label="Barcode Scanner" />
-                <HwDot label="Receipt Printer" />
-                <HwDot label="Cash Drawer" />
+                <HwDot label="Barcode scanner" state="Search box" ready />
+                <HwDot label="Receipt printer" state="Main till" />
+                <HwDot label="Cash drawer" state="Main till" />
               </div>
               <span className="font-mono truncate">
                 Last Sync: just now · v{ver}
@@ -707,7 +1008,22 @@ export function AppShell({
       {/* Mobile bottom navigation */}
       <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-border bg-panel/95 backdrop-blur-md safe-bottom shadow-[0_-8px_24px_-12px_rgba(0,0,0,0.4)]">
         <div className="grid grid-cols-5">
-          {MOBILE_NAV.map((item) => {
+          {(roleKey === "viewer"
+            ? [
+                { to: "/", label: "Home", icon: LayoutDashboard },
+                { to: "/receipts", label: "Receipts", icon: Receipt },
+                { to: "/inventory", label: "Stock", icon: Package },
+                { to: "/reports", label: "Reports", icon: BarChart3 },
+              ]
+            : roleKey === "cashier"
+              ? [
+                  { to: "/", label: "Home", icon: LayoutDashboard },
+                  { to: "/pos", label: "POS", icon: ShoppingCart },
+                  { to: "/inventory", label: "Stock", icon: Package },
+                  { to: "/notes", label: "Notes", icon: NotebookPen },
+                ]
+              : MOBILE_NAV
+          ).filter((item) => pageAllowed(user, item.to)).map((item) => {
             const active =
               item.to === "/"
                 ? location.pathname === "/"

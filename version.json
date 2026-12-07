@@ -1,8 +1,8 @@
 {
-    "version": "3.0.74",
-    "build": "RC-2026-08-27-v3.0.74",
-    "released": "2026-08-27",
-    "release_notes": "MBT POS v3.0.74 Stability Follow-up: preserves legitimate rapid taps across different product controls while still blocking a faulty touchscreen repeatedly firing the same control, replays deferred expiry notices once a sale becomes idle, and never silently auto-answers repeated confirmation dialogs. Stock adjustment now locks before confirmation/PIN, handles an empty refreshed catalog correctly, refreshes stale web quantities in-place instead of 409-looping, and hides the web Stock action from non-Super-Admins. Tamper alerts are emitted once, and installer certification now fails immediately and accurately when Windows UAC is cancelled.",
-    "checksum_sha256": "4130d4761acc0e72ec74aa39004c326fc4492706103365ed2986a139dfee8383",
-    "download_url": "https://github.com/MugoJnr/mbt-pos/releases/download/v3.0.74/MBT_POS_Setup.exe"
+    "version": "3.1.93",
+    "build": "RC-2026-11-25-v3.1.93",
+    "released": "2026-11-25",
+    "release_notes": "Inventory can be filtered by category, stock status, and search on the till and the web dashboard. The web inventory page has the same stock actions as the till, and a cashier without inventory access opens the sales screen.",
+    "checksum_sha256": "57e1dcad26a2ff4f04c62a32f0deef5feb5cca93a0351f8347f1f9012c4f87e9",
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.93/MBT_POS_Setup.exe"
 }

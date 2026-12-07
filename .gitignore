@@ -51,6 +51,8 @@ config/vendor_ai.bin
 .jwt_secret
 crypto.secret
 .activation_hmac_secret
+.audit_chain_key
+*.audit_anchor
 Safety-Backup/cloud_config.json
 _build_secret.txt
 

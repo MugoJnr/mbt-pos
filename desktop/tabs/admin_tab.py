@@ -11,6 +11,7 @@ from desktop.utils.widgets import (Card, H2, Caption, PrimaryBtn, SecondaryBtn,
 from desktop.utils.security import (
     ALL_DESKTOP_TABS, default_tab_permissions, can_assign_role,
     is_superadmin_role, is_shop_admin_role, role_display_name,
+    require_permission,
 )
 from desktop.utils.option_lists import USER_ROLES, USER_ROLE_LABELS
 from desktop.utils.select_controls import Select
@@ -94,6 +95,8 @@ class AdminTab(QWidget):
         rw=QWidget(); rw.setMinimumWidth(280); rw.setMaximumWidth(340)
         rl=QVBoxLayout(rw); rl.setContentsMargins(12,0,0,0); rl.setSpacing(12)
         rl.addWidget(H2('Permissions'))
+        self._cap_btn=SecondaryBtn('Capabilities', 40); self._cap_btn.setEnabled(False); self._cap_btn.clicked.connect(self._capabilities)
+        rl.addWidget(self._cap_btn)
         pc=Card(); pl=pc.layout_v()
         self._perms_card = pc
         self._sel_lbl=Caption('Select a user')
@@ -168,11 +171,44 @@ class AdminTab(QWidget):
         lay.addWidget(H2('Audit Log'))
         self._audit=make_table(['Time','User','Action','Module','Detail'], stretch_col=4, row_height=32)
         self._audit.setMaximumHeight(160)
+        self._audit.cellDoubleClicked.connect(self._open_audit)
         lay.addWidget(wrap_table_card(self._audit))
         # Clearance so Copilot FAB never covers Deactivate / audit footer
         lay.addSpacing(72)
 
-    def on_show(self): self.refresh()
+    def on_show(self):
+        self.refresh()
+        if not hasattr(self, '_poll'):
+            self._poll = QTimer(self)
+            self._poll.timeout.connect(self._quiet_refresh)
+        self._poll.start(4000)
+
+    def hideEvent(self, event):
+        if hasattr(self, '_poll'):
+            self._poll.stop()
+        super().hideEvent(event)
+
+    def _quiet_refresh(self):
+        """Pick up account changes made on the other screen without a manual Refresh."""
+        if not self.isVisible() or not hasattr(self, '_tbl'):
+            return
+        if self._uid and hasattr(self, '_role_cb'):
+            current = next((u for u in self.users if u.get('id') == self._uid), None)
+            chosen = self._role_cb.current_value()
+            if current and chosen and str(chosen) != str(current.get('role') or ''):
+                return
+        fresh = self.api.get_users() or []
+        def signature(rows):
+            return [
+                (u.get('id'), u.get('username'), u.get('role'), u.get('is_active'), u.get('full_name'))
+                for u in rows
+            ]
+        if signature(fresh) == signature(self.users):
+            return
+        self.users = fresh
+        self._populate(self.users)
+        self._load_audit()
+
     def refresh(self):
         if self.user.get('user',{}).get('role','') not in ('admin', 'superadmin'): return
         self.users=self.api.get_users() or []; self._populate(self.users); self._load_audit()
@@ -193,19 +229,13 @@ class AdminTab(QWidget):
             self._tbl.setItem(i,2,role_it)
             self._tbl.setItem(i,3,tbl_center('Active' if active else 'Inactive', C['ok'] if active else C['err']))
             self._tbl.setItem(i,4,tbl_item(_fmt_last_login(u.get('last_login'))))
-        # Size table to fill the card when staffed; only hug when truly sparse
-        try:
-            n = max(1, self._tbl.rowCount())
-            if n < 3:
-                hdr = self._tbl.horizontalHeader().height() if self._tbl.horizontalHeader() else 28
-                h = hdr + n * 44 + 8
-                self._tbl.setFixedHeight(min(420, max(96, h)))
-            else:
-                self._tbl.setMinimumHeight(200)
-                self._tbl.setMaximumHeight(16777215)
-                self._tbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        except Exception:
-            pass
+        # A short fixed height left one or two accounts inside a stretched empty
+        # card, so the list looked blank until a later refresh unlocked it.
+        self._tbl.setMinimumHeight(160)
+        self._tbl.setMaximumHeight(16777215)
+        self._tbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._tbl.resizeRowsToContents()
+        self._tbl.viewport().update()
         sparse = len(users) < 3
         if hasattr(self, '_users_sparse'):
             if sparse and users:
@@ -219,8 +249,21 @@ class AdminTab(QWidget):
                 self._users_sparse.show()
             else:
                 self._users_sparse.hide()
-        # Auto-select first row when none chosen so permissions panel isn't blank
-        if users and not self._uid and self._tbl.rowCount() > 0:
+        # Keep the open account selected so Deactivate/Activate matches the new status.
+        kept = False
+        if self._uid and self._tbl.rowCount() > 0:
+            for row in range(self._tbl.rowCount()):
+                item = self._tbl.item(row, 0)
+                name = item.text() if item else ''
+                if any(u.get('id') == self._uid and u.get('username') == name for u in users):
+                    self._tbl.selectRow(row)
+                    try:
+                        self._on_sel(self._tbl.currentIndex())
+                    except Exception:
+                        pass
+                    kept = True
+                    break
+        if users and not kept and not self._uid and self._tbl.rowCount() > 0:
             self._tbl.selectRow(0)
             try:
                 self._on_sel(self._tbl.currentIndex())
@@ -229,6 +272,8 @@ class AdminTab(QWidget):
         # Keep Save Permissions disabled until a row is chosen
         elif not self._uid and hasattr(self, '_save_btn'):
             self._save_btn.setEnabled(False)
+            if hasattr(self, '_cap_btn'):
+                self._cap_btn.setEnabled(False)
             self._sel_lbl.setText('Select a user')
             self._role_cb.setEnabled(False)
             for cb in self._chks.values():
@@ -249,7 +294,7 @@ class AdminTab(QWidget):
                 cb.setEnabled(is_superadmin_role(sel_role))
             else:
                 cb.setEnabled(True)
-        for b in (self._save_btn,self._pw_btn,self._tog_btn): b.setEnabled(True)
+        for b in (self._save_btn,self._cap_btn,self._pw_btn,self._tog_btn): b.setEnabled(True)
         self._tog_btn.setText('Deactivate' if u.get('is_active',1) else 'Activate')
         self._set_perms_dimmed(False)
         if hasattr(self, '_perms_hint'):
@@ -303,6 +348,37 @@ class AdminTab(QWidget):
         res=self.api.update_user(self._uid,{'role':new_role,'tab_permissions':perms})
         if res and res.get('success'):
             QMessageBox.information(self,'Saved','Permissions updated.'); self.refresh()
+            return
+        QMessageBox.warning(
+            self, 'Not Allowed',
+            (res or {}).get('error') or 'The permissions were not saved.')
+
+    def _capabilities(self):
+        if not self._uid:
+            return
+        user = next((item for item in self.users if item.get('id') == self._uid), None)
+        if not user:
+            return
+        actor = (self.user.get('user') or self.user or {})
+        if int(user.get('id') or 0) == int(actor.get('id') or 0):
+            QMessageBox.warning(self, 'Capabilities', 'You cannot change your own permissions.')
+            return
+        if is_superadmin_role(user.get('role')):
+            QMessageBox.information(
+                self, 'Capabilities',
+                'Super Admin keeps full management access. Change the role if this person should have less.',
+            )
+            return
+        dlg = _CapabilityDialog(self, user)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        res = self.api.update_user(self._uid, dlg.payload())
+        if res and res.get('success'):
+            QMessageBox.information(self, 'Saved', 'Capabilities updated. They apply on the next action.')
+            self.refresh()
+            return
+        QMessageBox.warning(self, 'Capabilities', (res or {}).get('error') or 'The permissions were not saved.')
+
     def _reset_pw(self):
         if not self._uid: return
         pw,ok=QInputDialog.getText(self,'Reset Password','New password:',QLineEdit.Password)
@@ -311,9 +387,22 @@ class AdminTab(QWidget):
             if res and res.get('success'): QMessageBox.information(self,'Done','Password reset.')
     def _toggle(self):
         if not self._uid: return
+        if not require_permission(self.user, 'users.delete', self):
+            return
         u=next((x for x in self.users if x['id']==self._uid),None)
         if not u: return
-        self.api.update_user(self._uid,{'is_active':0 if u.get('is_active',1) else 1}); self.refresh()
+        actor = (self.user.get('user') or self.user or {})
+        if int(u.get('id') or 0) == int(actor.get('id') or 0):
+            QMessageBox.warning(self, 'Not Allowed', 'You cannot deactivate your own account.')
+            return
+        turning_off = bool(u.get('is_active', 1))
+        res = self.api.update_user(self._uid, {'is_active': 0 if turning_off else 1})
+        if res and res.get('success'):
+            self.refresh()
+            return
+        QMessageBox.warning(
+            self, 'Not Allowed',
+            (res or {}).get('error') or 'This account was not changed.')
     def _add(self):
         dlg=_NewUserDlg(self)
         if dlg.exec_()==QDialog.Accepted:
@@ -325,13 +414,133 @@ class AdminTab(QWidget):
                 QMessageBox.critical(self, 'Error', err)
     def _load_audit(self):
         try:
+            if not self.api.can_view_audit():
+                self._audit.setRowCount(0)
+                return
             logs=self.api.get_audit_log() or []; self._audit.setRowCount(0)
             for i,l in enumerate(logs[:50]):
                 self._audit.insertRow(i)
-                for j,v in enumerate([(l.get('created_at') or '')[:19],l.get('username',''),
-                        l.get('action',''),l.get('module',''),l.get('details','')]):
-                    self._audit.setItem(i,j,tbl_item(str(v)))
-        except Exception: pass
+                values = [(l.get('created_at') or '')[:19], l.get('username',''),
+                          l.get('action',''), l.get('module',''), l.get('details','')]
+                for j, v in enumerate(values):
+                    cell = tbl_item(str(v))
+                    if j == 0:
+                        cell.setData(Qt.UserRole, dict(l))
+                    self._audit.setItem(i, j, cell)
+        except Exception:
+            pass
+
+    def _open_audit(self, row, _col):
+        item = self._audit.item(row, 0)
+        payload = item.data(Qt.UserRole) if item is not None else None
+        if not payload:
+            return
+        from backend.audit_detail import describe_event
+        event = describe_event(payload)
+        changes = event['changes'] or [{'field': '—', 'before': 'Not recorded', 'after': 'Not recorded'}]
+        text = "\n".join([
+            f"Event {event['id']}: {event['action']}",
+            f"User: {event['username']}",
+            f"Recorded: {event['recorded_at']}",
+            event['details'],
+            "",
+            "Before and after",
+            *[f"{c['field']}: {c['before']} -> {c['after']}" for c in changes],
+        ])
+        QMessageBox.information(self, 'Audit event', text)
+
+class _CapabilityDialog(QDialog):
+    def __init__(self, parent, user):
+        super().__init__(parent)
+        from desktop.utils.security import permission_catalogue, role_actions, _parse_actions
+        self.setWindowTitle('Capabilities')
+        self.resize(720, 640)
+        self.setMinimumSize(560, 480)
+        from desktop.utils.theme import apply_themed_dialog
+        apply_themed_dialog(self)
+        self._role = user.get('role') or 'cashier'
+        self._defaults = role_actions(self._role)
+        grants = _parse_actions(user.get('permission_grants'))
+        denials = _parse_actions(user.get('permission_denials'))
+        self._boxes = {}
+        lay = QVBoxLayout(self)
+        title = QLabel(f"{user.get('full_name') or user.get('username')} · {role_display_name(self._role)}")
+        title.setStyleSheet('font-size:16px; font-weight:800;')
+        title.setWordWrap(True)
+        lay.addWidget(title)
+        note = QLabel(
+            'A ticked box is allowed. Unticking a role default removes it. '
+            'Ticking something outside the role adds only that capability. '
+            'Locked items stay with the role. An administrator cannot give those away, '
+            'change their own access, or edit another administrator.'
+        )
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        search = QLineEdit()
+        search.setPlaceholderText('Search capabilities')
+        lay.addWidget(search)
+        host = QWidget()
+        form = QVBoxLayout(host)
+        form.setContentsMargins(0, 0, 0, 0)
+        for group in permission_catalogue():
+            heading = QLabel(group['group'].upper())
+            heading.setStyleSheet('font-size:11px; font-weight:800;')
+            form.addWidget(heading)
+            for item in group['items']:
+                key = item['key']
+                allowed = key in (self._defaults - denials) or (key in grants and item['grantable'])
+                box = QCheckBox(item['label'])
+                box.setChecked(allowed)
+                if not item['grantable'] and key not in self._defaults:
+                    box.setEnabled(False)
+                    box.setToolTip('This stays with the role. It cannot be added from here.')
+                self._boxes[key] = (box, heading)
+                form.addWidget(box)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(host)
+        lay.addWidget(scroll, 1)
+        search.textChanged.connect(self._filter)
+        row = QHBoxLayout()
+        cancel = QPushButton('Cancel')
+        cancel.clicked.connect(self.reject)
+        save = QPushButton('Save capabilities')
+        save.clicked.connect(self._save)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        row.addWidget(save)
+        lay.addLayout(row)
+
+    def _filter(self, text):
+        needle = (text or '').strip().lower()
+        for key, (box, heading) in self._boxes.items():
+            show = not needle or needle in box.text().lower() or needle in key
+            box.setVisible(show)
+        for group_boxes in {id(heading): heading for _key, (_box, heading) in self._boxes.items()}.values():
+            group_boxes.setVisible(True)
+
+    def _save(self):
+        grants, denials = [], []
+        for key, (box, _heading) in self._boxes.items():
+            if not box.isEnabled() and key not in self._defaults:
+                continue
+            if box.isChecked() and key not in self._defaults:
+                grants.append(key)
+            if not box.isChecked() and key in self._defaults:
+                denials.append(key)
+        if denials:
+            answer = QMessageBox.question(
+                self, 'Remove capabilities',
+                'This removes access the role normally has. Save anyway?',
+            )
+            if answer != QMessageBox.Yes:
+                return
+        self._payload = {'permission_grants': grants, 'permission_denials': denials}
+        self.accept()
+
+    def payload(self):
+        return getattr(self, '_payload', {'permission_grants': [], 'permission_denials': []})
+
 
 class _NewUserDlg(QDialog):
     def __init__(self, parent):

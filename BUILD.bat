@@ -173,16 +173,35 @@ echo.
 :: ════════════════════════════════════════════════════════════════
 echo  [2b/5] Bundling cloudflared tunnel client...
 if not exist "tools" mkdir "tools"
-if not exist "tools\cloudflared.exe" (
-    echo        Downloading cloudflared-windows-amd64.exe...
+:: Pinned release + SHA-256 (MBT-020). Keep in step with backend\cloudflared_pin.py.
+set "CF_VERSION=2026.11.2"
+set "CF_SHA256=555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113"
+if exist "tools\cloudflared.exe" (
     powershell -NoProfile -NonInteractive -Command ^
-      "Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile 'tools\cloudflared.exe'"
-    if not exist "tools\cloudflared.exe" (
+      "if ((Get-FileHash -Algorithm SHA256 'tools\cloudflared.exe').Hash.ToLower() -ne '%CF_SHA256%') { exit 1 }"
+    if errorlevel 1 (
+        echo        tools\cloudflared.exe is not the pinned %CF_VERSION% build - replacing it.
+        del /f /q "tools\cloudflared.exe"
+    )
+)
+if not exist "tools\cloudflared.exe" (
+    echo        Downloading cloudflared %CF_VERSION% windows-amd64...
+    powershell -NoProfile -NonInteractive -Command ^
+      "Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/download/%CF_VERSION%/cloudflared-windows-amd64.exe' -OutFile 'tools\cloudflared.exe.part'"
+    if not exist "tools\cloudflared.exe.part" (
         echo  [ERROR] cloudflared download failed. Check internet.
         pause & exit /b 1
     )
+    powershell -NoProfile -NonInteractive -Command ^
+      "if ((Get-FileHash -Algorithm SHA256 'tools\cloudflared.exe.part').Hash.ToLower() -ne '%CF_SHA256%') { exit 1 }; $s = Get-AuthenticodeSignature 'tools\cloudflared.exe.part'; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike '*Cloudflare*') { exit 2 }"
+    if errorlevel 1 (
+        del /f /q "tools\cloudflared.exe.part"
+        echo  [ERROR] cloudflared checksum or signature did not match. Not bundling it.
+        pause & exit /b 1
+    )
+    move /y "tools\cloudflared.exe.part" "tools\cloudflared.exe" >nul
 )
-echo  [OK] tools\cloudflared.exe ready.
+echo  [OK] tools\cloudflared.exe ready ^(%CF_VERSION%, verified^).
 echo.
 
 :: ════════════════════════════════════════════════════════════════

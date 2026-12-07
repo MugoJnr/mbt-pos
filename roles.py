@@ -9,7 +9,7 @@ ROLE_ADMIN = 'admin'
 ROLE_SUPERADMIN = 'superadmin'
 
 ALL_DESKTOP_TABS = [
-    'dashboard', 'sales', 'inventory', 'consumption', 'debt', 'accounting',
+    'dashboard', 'sales', 'receipts', 'inventory', 'consumption', 'debt', 'accounting',
     'reports', 'notes', 'settings', 'admin', 'license', 'diagnostics', 'security',
     'ai_ops',
 ]
@@ -17,15 +17,17 @@ ALL_DESKTOP_TABS = [
 TAB_PERMISSIONS_BY_ROLE = {
     ROLE_SUPERADMIN: list(ALL_DESKTOP_TABS),
     ROLE_ADMIN: [
-        'dashboard', 'sales', 'inventory', 'consumption', 'debt', 'accounting',
+        'dashboard', 'sales', 'receipts', 'inventory', 'consumption', 'debt', 'accounting',
         'reports', 'notes', 'settings', 'admin', 'diagnostics', 'ai_ops',
     ],
     ROLE_MANAGER: [
-        'dashboard', 'sales', 'inventory', 'consumption', 'debt', 'accounting',
+        'dashboard', 'sales', 'receipts', 'inventory', 'consumption', 'debt', 'accounting',
         'reports', 'notes', 'settings', 'ai_ops',
     ],
-    ROLE_CASHIER: ['dashboard', 'sales'],
-    ROLE_VIEWER: ['dashboard', 'reports', 'accounting'],
+    ROLE_CASHIER: ['dashboard', 'sales', 'receipts', 'consumption'],
+    ROLE_VIEWER: [
+        'dashboard', 'receipts', 'inventory', 'consumption', 'debt', 'accounting', 'reports',
+    ],
 }
 
 ROLE_DISPLAY = {
@@ -38,10 +40,8 @@ ROLE_DISPLAY = {
 
 
 def default_tab_permissions(role: str) -> list:
-    return list(TAB_PERMISSIONS_BY_ROLE.get(
-        (role or '').strip().lower(),
-        TAB_PERMISSIONS_BY_ROLE[ROLE_CASHIER],
-    ))
+    """Unknown roles get no tabs. They must not inherit the cashier menu."""
+    return list(TAB_PERMISSIONS_BY_ROLE.get((role or '').strip().lower(), []))
 
 
 def is_superadmin_role(role: str) -> bool:
@@ -71,6 +71,27 @@ def sanitize_tab_permissions(role: str, perms) -> list:
     # ai_ops is manager+ only — strip for cashier/viewer even if somehow granted
     if role in (ROLE_CASHIER, ROLE_VIEWER):
         out = [p for p in out if p != 'ai_ops']
+    return out
+
+
+def visible_tabs(role: str, stored) -> list:
+    """Tabs this account may see. Super Admin keeps the full shop menu.
+
+    Every other role sees only the tabs saved on the account. A role name
+    does not add tabs that were not granted, and an unknown role sees none.
+    """
+    role = (role or '').strip().lower()
+    if role == ROLE_SUPERADMIN:
+        return list(ALL_DESKTOP_TABS)
+    if role not in TAB_PERMISSIONS_BY_ROLE:
+        return []
+    if not isinstance(stored, (list, tuple)):
+        stored = []
+    allowed = set(ALL_DESKTOP_TABS)
+    out = []
+    for tab in sanitize_tab_permissions(role, stored):
+        if tab in allowed and tab not in out:
+            out.append(tab)
     return out
 
 
