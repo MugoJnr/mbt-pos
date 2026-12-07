@@ -2488,6 +2488,32 @@ class APIClient:
         finally:
             db.close()
 
+    def product_price_snapshot(self) -> dict:
+        """Name, selling price and active flag for every product, by id.
+
+        One narrow read, so the sales screen can notice a price edit made on
+        the web dashboard without reloading the whole catalog.
+        """
+        db = _db(ensure_schema=False)
+        try:
+            rows = db.execute(
+                "SELECT id, name, price, is_active FROM products"
+            ).fetchall()
+            out = {}
+            for row in rows:
+                try:
+                    price = round(float(row["price"] or 0), 4)
+                except (TypeError, ValueError):
+                    price = 0.0
+                out[int(row["id"])] = {
+                    "name": row["name"] or "",
+                    "price": price,
+                    "active": 1 if row["is_active"] else 0,
+                }
+            return out
+        finally:
+            db.close()
+
     def create_product(self, data: dict) -> dict:
         from desktop.utils.security import client_actor, has_permission
         role = (self._role or '').lower()

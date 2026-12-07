@@ -221,9 +221,14 @@ function POS() {
   const saleDateRef = useRef<HTMLInputElement>(null);
   const saleTokenRef = useRef("");
 
+  // The till screen keeps this page open all day. A price edited elsewhere
+  // must show here without a manual reload.
   const productsQ = useQuery({
     queryKey: ["products"],
     queryFn: () => GET<Product[]>("/products"),
+    staleTime: 0,
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: true,
   });
   const settingsQ = useQuery({
     queryKey: ["settings"],
