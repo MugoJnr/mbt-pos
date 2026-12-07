@@ -85,6 +85,12 @@ function SettingsPage() {
         }
       />
 
+      {settingsQ.data && "error" in settingsQ.data && settingsQ.data.error ? (
+        <p className="rounded-xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground" role="status">
+          Till settings are not available from the portal ({String(settingsQ.data.error)}). Appearance and the Live Shop link on this page still work in this browser.
+        </p>
+      ) : null}
+
       <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
         <div className="space-y-4">
         <Card>

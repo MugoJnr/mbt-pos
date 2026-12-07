@@ -55,6 +55,9 @@ function AuditLogsPage() {
     refetchInterval: 60_000,
   });
 
+  const shopAuditError = !Array.isArray(logsQ.data) && logsQ.data && typeof logsQ.data === "object" && "error" in logsQ.data
+    ? String((logsQ.data as { error?: string }).error || "Shop audit is unavailable")
+    : "";
   const posLogs = Array.isArray(logsQ.data) ? logsQ.data : [];
   const cloudAudit = (cloudQ.data?.audit_logs || []).map((r: any) => ({
     id: `cloud-${r.id}`,
@@ -114,7 +117,7 @@ function AuditLogsPage() {
       />
 
       <div className="mb-4 grid gap-4 sm:grid-cols-3">
-        <Card><CardContent className="p-4"><div className="text-xs uppercase text-muted-foreground">POS events</div><div className="mt-1 font-display text-2xl font-semibold">{posLogs.length}</div></CardContent></Card>
+        <Card><CardContent className="p-4"><div className="text-xs uppercase text-muted-foreground">POS events</div><div className="mt-1 font-display text-2xl font-semibold">{shopAuditError ? "—" : posLogs.length}</div>{shopAuditError ? <p className="mt-1 text-xs text-muted-foreground">Shop audit is not available on this portal host. Cloud events below still load.</p> : null}</CardContent></Card>
         <Card><CardContent className="p-4"><div className="text-xs uppercase text-muted-foreground">Cloud security</div><div className="mt-1 font-display text-2xl font-semibold">{cloudAudit.length}</div></CardContent></Card>
         <Card><CardContent className="p-4"><div className="text-xs uppercase text-muted-foreground">License history</div><div className="mt-1 font-display text-2xl font-semibold">{licenseHist.length}</div></CardContent></Card>
       </div>

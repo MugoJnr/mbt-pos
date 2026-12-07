@@ -24,6 +24,13 @@ function shouldAttemptRefresh(path: string): boolean {
   return !AUTH_NO_REFRESH_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
+/** 401 is a sign-out only when the server says the session itself failed. */
+function isRealAuthFailure(data: { error?: string } | null | undefined): boolean {
+  const msg = String(data?.error || "").toLowerCase();
+  if (!msg) return true;
+  return /token|session|unauthorized|expired|sign in|sign-in/.test(msg);
+}
+
 function prefersRemember(): boolean {
   return localStorage.getItem(REMEMBER_KEY) === "1";
 }
@@ -180,25 +187,36 @@ export async function api<T = unknown>(
   allowRefresh = true,
   clearOnUnauthorized = true,
 ): Promise<T | null> {
+  if (import.meta.env.DEV) {
+    const { previewResponse } = await import("@/preview/respond");
+    const preview = previewResponse(method, path);
+    if (preview !== undefined) return preview as T;
+  }
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const token = getToken();
   if (!noAuth && token) headers.Authorization = `Bearer ${token}`;
   const opts: RequestInit = { method, headers, credentials: "same-origin" };
   if (body !== undefined) opts.body = JSON.stringify(body);
-  const r = await fetch("/api" + path, opts);
+  let r: Response;
+  try {
+    r = await fetch("/api" + path, opts);
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Network error" } as T;
+  }
   const data = (await r.json().catch(() => ({}))) as T & { error?: string };
   if (r.status === 401 && !noAuth) {
     if (allowRefresh && shouldAttemptRefresh(path)) {
       const refreshed = await refreshCloudSession();
       if (refreshed || getToken()) return api<T>(method, path, body, noAuth, false, clearOnUnauthorized);
     }
-    if (clearOnUnauthorized) {
+    if (clearOnUnauthorized && isRealAuthFailure(data)) {
       clearSession();
       if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
         window.location.href = "/login";
       }
+      return null;
     }
-    return null;
+    return data;
   }
   return data;
 }
@@ -414,6 +432,7 @@ export type CloudLicense = {
   notes?: string;
   created_at?: string;
   product_id?: string | null;
+  last_seen_at?: string | null;
   assigned_email?: string | null;
   assigned_user_id?: string | null;
   reserved_device_id?: string | null;

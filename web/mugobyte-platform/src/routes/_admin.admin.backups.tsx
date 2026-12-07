@@ -1,21 +1,17 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { CloudUpload } from "lucide-react";
-import { ModulePage } from "@/components/layout/ModulePage";
+import { Unavailable } from "@/components/portal/Unavailable";
 
 export const Route = createFileRoute("/_admin/admin/backups")({
   component: Page,
-  head: () => ({ meta: [{ title: "Platform Administration | MugoByte" }] }),
+  head: () => ({ meta: [{ title: "Backups | MugoByte" }] }),
 });
 
 function Page() {
   return (
-    <ModulePage
-      eyebrow="Admin"
-      title="Backups"
-      description="Every backup across every shop and its restore status."
-      icon={CloudUpload}
-      tabs={["All","Recent","Failed","Restored"]}
-      primaryAction="Force Backup"
+    <Unavailable
+      eyebrow="Admin console"
+      title="Platform backups"
+      detail="There is no platform-wide backup list. A shop's own backup status stays under MBT POS → Sync & backups."
     />
   );
 }

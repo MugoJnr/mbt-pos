@@ -1,21 +1,17 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Sparkles } from "lucide-react";
-import { ModulePage } from "@/components/layout/ModulePage";
+import { Unavailable } from "@/components/portal/Unavailable";
 
 export const Route = createFileRoute("/_admin/admin/feature-flags")({
   component: Page,
-  head: () => ({ meta: [{ title: "Platform Administration | MugoByte" }] }),
+  head: () => ({ meta: [{ title: "Feature flags | MugoByte" }] }),
 });
 
 function Page() {
   return (
-    <ModulePage
-      eyebrow="Admin"
-      title="Feature Flags"
-      description="Gate features by shop, plan or environment."
-      icon={Sparkles}
-      tabs={["All","Enabled","Disabled","Beta"]}
-      primaryAction="New Flag"
+    <Unavailable
+      eyebrow="Admin console"
+      title="Feature flags"
+      detail="No feature-flag service is connected. This page used to show empty tabs."
     />
   );
 }

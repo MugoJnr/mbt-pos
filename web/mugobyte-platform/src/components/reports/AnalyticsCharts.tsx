@@ -62,23 +62,23 @@ function prefersMotion() {
 }
 
 function normalizeTrend(rows: AnalyticsRow[]): TrendPoint[] {
-  const points = rows
-    .map((row) => {
-      const raw = String(value(row, "date", "day") || "");
-      const day = raw.slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
-      return {
-        date: day,
-        label: new Date(`${day}T12:00:00`).toLocaleDateString(undefined, {
-          month: "short",
-          day: "numeric",
-        }),
-        gross: Number(value(row, "gross_sales", "revenue", "total") || 0),
-        transactions: Number(value(row, "transactions", "count", "txns") || 0),
-        profit: value(row, "gross_profit") == null ? undefined : Number(value(row, "gross_profit") || 0),
-      };
-    })
-    .filter((row): row is TrendPoint => Boolean(row));
+  const points: TrendPoint[] = [];
+  for (const row of rows) {
+    const raw = String(value(row, "date", "day") || "");
+    const day = raw.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const profit = value(row, "gross_profit");
+    points.push({
+      date: day,
+      label: new Date(`${day}T12:00:00`).toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+      }),
+      gross: Number(value(row, "gross_sales", "revenue", "total") || 0),
+      transactions: Number(value(row, "transactions", "count", "txns") || 0),
+      profit: profit == null ? undefined : Number(profit || 0),
+    });
+  }
   return points.sort((a, b) => a.date.localeCompare(b.date));
 }
 

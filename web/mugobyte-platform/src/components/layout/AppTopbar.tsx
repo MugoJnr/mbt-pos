@@ -1,5 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Bell, Search, Moon, Sun, Monitor, LogOut, User, Settings, Building2, LayoutGrid, HelpCircle, Check } from "lucide-react";
+import { Bell, Search, Moon, Sun, Monitor, LogOut, User, Settings, Building2, Shield, HelpCircle, Check } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useTheme } from "@/lib/theme";
 import { useAuth } from "@/lib/auth";
+import { isPlatformAdmin } from "@/lib/api";
 import { ProductSwitcher } from "@/components/layout/ProductSwitcher";
 import { fetchOrganizations } from "@/lib/platform";
 import { BRAND } from "@/lib/brand";
@@ -38,7 +39,7 @@ function TopbarLogo() {
   );
 }
 
-export function AppTopbar({ title }: { title?: string }) {
+export function AppTopbar({ mode = "customer" }: { mode?: "customer" | "admin" }) {
   const { theme, setTheme } = useTheme();
   const { user, logout, orgId, setActiveOrg } = useAuth();
   const navigate = useNavigate();
@@ -65,21 +66,38 @@ export function AppTopbar({ title }: { title?: string }) {
         <TopbarLogo />
       </Link>
       <div className="hidden min-w-[10rem] max-w-[16rem] sm:block lg:max-w-[20rem]">
-        <div
-          className="truncate font-display text-sm font-semibold leading-tight"
-          title={title || "MugoByte Workspace"}
-        >
-          {title || "MugoByte Workspace"}
+        <div className="flex items-center gap-2">
+          <div className="truncate font-display text-sm font-semibold leading-tight">
+            {mode === "admin" ? "Admin console" : "MugoByte Workspace"}
+          </div>
+          {mode === "admin" ? (
+            <Badge variant="secondary" className="shrink-0 text-[10px]">
+              Admin
+            </Badge>
+          ) : null}
         </div>
         <div
           className="truncate text-[10px] text-muted-foreground"
-          title={businessLabel || "Select a business"}
+          title={mode === "admin" ? "Platform-wide" : businessLabel || "Select a business"}
         >
-          {businessLabel || "Select a business"}
+          {mode === "admin" ? "Platform-wide" : businessLabel || "Select a business"}
         </div>
       </div>
 
       <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
+        {mode === "admin" ? (
+          <Button asChild variant="outline" className="h-9 px-2 text-xs sm:px-3 sm:text-sm">
+            <Link to="/dashboard">My account</Link>
+          </Button>
+        ) : isPlatformAdmin(user) ? (
+          <Button asChild variant="outline" className="h-9 gap-1.5 px-2 text-xs sm:px-3 sm:text-sm">
+            <Link to="/admin" aria-label="Admin console">
+              <Shield className="h-3.5 w-3.5" aria-hidden />
+              <span className="hidden sm:inline">Admin console</span>
+            </Link>
+          </Button>
+        ) : null}
+        {mode === "customer" ? (
         <Button
           asChild
           variant="outline"
@@ -90,16 +108,18 @@ export function AppTopbar({ title }: { title?: string }) {
             <span className="text-sm text-muted-foreground">Search reports…</span>
           </Link>
         </Button>
+        ) : null}
 
+        {mode === "customer" ? (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
               variant="outline"
               className="hidden h-9 max-w-[18rem] gap-2 md:inline-flex"
-              title={businessLabel || "Business"}
+              title={businessLabel || "No business"}
             >
               <Building2 className="h-4 w-4 shrink-0" />
-              <span className="truncate">{businessLabel || "Business"}</span>
+              <span className="truncate">{businessLabel || "No business"}</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-72">
@@ -123,12 +143,7 @@ export function AppTopbar({ title }: { title?: string }) {
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-
-        <Button asChild variant="ghost" size="icon" aria-label="Workspace home" className="h-9 w-9">
-          <Link to="/dashboard">
-            <LayoutGrid className="h-4 w-4" />
-          </Link>
-        </Button>
+        ) : null}
 
         <ProductSwitcher />
 
@@ -169,7 +184,6 @@ export function AppTopbar({ title }: { title?: string }) {
         <Button asChild variant="ghost" size="icon" aria-label="Notifications" className="relative h-9 w-9">
           <Link to="/notifications">
             <Bell className="h-4 w-4" />
-            <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-primary ring-2 ring-background" />
           </Link>
         </Button>
 

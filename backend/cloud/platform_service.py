@@ -466,8 +466,19 @@ def ensure_org_for_business(business: dict, owner_user_id: str) -> dict:
     return org
 
 
-def list_organizations_for_user(user_id: str | None = None, email: str | None = None) -> list[dict]:
-    """Live orgs for a user. Falls back to identity business → org."""
+def list_organizations_for_user(
+    user_id: str | None = None,
+    email: str | None = None,
+    *,
+    allow_create: bool = True,
+) -> list[dict]:
+    """Live orgs for a user. Falls back to identity business → org.
+
+    ``allow_create`` is for sign-in, which may seed an org. Read-only Portal
+    pages pass False so a GET cannot insert a business or organization.
+    ``email`` is accepted for callers that already have it; membership is by user id.
+    """
+    del email
     if not is_cloud_configured():
         return []
 
@@ -508,6 +519,9 @@ def list_organizations_for_user(user_id: str | None = None, email: str | None = 
 
     if orgs:
         return orgs
+
+    if not allow_create:
+        return []
 
     # Bootstrap from identity / businesses
     ident = load_identity()
@@ -818,6 +832,57 @@ def list_all_licenses(limit: int = 200) -> list[dict]:
         'licenses',
         f'select=*&order=created_at.desc&limit={lim}',
     ) or []
+
+
+def licenses_assigned_to_email(email: str) -> list[dict]:
+    """Seats assigned to this email, including orgs the user has not joined."""
+    email = (email or '').strip().lower()
+    if not email or not is_cloud_configured():
+        return []
+    return service_select(
+        'licenses',
+        f'assigned_email=eq.{_pg_eq(email)}&select=*&order=created_at.desc&limit=200',
+    ) or []
+
+
+def list_platform_organizations(limit: int = 500) -> list[dict]:
+    """Every organization. Caller must already be a platform admin."""
+    if not has_service_role():
+        raise SupabaseError('MugoByte Cloud admin access is not configured on this server', 503)
+    lim = max(1, min(int(limit or 500), 1000))
+    rows = service_select(
+        'organizations',
+        'select=id,name,slug,plan,status,owner_user_id,created_at'
+        f'&order=created_at.desc&limit={lim}',
+    ) or []
+    return [{
+        'id': row.get('id') or '',
+        'name': row.get('name') or '',
+        'slug': row.get('slug') or '',
+        'plan': row.get('plan') or '',
+        'status': row.get('status') or '',
+        'owner_user_id': row.get('owner_user_id') or '',
+        'created_at': row.get('created_at') or '',
+    } for row in rows]
+
+
+_DEVICE_LIST_FIELDS = (
+    'id', 'org_id', 'device_id', 'computer_name', 'hostname', 'display_name',
+    'platform', 'mbt_version', 'os_info', 'last_seen_at', 'approval_status',
+    'is_active', 'is_disabled',
+)
+
+
+def list_platform_devices(limit: int = 500) -> list[dict]:
+    """Devices across organizations, without hardware fingerprints."""
+    if not has_service_role():
+        raise SupabaseError('MugoByte Cloud admin access is not configured on this server', 503)
+    lim = max(1, min(int(limit or 500), 1000))
+    rows = service_select(
+        'devices',
+        f'select=*&order=last_seen_at.desc&limit={lim}',
+    ) or []
+    return [{key: row.get(key) for key in _DEVICE_LIST_FIELDS} for row in rows]
 
 
 def list_devices_for_org(org_id: str) -> list[dict]:

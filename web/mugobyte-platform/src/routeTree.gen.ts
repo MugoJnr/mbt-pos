@@ -23,16 +23,20 @@ import { Route as AppBusinessesRouteImport } from './routes/_app.businesses'
 import { Route as AppDashboardRouteImport } from './routes/_app.dashboard'
 import { Route as AppDevicesRouteImport } from './routes/_app.devices'
 import { Route as AppDownloadsRouteImport } from './routes/_app.downloads'
+import { Route as AppExamhubRouteImport } from './routes/_app.examhub'
+import { Route as AppExploreRouteImport } from './routes/_app.explore'
 import { Route as AppInventoryRouteImport } from './routes/_app.inventory'
 import { Route as AppLicenseRouteImport } from './routes/_app.license'
 import { Route as AppLicensesRouteImport } from './routes/_app.licenses'
 import { Route as AppNotificationsRouteImport } from './routes/_app.notifications'
 import { Route as AppPosRouteImport } from './routes/_app.pos'
+import { Route as AppPulseRouteImport } from './routes/_app.pulse'
 import { Route as AppReportsRouteImport } from './routes/_app.reports'
 import { Route as AppSalesRouteImport } from './routes/_app.sales'
 import { Route as AppSecurityRouteImport } from './routes/_app.security'
 import { Route as AppSettingsRouteImport } from './routes/_app.settings'
 import { Route as AppSupportRouteImport } from './routes/_app.support'
+import { Route as AppTradingRouteImport } from './routes/_app.trading'
 import { Route as AppUsersRouteImport } from './routes/_app.users'
 import { Route as AuthForgotPasswordRouteImport } from './routes/_auth.forgot-password'
 import { Route as AuthLoginRouteImport } from './routes/_auth.login'
@@ -49,6 +53,7 @@ import { Route as AdminAdminDevicesRouteImport } from './routes/_admin.admin.dev
 import { Route as AdminAdminFeatureFlagsRouteImport } from './routes/_admin.admin.feature-flags'
 import { Route as AdminAdminLicensesRouteImport } from './routes/_admin.admin.licenses'
 import { Route as AdminAdminNotificationsRouteImport } from './routes/_admin.admin.notifications'
+import { Route as AdminAdminOrganizationsRouteImport } from './routes/_admin.admin.organizations'
 import { Route as AdminAdminReportsRouteImport } from './routes/_admin.admin.reports'
 import { Route as AdminAdminSettingsRouteImport } from './routes/_admin.admin.settings'
 import { Route as AdminAdminShopsRouteImport } from './routes/_admin.admin.shops'
@@ -125,6 +130,16 @@ const AppDownloadsRoute = AppDownloadsRouteImport.update({
   path: '/downloads',
   getParentRoute: () => AppRoute,
 } as any)
+const AppExamhubRoute = AppExamhubRouteImport.update({
+  id: '/examhub',
+  path: '/examhub',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppExploreRoute = AppExploreRouteImport.update({
+  id: '/explore',
+  path: '/explore',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppInventoryRoute = AppInventoryRouteImport.update({
   id: '/inventory',
   path: '/inventory',
@@ -150,6 +165,11 @@ const AppPosRoute = AppPosRouteImport.update({
   path: '/pos',
   getParentRoute: () => AppRoute,
 } as any)
+const AppPulseRoute = AppPulseRouteImport.update({
+  id: '/pulse',
+  path: '/pulse',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppReportsRoute = AppReportsRouteImport.update({
   id: '/reports',
   path: '/reports',
@@ -173,6 +193,11 @@ const AppSettingsRoute = AppSettingsRouteImport.update({
 const AppSupportRoute = AppSupportRouteImport.update({
   id: '/support',
   path: '/support',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppTradingRoute = AppTradingRouteImport.update({
+  id: '/trading',
+  path: '/trading',
   getParentRoute: () => AppRoute,
 } as any)
 const AppUsersRoute = AppUsersRouteImport.update({
@@ -255,6 +280,11 @@ const AdminAdminNotificationsRoute = AdminAdminNotificationsRouteImport.update({
   path: '/admin/notifications',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminAdminOrganizationsRoute = AdminAdminOrganizationsRouteImport.update({
+  id: '/admin/organizations',
+  path: '/admin/organizations',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminAdminReportsRoute = AdminAdminReportsRouteImport.update({
   id: '/admin/reports',
   path: '/admin/reports',
@@ -309,16 +339,20 @@ export interface FileRoutesByFullPath {
   '/dashboard': typeof AppDashboardRoute
   '/devices': typeof AppDevicesRoute
   '/downloads': typeof AppDownloadsRoute
+  '/examhub': typeof AppExamhubRoute
+  '/explore': typeof AppExploreRoute
   '/inventory': typeof AppInventoryRoute
   '/license': typeof AppLicenseRoute
   '/licenses': typeof AppLicensesRoute
   '/notifications': typeof AppNotificationsRoute
   '/pos': typeof AppPosRoute
+  '/pulse': typeof AppPulseRoute
   '/reports': typeof AppReportsRoute
   '/sales': typeof AppSalesRoute
   '/security': typeof AppSecurityRoute
   '/settings': typeof AppSettingsRoute
   '/support': typeof AppSupportRoute
+  '/trading': typeof AppTradingRoute
   '/users': typeof AppUsersRoute
   '/forgot-password': typeof AuthForgotPasswordRoute
   '/login': typeof AuthLoginRoute
@@ -334,6 +368,7 @@ export interface FileRoutesByFullPath {
   '/admin/feature-flags': typeof AdminAdminFeatureFlagsRoute
   '/admin/licenses': typeof AdminAdminLicensesRoute
   '/admin/notifications': typeof AdminAdminNotificationsRoute
+  '/admin/organizations': typeof AdminAdminOrganizationsRoute
   '/admin/reports': typeof AdminAdminReportsRoute
   '/admin/settings': typeof AdminAdminSettingsRoute
   '/admin/shops': typeof AdminAdminShopsRoute
@@ -356,16 +391,20 @@ export interface FileRoutesByTo {
   '/dashboard': typeof AppDashboardRoute
   '/devices': typeof AppDevicesRoute
   '/downloads': typeof AppDownloadsRoute
+  '/examhub': typeof AppExamhubRoute
+  '/explore': typeof AppExploreRoute
   '/inventory': typeof AppInventoryRoute
   '/license': typeof AppLicenseRoute
   '/licenses': typeof AppLicensesRoute
   '/notifications': typeof AppNotificationsRoute
   '/pos': typeof AppPosRoute
+  '/pulse': typeof AppPulseRoute
   '/reports': typeof AppReportsRoute
   '/sales': typeof AppSalesRoute
   '/security': typeof AppSecurityRoute
   '/settings': typeof AppSettingsRoute
   '/support': typeof AppSupportRoute
+  '/trading': typeof AppTradingRoute
   '/users': typeof AppUsersRoute
   '/forgot-password': typeof AuthForgotPasswordRoute
   '/login': typeof AuthLoginRoute
@@ -381,6 +420,7 @@ export interface FileRoutesByTo {
   '/admin/feature-flags': typeof AdminAdminFeatureFlagsRoute
   '/admin/licenses': typeof AdminAdminLicensesRoute
   '/admin/notifications': typeof AdminAdminNotificationsRoute
+  '/admin/organizations': typeof AdminAdminOrganizationsRoute
   '/admin/reports': typeof AdminAdminReportsRoute
   '/admin/settings': typeof AdminAdminSettingsRoute
   '/admin/shops': typeof AdminAdminShopsRoute
@@ -407,16 +447,20 @@ export interface FileRoutesById {
   '/_app/dashboard': typeof AppDashboardRoute
   '/_app/devices': typeof AppDevicesRoute
   '/_app/downloads': typeof AppDownloadsRoute
+  '/_app/examhub': typeof AppExamhubRoute
+  '/_app/explore': typeof AppExploreRoute
   '/_app/inventory': typeof AppInventoryRoute
   '/_app/license': typeof AppLicenseRoute
   '/_app/licenses': typeof AppLicensesRoute
   '/_app/notifications': typeof AppNotificationsRoute
   '/_app/pos': typeof AppPosRoute
+  '/_app/pulse': typeof AppPulseRoute
   '/_app/reports': typeof AppReportsRoute
   '/_app/sales': typeof AppSalesRoute
   '/_app/security': typeof AppSecurityRoute
   '/_app/settings': typeof AppSettingsRoute
   '/_app/support': typeof AppSupportRoute
+  '/_app/trading': typeof AppTradingRoute
   '/_app/users': typeof AppUsersRoute
   '/_auth/forgot-password': typeof AuthForgotPasswordRoute
   '/_auth/login': typeof AuthLoginRoute
@@ -432,6 +476,7 @@ export interface FileRoutesById {
   '/_admin/admin/feature-flags': typeof AdminAdminFeatureFlagsRoute
   '/_admin/admin/licenses': typeof AdminAdminLicensesRoute
   '/_admin/admin/notifications': typeof AdminAdminNotificationsRoute
+  '/_admin/admin/organizations': typeof AdminAdminOrganizationsRoute
   '/_admin/admin/reports': typeof AdminAdminReportsRoute
   '/_admin/admin/settings': typeof AdminAdminSettingsRoute
   '/_admin/admin/shops': typeof AdminAdminShopsRoute
@@ -456,16 +501,20 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/devices'
     | '/downloads'
+    | '/examhub'
+    | '/explore'
     | '/inventory'
     | '/license'
     | '/licenses'
     | '/notifications'
     | '/pos'
+    | '/pulse'
     | '/reports'
     | '/sales'
     | '/security'
     | '/settings'
     | '/support'
+    | '/trading'
     | '/users'
     | '/forgot-password'
     | '/login'
@@ -481,6 +530,7 @@ export interface FileRouteTypes {
     | '/admin/feature-flags'
     | '/admin/licenses'
     | '/admin/notifications'
+    | '/admin/organizations'
     | '/admin/reports'
     | '/admin/settings'
     | '/admin/shops'
@@ -503,16 +553,20 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/devices'
     | '/downloads'
+    | '/examhub'
+    | '/explore'
     | '/inventory'
     | '/license'
     | '/licenses'
     | '/notifications'
     | '/pos'
+    | '/pulse'
     | '/reports'
     | '/sales'
     | '/security'
     | '/settings'
     | '/support'
+    | '/trading'
     | '/users'
     | '/forgot-password'
     | '/login'
@@ -528,6 +582,7 @@ export interface FileRouteTypes {
     | '/admin/feature-flags'
     | '/admin/licenses'
     | '/admin/notifications'
+    | '/admin/organizations'
     | '/admin/reports'
     | '/admin/settings'
     | '/admin/shops'
@@ -553,16 +608,20 @@ export interface FileRouteTypes {
     | '/_app/dashboard'
     | '/_app/devices'
     | '/_app/downloads'
+    | '/_app/examhub'
+    | '/_app/explore'
     | '/_app/inventory'
     | '/_app/license'
     | '/_app/licenses'
     | '/_app/notifications'
     | '/_app/pos'
+    | '/_app/pulse'
     | '/_app/reports'
     | '/_app/sales'
     | '/_app/security'
     | '/_app/settings'
     | '/_app/support'
+    | '/_app/trading'
     | '/_app/users'
     | '/_auth/forgot-password'
     | '/_auth/login'
@@ -578,6 +637,7 @@ export interface FileRouteTypes {
     | '/_admin/admin/feature-flags'
     | '/_admin/admin/licenses'
     | '/_admin/admin/notifications'
+    | '/_admin/admin/organizations'
     | '/_admin/admin/reports'
     | '/_admin/admin/settings'
     | '/_admin/admin/shops'
@@ -697,6 +757,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppDownloadsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/examhub': {
+      id: '/_app/examhub'
+      path: '/examhub'
+      fullPath: '/examhub'
+      preLoaderRoute: typeof AppExamhubRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/explore': {
+      id: '/_app/explore'
+      path: '/explore'
+      fullPath: '/explore'
+      preLoaderRoute: typeof AppExploreRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/inventory': {
       id: '/_app/inventory'
       path: '/inventory'
@@ -732,6 +806,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppPosRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/pulse': {
+      id: '/_app/pulse'
+      path: '/pulse'
+      fullPath: '/pulse'
+      preLoaderRoute: typeof AppPulseRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/reports': {
       id: '/_app/reports'
       path: '/reports'
@@ -765,6 +846,13 @@ declare module '@tanstack/react-router' {
       path: '/support'
       fullPath: '/support'
       preLoaderRoute: typeof AppSupportRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/trading': {
+      id: '/_app/trading'
+      path: '/trading'
+      fullPath: '/trading'
+      preLoaderRoute: typeof AppTradingRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/users': {
@@ -879,6 +967,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminAdminNotificationsRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/_admin/admin/organizations': {
+      id: '/_admin/admin/organizations'
+      path: '/admin/organizations'
+      fullPath: '/admin/organizations'
+      preLoaderRoute: typeof AdminAdminOrganizationsRouteImport
+      parentRoute: typeof AdminRoute
+    }
     '/_admin/admin/reports': {
       id: '/_admin/admin/reports'
       path: '/admin/reports'
@@ -946,6 +1041,7 @@ interface AdminRouteChildren {
   AdminAdminFeatureFlagsRoute: typeof AdminAdminFeatureFlagsRoute
   AdminAdminLicensesRoute: typeof AdminAdminLicensesRoute
   AdminAdminNotificationsRoute: typeof AdminAdminNotificationsRoute
+  AdminAdminOrganizationsRoute: typeof AdminAdminOrganizationsRoute
   AdminAdminReportsRoute: typeof AdminAdminReportsRoute
   AdminAdminSettingsRoute: typeof AdminAdminSettingsRoute
   AdminAdminShopsRoute: typeof AdminAdminShopsRoute
@@ -964,6 +1060,7 @@ const AdminRouteChildren: AdminRouteChildren = {
   AdminAdminFeatureFlagsRoute: AdminAdminFeatureFlagsRoute,
   AdminAdminLicensesRoute: AdminAdminLicensesRoute,
   AdminAdminNotificationsRoute: AdminAdminNotificationsRoute,
+  AdminAdminOrganizationsRoute: AdminAdminOrganizationsRoute,
   AdminAdminReportsRoute: AdminAdminReportsRoute,
   AdminAdminSettingsRoute: AdminAdminSettingsRoute,
   AdminAdminShopsRoute: AdminAdminShopsRoute,
@@ -986,16 +1083,20 @@ interface AppRouteChildren {
   AppDashboardRoute: typeof AppDashboardRoute
   AppDevicesRoute: typeof AppDevicesRoute
   AppDownloadsRoute: typeof AppDownloadsRoute
+  AppExamhubRoute: typeof AppExamhubRoute
+  AppExploreRoute: typeof AppExploreRoute
   AppInventoryRoute: typeof AppInventoryRoute
   AppLicenseRoute: typeof AppLicenseRoute
   AppLicensesRoute: typeof AppLicensesRoute
   AppNotificationsRoute: typeof AppNotificationsRoute
   AppPosRoute: typeof AppPosRoute
+  AppPulseRoute: typeof AppPulseRoute
   AppReportsRoute: typeof AppReportsRoute
   AppSalesRoute: typeof AppSalesRoute
   AppSecurityRoute: typeof AppSecurityRoute
   AppSettingsRoute: typeof AppSettingsRoute
   AppSupportRoute: typeof AppSupportRoute
+  AppTradingRoute: typeof AppTradingRoute
   AppUsersRoute: typeof AppUsersRoute
 }
 
@@ -1009,16 +1110,20 @@ const AppRouteChildren: AppRouteChildren = {
   AppDashboardRoute: AppDashboardRoute,
   AppDevicesRoute: AppDevicesRoute,
   AppDownloadsRoute: AppDownloadsRoute,
+  AppExamhubRoute: AppExamhubRoute,
+  AppExploreRoute: AppExploreRoute,
   AppInventoryRoute: AppInventoryRoute,
   AppLicenseRoute: AppLicenseRoute,
   AppLicensesRoute: AppLicensesRoute,
   AppNotificationsRoute: AppNotificationsRoute,
   AppPosRoute: AppPosRoute,
+  AppPulseRoute: AppPulseRoute,
   AppReportsRoute: AppReportsRoute,
   AppSalesRoute: AppSalesRoute,
   AppSecurityRoute: AppSecurityRoute,
   AppSettingsRoute: AppSettingsRoute,
   AppSupportRoute: AppSupportRoute,
+  AppTradingRoute: AppTradingRoute,
   AppUsersRoute: AppUsersRoute,
 }
 

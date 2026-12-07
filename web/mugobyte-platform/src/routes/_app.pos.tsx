@@ -1,93 +1,121 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
-  Bell,
   CloudUpload,
   Download,
   KeyRound,
-  LifeBuoy,
   MonitorSmartphone,
-  Settings,
-  Shield,
   Store,
-  UserCircle2,
-  Users,
-  Building2,
-  Bot,
-  Activity,
 } from "lucide-react";
 import { PageShell, PageHeader } from "@/components/layout/PageShell";
-import { LiveOpsCallout } from "@/components/layout/LiveOpsCallout";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { ProductSection } from "@/components/portal/ProductSection";
+import { QueryNotice } from "@/components/portal/QueryNotice";
+import { GET, listCloudDevices, listCloudLicenses } from "@/lib/api";
 
 export const Route = createFileRoute("/_app/pos")({
-  component: PosHubPage,
-  head: () => ({ meta: [{ title: "MBT POS Cloud | MugoByte" }] }),
+  component: PosHome,
+  head: () => ({ meta: [{ title: "MBT POS | MugoByte" }] }),
 });
 
-const modules = [
-  { title: "Reports", desc: "Daily, weekly, monthly cloud report history", url: "/reports", icon: BarChart3 },
-  { title: "Devices", desc: "Installations, heartbeats, activation history", url: "/devices", icon: MonitorSmartphone },
-  { title: "Licenses", desc: "Current seats, renew, transfer, invoices", url: "/license", icon: KeyRound },
-  { title: "Backups", desc: "Cloud backup health and restore history", url: "/backups", icon: CloudUpload },
-  { title: "Branches", desc: "Locations under your organization", url: "/branches", icon: Building2 },
-  { title: "Users", desc: "Team access in the cloud account", url: "/users", icon: Users },
-  { title: "Notifications", desc: "Inbox, categories and preferences", url: "/notifications", icon: Bell },
-  { title: "Downloads", desc: "Desktop POS installers and release notes", url: "/downloads", icon: Download },
-  { title: "Business Settings", desc: "Org profile and Live Dashboard URL", url: "/settings", icon: Settings },
-  { title: "Security", desc: "Sessions and cloud audit", url: "/security", icon: Shield },
-  { title: "AI Insights", desc: "Ask AI, forecasts and recommendations", url: "/ai", icon: Bot, badge: "Beta" },
-  { title: "Support", desc: "Knowledge base and tickets", url: "/support", icon: LifeBuoy },
-  { title: "Account", desc: "Your profile across the portal", url: "/account", icon: UserCircle2 },
-  { title: "Cloud Health", desc: "Sync and platform status signals", url: "/devices", icon: Activity },
+const links = [
+  { title: "Shops", detail: "Organizations on this account", url: "/businesses", icon: Store },
+  { title: "Tills & devices", detail: "Installations registered to your shops", url: "/devices", icon: MonitorSmartphone },
+  { title: "Licences", detail: "POS seats, claim and transfer", url: "/license", icon: KeyRound },
+  { title: "Reports", detail: "Cloud sales, stock and finance history", url: "/reports", icon: BarChart3 },
+  { title: "Downloads", detail: "Windows installer and release notes", url: "/downloads", icon: Download },
+  { title: "Sync & backups", detail: "Backup status from the shop service", url: "/backups", icon: CloudUpload },
 ];
 
-function PosHubPage() {
+function PosHome() {
   return (
-    <PageShell>
-      <PageHeader
-        eyebrow="Product · MBT POS"
-        title="MBT POS Cloud"
-        description="Licenses, devices, backups and report history from Supabase / cloud APIs. Live shop and stock stay on your shop Live Dashboard."
-        actions={
-          <Button asChild variant="outline">
-            <Link to="/dashboard">← Workspace home</Link>
-          </Button>
-        }
-      />
-      <LiveOpsCallout
-        title="Open Live Dashboard"
-        description="Real-time operations for this shop run on {shop}.mugobyte.com via Cloudflare — never mixed with Portal cloud analytics."
-      />
-      <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {modules.map((m) => (
-          <Card key={`${m.url}-${m.title}`} className="transition hover:shadow-elegant">
+    <ProductSection productId="mbt-pos">
+      {() => <PosBody />}
+    </ProductSection>
+  );
+}
+
+function PosBody() {
+  const devicesQ = useQuery({
+    queryKey: ["pos-devices"],
+    queryFn: () => listCloudDevices(),
+    retry: false,
+  });
+  const licensesQ = useQuery({
+    queryKey: ["pos-licenses"],
+    queryFn: () => listCloudLicenses(),
+    retry: false,
+  });
+  const updatesQ = useQuery({
+    queryKey: ["pos-updates"],
+    queryFn: () => GET<{ latest?: { version?: string }; error?: string; release_feed?: boolean }>("/cloud/updates"),
+    retry: false,
+  });
+  const posLicences = (licensesQ.data?.licenses || []).filter(
+    (row) => (row.product_id || "mbt-pos").toLowerCase() === "mbt-pos",
+  );
+  const deviceError = devicesQ.data?.error || "";
+  const licenceError = licensesQ.data?.error || "";
+  const updateError = updatesQ.data?.error || "";
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>POS licences</CardDescription>
+            <CardTitle className="font-display text-2xl">
+              {licensesQ.isLoading ? "…" : licenceError ? "—" : String(posLicences.length)}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {licenceError || "Held seats with product MBT POS."}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>Tills</CardDescription>
+            <CardTitle className="font-display text-2xl">
+              {devicesQ.isLoading ? "…" : deviceError ? "—" : String(devicesQ.data?.devices?.length || 0)}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {deviceError || "Devices returned for this organization."}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>Latest POS release</CardDescription>
+            <CardTitle className="font-display text-2xl">
+              {updatesQ.isLoading ? "…" : updatesQ.data?.latest?.version || "—"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            {updateError || "From the MBT POS release feed."}
+          </CardContent>
+        </Card>
+      </div>
+      <QueryNotice error={deviceError && licenceError ? "Some POS data could not be loaded. The cards above say which." : ""} />
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {links.map((item) => (
+          <Card key={item.url}>
             <CardHeader className="pb-2">
               <CardTitle className="flex items-center gap-2 text-base">
-                <m.icon className="h-4 w-4 text-primary" />
-                {m.title}
-                {"badge" in m && m.badge ? (
-                  <Badge variant="secondary" className="ml-auto text-[10px]">
-                    {m.badge}
-                  </Badge>
-                ) : null}
+                <item.icon className="h-4 w-4 text-primary" aria-hidden />
+                {item.title}
               </CardTitle>
-              <CardDescription>{m.desc}</CardDescription>
+              <CardDescription>{item.detail}</CardDescription>
             </CardHeader>
             <CardContent>
               <Button asChild variant="outline" className="w-full">
-                <Link to={m.url as "/reports"}>Open</Link>
+                <Link to={item.url as "/businesses"}>Open</Link>
               </Button>
             </CardContent>
           </Card>
         ))}
       </div>
-      <p className="mt-4 flex items-center gap-2 text-xs text-muted-foreground">
-        <Store className="h-3.5 w-3.5" />
-        Billing for seats and renewals will appear under Workspace → Billing.
-      </p>
-    </PageShell>
+    </div>
   );
 }

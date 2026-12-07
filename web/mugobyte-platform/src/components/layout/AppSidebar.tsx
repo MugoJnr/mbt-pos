@@ -6,23 +6,20 @@ import {
   MonitorSmartphone,
   KeyRound,
   CloudUpload,
-  Bell,
   Settings,
   LifeBuoy,
   Store,
   Users,
   ScrollText,
   Activity,
-  Sparkles,
   Download,
   Building2,
-  Shield,
-  Package,
   CreditCard,
-  WalletCards,
-  HelpCircle,
-  Bot,
+  User,
   LayoutGrid,
+  GraduationCap,
+  LineChart,
+  HelpCircle,
 } from "lucide-react";
 
 import {
@@ -39,114 +36,111 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { Badge } from "@/components/ui/badge";
-import { useAuth } from "@/lib/auth";
 import { BrandLogo } from "@/components/brand/BrandLogo";
+import { useEntitlements, type ProductEntitlement } from "@/lib/entitlements";
 
 type NavItem = {
   title: string;
   url: string;
   icon: ComponentType<{ className?: string }>;
   badge?: string;
-  hash?: string;
-  tab?: string;
 };
-type NavGroup = { label: string; items: NavItem[]; markActive?: boolean };
-
-const workspaceNav: NavGroup[] = [
-  {
-    label: "Workspace",
-    markActive: true,
-    items: [
-      { title: "Home", url: "/dashboard", icon: LayoutDashboard },
-      { title: "My Products", url: "/dashboard", hash: "products", icon: LayoutGrid },
-      { title: "Businesses", url: "/businesses", icon: Building2 },
-      { title: "Devices", url: "/devices", icon: MonitorSmartphone },
-      { title: "Reports", url: "/reports", icon: BarChart3 },
-      { title: "Sales", url: "/reports", tab: "sales", icon: BarChart3 },
-      { title: "Debts", url: "/reports", tab: "debts", icon: CreditCard },
-      { title: "Inventory", url: "/reports", tab: "inventory", icon: Package },
-      { title: "Suppliers", url: "/reports", tab: "suppliers", icon: Store },
-      { title: "Finance", url: "/reports", tab: "finance", icon: WalletCards },
-      { title: "Licenses", url: "/license", icon: KeyRound },
-      { title: "Notifications", url: "/notifications", icon: Bell },
-      { title: "Downloads", url: "/downloads", icon: Download },
-      { title: "Support", url: "/support", icon: LifeBuoy },
-      { title: "Billing", url: "/billing", icon: CreditCard, badge: "Soon" },
-      { title: "Settings", url: "/settings", icon: Settings },
-    ],
-  },
-  {
-    // POS-specific only — shared routes live once under Workspace (no IA dupes).
-    label: "MBT POS Cloud",
-    markActive: true,
-    items: [
-      { title: "Overview", url: "/pos", icon: Package },
-      { title: "Backups", url: "/backups", icon: CloudUpload },
-      { title: "Branches", url: "/branches", icon: Store },
-      { title: "Users", url: "/users", icon: Users },
-      { title: "Security", url: "/security", icon: Shield },
-      { title: "AI Insights", url: "/ai", icon: Bot, badge: "Beta" },
-    ],
-  },
-];
+type NavGroup = { label: string; items: NavItem[] };
 
 const adminNav: NavGroup[] = [
   {
-    label: "MBT POS",
-    markActive: true,
+    label: "Admin console",
     items: [
-      { title: "Password Recovery", url: "/admin/mbt-pos/password-recovery", icon: KeyRound },
+      { title: "Overview", url: "/admin", icon: LayoutDashboard },
+      { title: "Users", url: "/admin/users", icon: Users },
+      { title: "Organizations", url: "/admin/organizations", icon: Building2 },
+      { title: "Licences", url: "/admin/licenses", icon: KeyRound },
+      { title: "Devices", url: "/admin/devices", icon: MonitorSmartphone },
+      { title: "Releases", url: "/admin/updates", icon: Download },
+      { title: "Audit logs", url: "/admin/audit-logs", icon: ScrollText },
+      { title: "System health", url: "/admin/system-health", icon: Activity },
     ],
   },
   {
-    label: "Platform Admin",
-    markActive: true,
-    items: [
-      { title: "Overview", url: "/admin", icon: LayoutDashboard },
-      { title: "Organizations", url: "/admin/shops", icon: Store },
-      { title: "Users", url: "/admin/users", icon: Users },
-      { title: "Licenses", url: "/admin/licenses", icon: KeyRound },
-      { title: "Devices", url: "/admin/devices", icon: MonitorSmartphone },
-      { title: "Updates", url: "/admin/updates", icon: Download },
-      { title: "Audit Logs", url: "/admin/audit-logs", icon: ScrollText },
-      { title: "System Health", url: "/admin/system-health", icon: Activity },
-      { title: "Feature Flags", url: "/admin/feature-flags", icon: Sparkles },
-      { title: "Analytics", url: "/admin/analytics", icon: BarChart3 },
-      { title: "Settings", url: "/admin/settings", icon: Settings },
-    ],
+    label: "MBT POS tools",
+    items: [{ title: "Password recovery", url: "/admin/mbt-pos/password-recovery", icon: KeyRound }],
   },
 ];
 
-function isPlatformAdmin(role?: string) {
-  return (role || "").toLowerCase() === "platform_admin";
+function customerNav(products: ProductEntitlement[], loading: boolean): NavGroup[] {
+  const owned = new Set(products.filter((product) => product.entitled).map((product) => product.id));
+  const groups: NavGroup[] = [
+    {
+      label: "Overview",
+      items: [{ title: "Home", url: "/dashboard", icon: LayoutDashboard }],
+    },
+  ];
+  if (loading) {
+    groups.push({
+      label: "Products",
+      items: [{ title: "Loading products…", url: "/dashboard", icon: LayoutGrid }],
+    });
+  }
+  if (owned.has("mbt-pos")) {
+    groups.push({
+      label: "MBT POS",
+      items: [
+        { title: "Overview", url: "/pos", icon: Store },
+        { title: "Shops", url: "/businesses", icon: Building2 },
+        { title: "Tills & devices", url: "/devices", icon: MonitorSmartphone },
+        { title: "Licences", url: "/license", icon: KeyRound },
+        { title: "Reports", url: "/reports", icon: BarChart3 },
+        { title: "Downloads", url: "/downloads", icon: Download },
+        { title: "Sync & backups", url: "/backups", icon: CloudUpload },
+      ],
+    });
+  }
+  if (owned.has("pulse")) {
+    groups.push({
+      label: "MBT Pulse",
+      items: [{ title: "Licence & downloads", url: "/pulse", icon: Activity }],
+    });
+  }
+  if (owned.has("exam-hub")) {
+    groups.push({
+      label: "ExamHub Kenya",
+      items: [{ title: "Licence", url: "/examhub", icon: GraduationCap }],
+    });
+  }
+  if (owned.has("trading")) {
+    groups.push({
+      label: "MBT Trading",
+      items: [{ title: "Trading", url: "/trading", icon: LineChart }],
+    });
+  }
+  groups.push({
+    label: "Account",
+    items: [
+      { title: "Account", url: "/account", icon: User },
+      { title: "Billing", url: "/billing", icon: CreditCard, badge: "Soon" },
+      { title: "Support", url: "/support", icon: LifeBuoy },
+      { title: "Settings", url: "/settings", icon: Settings },
+    ],
+  });
+  if (!loading && products.some((product) => !product.entitled)) {
+    groups.push({
+      label: "Explore",
+      items: [{ title: "Other products", url: "/explore", icon: LayoutGrid }],
+    });
+  }
+  return groups;
 }
 
 export function AppSidebar({ variant = "customer" }: { variant?: "customer" | "admin" }) {
   const { state } = useSidebar();
   const collapsed = state === "collapsed";
   const pathname = useRouterState({ select: (r) => r.location.pathname });
-  const hash = useRouterState({ select: (r) => r.location.hash.replace(/^#/, "") });
-  const searchTab = useRouterState({
-    select: (r) => String((r.location.search as { tab?: string })?.tab || ""),
-  });
-  const { user } = useAuth();
-  const showAdmin = variant === "admin" || isPlatformAdmin(user?.role);
+  const { products, isLoading } = useEntitlements();
+  const groups = variant === "admin" ? adminNav : customerNav(products, isLoading);
 
-  const groups =
-    variant === "admin" ? adminNav : showAdmin ? [...workspaceNav, ...adminNav] : workspaceNav;
-
-  const isActive = (item: NavItem, group: NavGroup) => {
-    if (group.markActive === false) return false;
+  const isActive = (item: NavItem) => {
     if (item.url === "/admin") return pathname === "/admin";
-    if (item.url === "/dashboard") {
-      if (item.hash) return pathname === "/dashboard" && hash === item.hash;
-      return pathname === "/dashboard" && !hash;
-    }
-    if (item.url === "/reports") {
-      const current = searchTab || "overview";
-      return pathname === "/reports" && (item.tab || "overview") === current;
-    }
-    if (item.url === "/pos") return pathname === "/pos" || pathname.startsWith("/pos/");
+    if (item.url === "/dashboard") return pathname === "/dashboard";
     return pathname === item.url || pathname.startsWith(item.url + "/");
   };
 
@@ -155,12 +149,17 @@ export function AppSidebar({ variant = "customer" }: { variant?: "customer" | "a
       <SidebarHeader className="border-b border-sidebar-border">
         <div className="px-2 py-2">
           <BrandLogo
-            to="/dashboard"
+            to={variant === "admin" ? "/admin" : "/dashboard"}
             variant="wordmark"
-            title="MugoByte Workspace"
+            title={variant === "admin" ? "Admin console" : "MugoByte Workspace"}
             collapsed={collapsed}
             imgClassName={collapsed ? undefined : "h-9 max-w-[172px]"}
           />
+          {!collapsed && variant === "admin" ? (
+            <Badge className="mt-2" variant="secondary">
+              Admin console
+            </Badge>
+          ) : null}
         </div>
       </SidebarHeader>
 
@@ -170,43 +169,26 @@ export function AppSidebar({ variant = "customer" }: { variant?: "customer" | "a
             {!collapsed && <SidebarGroupLabel>{group.label}</SidebarGroupLabel>}
             <SidebarGroupContent>
               <SidebarMenu>
-                {group.items.map((item) => {
-                  const to = item.hash ? `${item.url}#${item.hash}` : item.url;
-                  return (
-                    <SidebarMenuItem key={`${group.label}-${item.url}-${item.hash || ""}`}>
-                      <SidebarMenuButton
-                        asChild
-                        isActive={isActive(item, group)}
-                        tooltip={item.title}
+                {group.items.map((item) => (
+                  <SidebarMenuItem key={`${group.label}-${item.url}-${item.title}`}>
+                    <SidebarMenuButton asChild isActive={isActive(item)} tooltip={item.title}>
+                      <Link
+                        to={item.url as "/dashboard"}
+                        className="flex min-h-10 items-center gap-2"
+                        aria-label={item.title}
+                        aria-current={isActive(item) ? "page" : undefined}
                       >
-                        <Link
-                          to={item.url as "/dashboard"}
-                          search={item.tab ? { tab: item.tab } : undefined}
-                          hash={item.hash}
-                          className="flex min-h-10 items-center gap-2"
-                          aria-label={item.title}
-                          onClick={(event) => {
-                            if (item.hash && pathname === item.url) {
-                              event.preventDefault();
-                              document
-                                .getElementById(item.hash)
-                                ?.scrollIntoView({ behavior: "smooth", block: "start" });
-                              window.history.replaceState(null, "", to);
-                            }
-                          }}
-                        >
-                          <item.icon className="h-4 w-4 shrink-0" aria-hidden />
-                          {!collapsed && <span className="flex-1 truncate">{item.title}</span>}
-                          {!collapsed && item.badge && (
-                            <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                              {item.badge}
-                            </Badge>
-                          )}
-                        </Link>
-                      </SidebarMenuButton>
-                    </SidebarMenuItem>
-                  );
-                })}
+                        <item.icon className="h-4 w-4 shrink-0" aria-hidden />
+                        {!collapsed && <span className="flex-1 truncate">{item.title}</span>}
+                        {!collapsed && item.badge ? (
+                          <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+                            {item.badge}
+                          </Badge>
+                        ) : null}
+                      </Link>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                ))}
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
@@ -218,8 +200,9 @@ export function AppSidebar({ variant = "customer" }: { variant?: "customer" | "a
           <div className="flex items-start gap-2 rounded-lg bg-muted/40 px-2 py-2 text-[10px] text-muted-foreground">
             <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
             <span>
-              Live shop ops stay on <span className="text-foreground">{"{shop}.mugobyte.com"}</span> —
-              this portal is cloud only.
+              {variant === "admin"
+                ? "Platform-wide tools. Your own products stay in My account."
+                : "Live shop ops stay on your shop tunnel. This portal is the account."}
             </span>
           </div>
         )}

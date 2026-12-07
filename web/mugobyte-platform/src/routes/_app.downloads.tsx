@@ -169,33 +169,16 @@ function DownloadsPage() {
         </section>
 
         <section id="pulse" className="space-y-3 scroll-mt-24">
-          <div className="border-b border-border/60 pb-2">
-            <h2 className="font-display text-lg font-semibold">Desktop utilities</h2>
-            <p className="text-sm text-muted-foreground">
-              Pulse command center — same MugoByte Account, separate Pulse license seats.
-            </p>
-          </div>
           <Card>
             <CardHeader>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <CardTitle className="flex items-center gap-2 font-display text-xl">
-                    <MonitorSmartphone className="h-5 w-5 text-primary" /> Pulse
-                  </CardTitle>
-                  <CardDescription className="mt-1">
-                    CPU, GPU, memory and system health for Windows. Install from your release package,
-                    then Sign In &amp; Activate with product id <span className="font-mono">pulse</span>.
-                  </CardDescription>
-                </div>
-                <Badge variant="secondary">v1.0.x</Badge>
-              </div>
+              <CardTitle className="font-display text-lg">Pulse is a different product</CardTitle>
+              <CardDescription>
+                This page is the MBT POS installer. Pulse has no release feed here.
+              </CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-wrap gap-2">
+            <CardContent>
               <Button asChild variant="outline">
-                <Link to="/license">Issue / claim Pulse seat</Link>
-              </Button>
-              <Button asChild variant="outline">
-                <Link to="/devices">Devices</Link>
+                <Link to="/pulse">Open MBT Pulse</Link>
               </Button>
             </CardContent>
           </Card>

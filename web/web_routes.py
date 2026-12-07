@@ -203,8 +203,39 @@ def _platform_demo_orgs(user=None):
     return []
 
 
+def _named_shop_org():
+    """Local shop only when system_settings actually has a shop name.
+
+    A missing name used to become "My Business", which made every Portal
+    account look like it owned a shop.
+    """
+    try:
+        db = _get_db()
+        row = db.execute(
+            "SELECT value FROM system_settings WHERE key = ?",
+            ('shop_name',),
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        shop = str(row['value'] if hasattr(row, 'keys') else row[0] or '').strip()
+    except Exception:
+        shop = ''
+    if not shop:
+        return None
+    return {
+        'id': 'local-primary',
+        'name': shop,
+        'slug': 'local',
+        'role': 'owner',
+        'is_primary': True,
+    }
+
+
 def _platform_live_orgs(user=None):
-    """Prefer live Supabase organizations; fall back to local shop identity."""
+    """Prefer live Supabase organizations; fall back to a named local shop."""
     try:
         from backend.cloud_backup.paths import is_cloud_configured, load_identity
         from backend.cloud.platform_service import list_organizations_for_user
@@ -216,21 +247,14 @@ def _platform_live_orgs(user=None):
             if not uid:
                 ident = load_identity()
                 uid = ident.get('user_id') or None
-            orgs = list_organizations_for_user(uid)
+            orgs = list_organizations_for_user(uid, allow_create=False) if uid else []
             if orgs:
                 return orgs
-            # Local shop name as primary until cloud org exists
-            cfg = {}
-            try:
-                db = _get_db()
-                rows = db.execute("SELECT key, value FROM system_settings WHERE key IN ('shop_name')").fetchall()
-                cfg = {r[0]: r[1] for r in rows}
-            except Exception:
-                pass
-            shop = cfg.get('shop_name') or 'My Business'
-            return [{'id': 'local-primary', 'name': shop, 'slug': 'local', 'role': 'owner', 'is_primary': True}]
     except Exception:
         pass
+    shop = _named_shop_org()
+    if shop:
+        return [shop]
     return _platform_demo_orgs(user)
 
 
@@ -479,10 +503,36 @@ def platform_organizations():
 
 @web.route('/api/platform/applications', methods=['GET'])
 def platform_applications():
+    """Product registry. Ownership is /api/platform/entitlements, not this list."""
     from backend.app import token_required
     @token_required
     def _inner():
         return jsonify({'applications': _platform_demo_apps()})
+    return _inner()
+
+
+def _account_product_payload():
+    from backend.cloud.portal_products import attach_local_shop, load_account_entitlements
+    payload = load_account_entitlements(getattr(g, 'current_user', None))
+    entitled = {p.get('id') for p in payload.get('products') or [] if p.get('entitled')}
+    if 'mbt-pos' not in entitled:
+        shop = _named_shop_org()
+        if shop:
+            payload = attach_local_shop(payload, shop)
+    return payload
+
+
+@web.route('/api/platform/entitlements', methods=['GET'])
+def platform_entitlements():
+    """Products this signed-in account actually has. Ignores any user_id query."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        try:
+            return jsonify(_account_product_payload())
+        except Exception as e:
+            return _cloud_exception(e, 502)
     return _inner()
 
 
@@ -491,11 +541,22 @@ def platform_marketplace():
     from backend.app import token_required
     @token_required
     def _inner():
-        installed = {'mbt-pos', 'pulse'}
-        return jsonify({'marketplace': [
-            {**app, 'installed': app['id'] in installed, 'update_available': False}
+        entitled = set()
+        error = ''
+        try:
+            payload = _account_product_payload()
+            entitled = {p['id'] for p in payload.get('products') or [] if p.get('entitled')}
+        except Exception as e:
+            error = 'Could not load account products'
+            current_app.logger.warning('marketplace entitlements failed: %s', e)
+        body = {'marketplace': [
+            {**app, 'installed': app['id'] in entitled, 'entitled': app['id'] in entitled,
+             'update_available': False}
             for app in _platform_demo_apps()
-        ]})
+        ]}
+        if error:
+            body['error'] = error
+        return jsonify(body)
     return _inner()
 
 
@@ -1266,6 +1327,77 @@ def cloud_admin_users_list():
             })
         except Exception as e:
             return _cloud_exception(e, 502)
+    return _inner()
+
+
+@web.route('/api/cloud/admin/organizations', methods=['GET'])
+def cloud_admin_organizations_list():
+    """Every organization. Platform admin only — not a shop role."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _is_platform_admin():
+            return jsonify({'error': 'Platform admin only'}), 403
+        try:
+            from backend.cloud.platform_service import list_platform_organizations
+            orgs = list_platform_organizations()
+            return jsonify({'organizations': orgs, 'count': len(orgs)})
+        except Exception as e:
+            return _cloud_exception(e, 502)
+    return _inner()
+
+
+@web.route('/api/cloud/admin/devices', methods=['GET'])
+def cloud_admin_devices_list():
+    """Devices across organizations, without hardware fingerprints."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _is_platform_admin():
+            return jsonify({'error': 'Platform admin only'}), 403
+        try:
+            from backend.cloud.platform_service import list_platform_devices
+            devices = list_platform_devices()
+            return jsonify({'devices': devices, 'count': len(devices), 'scope': 'all'})
+        except Exception as e:
+            return _cloud_exception(e, 502)
+    return _inner()
+
+
+@web.route('/api/cloud/admin/health', methods=['GET'])
+def cloud_admin_health():
+    """Portal process health. Shop /api/health/detail stays on shop roles."""
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        if not _is_platform_admin():
+            return jsonify({'error': 'Platform admin only'}), 403
+        from backend.cloud.platform_service import has_service_role
+        from backend.cloud.portal_products import portal_health_snapshot
+        from backend.cloud_backup.paths import is_cloud_configured
+        version = {}
+        try:
+            info = _app_version_info()
+            if isinstance(info, dict):
+                version = info
+        except Exception:
+            version = {}
+        try:
+            cloud_configured = bool(is_cloud_configured())
+        except Exception:
+            cloud_configured = False
+        try:
+            service_role = bool(has_service_role())
+        except Exception:
+            service_role = False
+        return jsonify(portal_health_snapshot(
+            cloud_configured=cloud_configured,
+            service_role=service_role,
+            version=version,
+        ))
     return _inner()
 
 
@@ -2222,6 +2354,22 @@ def cloud_updates_list():
     @token_required
     def _inner():
         current = (request.args.get('current_version') or '').strip()
+        from backend.cloud.portal_products import canonical_product_id, product_spec
+        requested = (request.args.get('product_id') or request.args.get('product') or '').strip()
+        pid = canonical_product_id(requested) if requested else 'mbt-pos'
+        spec = product_spec(pid)
+        # app_updates is the MBT POS feed. Other products must not inherit those rows.
+        if requested and (spec is None or not spec.get('release_feed')):
+            name = (spec or {}).get('name') or pid
+            return jsonify({
+                'updates': [],
+                'latest': None,
+                'latest_for_client': None,
+                'update_available': False,
+                'product_id': pid,
+                'release_feed': False,
+                'message': f'{name} has no release feed in the portal yet.',
+            })
         try:
             from backend.cloud.update_center import get_update_center
             from backend.cloud.platform_service import service_select
@@ -2241,6 +2389,8 @@ def cloud_updates_list():
                 'latest': latest_row,
                 'latest_for_client': latest_for_client,
                 'update_available': bool(latest_for_client),
+                'product_id': 'mbt-pos',
+                'release_feed': True,
             })
         except Exception as e:
             return jsonify({'updates': [], 'latest': None, 'latest_for_client': None,

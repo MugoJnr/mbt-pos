@@ -63,6 +63,7 @@ function AdminLicensesPage() {
   const [activateKey, setActivateKey] = useState("");
   const [plan, setPlan] = useState("trial");
   const [productId, setProductId] = useState("mbt-pos");
+  const [rosterProduct, setRosterProduct] = useState("all");
   const [issueEmail, setIssueEmail] = useState("");
   const [issueDeviceId, setIssueDeviceId] = useState("");
   const [renewDays, setRenewDays] = useState(30);
@@ -213,10 +214,14 @@ function AdminLicensesPage() {
   });
 
   const lic = licQ.data || {};
+  const shopBlocked = Boolean((lic as { error?: string }).error);
   const state = lic.state || "unknown";
   const isActive = state === "active";
   const isExpiring = state === "expiring";
   const cloudLicenses: CloudLicense[] = cloudQ.data?.licenses || [];
+  const visibleLicenses = rosterProduct === "all"
+    ? cloudLicenses
+    : cloudLicenses.filter((row) => (row.product_id || "mbt-pos").toLowerCase() === rosterProduct);
 
   async function doExport() {
     try {
@@ -255,6 +260,13 @@ function AdminLicensesPage() {
         }
       />
 
+      {shopBlocked ? (
+        <Card>
+          <CardContent className="p-4 text-sm text-muted-foreground">
+            This browser is not a shop till, so local POS status is unavailable. Platform licences are below.
+          </CardContent>
+        </Card>
+      ) : (
       <div className="grid gap-4 sm:grid-cols-4">
         <Card className={isActive ? "border-success/30" : isExpiring ? "border-warning/30" : "border-destructive/30"}>
           <CardContent className="p-5">
@@ -293,6 +305,7 @@ function AdminLicensesPage() {
           </CardContent>
         </Card>
       </div>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
@@ -336,13 +349,29 @@ function AdminLicensesPage() {
               </Button>
               <Input type="number" className="w-24" value={renewDays} onChange={(e) => setRenewDays(Number(e.target.value) || 30)} title="Renew days" />
             </div>
+            <div className="flex flex-wrap gap-2" aria-label="Filter licences by product">
+              <Button type="button" size="sm" variant={rosterProduct === "all" ? "default" : "outline"} onClick={() => setRosterProduct("all")}>
+                All ({cloudLicenses.length})
+              </Button>
+              {LICENSE_PRODUCTS.map((product) => {
+                const count = cloudLicenses.filter((row) => (row.product_id || "mbt-pos").toLowerCase() === product.id).length;
+                return (
+                  <Button key={product.id} type="button" size="sm" variant={rosterProduct === product.id ? "default" : "outline"} onClick={() => setRosterProduct(product.id)}>
+                    {product.name} ({count})
+                  </Button>
+                );
+              })}
+            </div>
+            {cloudQ.data?.error ? (
+              <p className="text-sm text-destructive" role="alert">{cloudQ.data.error}</p>
+            ) : null}
             {cloudQ.isLoading ? (
               <p className="text-sm text-muted-foreground">Loading…</p>
-            ) : cloudLicenses.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No cloud licenses yet.</p>
+            ) : visibleLicenses.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No licences for this product.</p>
             ) : (
               <div className="space-y-3">
-                {cloudLicenses.map((row) => {
+                {visibleLicenses.map((row) => {
                   const id = row.id || row.license_key || "";
                   const draft = draftFor(id, row);
                   return (
@@ -446,7 +475,7 @@ function AdminLicensesPage() {
             </CardHeader>
             <CardContent className="space-y-4">
               <Input placeholder="MBT-TRI-XXXX-XXXX-XXXX" value={activateKey} onChange={(e) => setActivateKey(e.target.value)} />
-              <Button className="w-full" disabled={!activateKey.trim() || activateMut.isPending} onClick={() => activateMut.mutate()}>
+              <Button className="w-full" disabled={!activateKey.trim() || activateMut.isPending} onClick={() => activateMut.mutate(activateKey)}>
                 {activateMut.isPending ? "Activating…" : "Activate on this device"}
               </Button>
               <Separator />

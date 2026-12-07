@@ -102,7 +102,7 @@ function DevicesPage() {
       return renameCloudDevice(op.id, op.name || "", orgId);
     },
     onSuccess: (res, op) => {
-      if (res.error) {
+      if (res?.error) {
         toast.error(res.error);
         return;
       }
