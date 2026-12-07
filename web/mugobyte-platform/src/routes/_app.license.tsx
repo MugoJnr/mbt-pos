@@ -127,7 +127,6 @@ function License() {
   const days = lic.days_remaining;
   const ver = versionQ.data?.version || "—";
   const cloudLicenses: CloudLicense[] = cloudQ.data?.licenses || [];
-  const cloudError = String(cloudQ.data?.error || "");
 
   const filtered = useMemo(() => {
     if (productFilter === "all") return cloudLicenses;
@@ -158,10 +157,7 @@ function License() {
         {localForbidden ? (
           <Card className="lg:col-span-2">
             <CardContent className="p-6 text-sm text-muted-foreground">
-              Local install status is unavailable for this account.
-              {cloudError
-                ? ` ${cloudError}`
-                : " Organization cloud licenses below are still fully accessible."}
+              Local install status is unavailable for this account. Organization cloud licenses below are still fully accessible.
             </CardContent>
           </Card>
         ) : (
@@ -273,9 +269,7 @@ function License() {
               <p className="text-sm text-muted-foreground md:col-span-2">Loading licenses…</p>
             ) : filtered.length === 0 ? (
               <p className="text-sm text-muted-foreground md:col-span-2">
-                {cloudError
-                  ? cloudError
-                  : cloudLicenses.length === 0
+                {cloudLicenses.length === 0
                   ? "No cloud licenses yet. Ask an admin to issue one, or register to receive a trial."
                   : `No ${productLabel(productFilter)} licenses in this organization.`}
               </p>

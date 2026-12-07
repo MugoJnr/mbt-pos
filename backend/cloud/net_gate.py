@@ -31,13 +31,6 @@ def local_computer_name() -> str:
 
 def network_up(timeout: float = 1.0, *, force: bool = False) -> bool:
     """True when a quick IP connect succeeds. Never resolves hostnames."""
-    try:
-        from backend.cloud.qa_license_store import qa_forced_offline
-        if qa_forced_offline():
-            return False
-    except Exception:
-        if os.environ.get('MBT_LICENSE_QA_DB'):
-            return False
     global _NEG_UNTIL
     now = time.monotonic()
     if not force:

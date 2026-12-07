@@ -3344,48 +3344,9 @@ def apply_cost_reconciliation():
 
 # ── HEALTH ────────────────────────────────────────────────────────────────────
 
-def _qa_build_identity() -> dict:
-    if not os.environ.get('MBT_LICENSE_QA_DB'):
-        return {}
-    import hashlib
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    hashes = {}
-    for name in (
-        'licensing/license_engine.py',
-        'backend/cloud/license_server.py',
-        'backend/cloud/qa_license_store.py',
-    ):
-        path = root / name
-        try:
-            hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-        except Exception:
-            hashes[path.name] = ''
-    version = ''
-    commit = ''
-    try:
-        import re
-        match = re.search(
-            r'APP_VERSION\s*=\s*["\']([^"\']+)["\']',
-            (root / 'desktop' / 'main.py').read_text(encoding='utf-8'),
-        )
-        version = match.group(1) if match else ''
-    except Exception:
-        version = ''
-    try:
-        import subprocess
-        commit = subprocess.check_output(
-            ['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'],
-            text=True, timeout=5,
-        ).strip()
-    except Exception:
-        commit = ''
-    return {'qa_portal': True, 'version': version, 'commit': commit, 'sources': hashes}
-
-
 @app.route('/api/health', methods=['GET'])
 def health():
-    return jsonify({'status': 'ok', 'time': datetime.now().isoformat(), 'system': 'MBT POS', **_qa_build_identity()})
+    return jsonify({'status': 'ok', 'time': datetime.now().isoformat(), 'system': 'MBT POS'})
 
 
 from backend.mpesa_routes import register as register_mpesa_routes

@@ -500,10 +500,10 @@ export function activateCloudLicense(licenseKey: string, deviceId?: string, orgI
   );
 }
 
-export function revokeCloudLicense(licenseId: string, reason = "") {
+export function revokeCloudLicense(licenseId: string) {
   return POST<{ ok?: boolean; commands_issued?: number; error?: string }>(
     `/cloud/licenses/${licenseId}/revoke`,
-    { reason },
+    {},
   );
 }
 
@@ -521,10 +521,10 @@ export function unsuspendCloudLicense(licenseId: string) {
   );
 }
 
-export function renewCloudLicense(licenseId: string, days = 30, idempotencyKey = "") {
-  return POST<{ ok?: boolean; commands_issued?: number; duplicate?: boolean; error?: string }>(
+export function renewCloudLicense(licenseId: string, days = 30) {
+  return POST<{ ok?: boolean; commands_issued?: number; error?: string }>(
     `/cloud/licenses/${licenseId}/renew`,
-    { days, idempotency_key: idempotencyKey },
+    { days },
   );
 }
 

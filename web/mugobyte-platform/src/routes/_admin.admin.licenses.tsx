@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import {
   KeyRound, RefreshCw, Download, CheckCircle2, AlertTriangle, Clock, Plus, Copy,
   Ban, CalendarPlus, ShieldAlert, ArrowRightLeft, Wifi, Link2, Eraser,
@@ -66,8 +66,6 @@ function AdminLicensesPage() {
   const [issueEmail, setIssueEmail] = useState("");
   const [issueDeviceId, setIssueDeviceId] = useState("");
   const [renewDays, setRenewDays] = useState(30);
-  const [revokeReason, setRevokeReason] = useState("");
-  const renewKeys = useRef<Record<string, { key: string; at: number }>>({});
   const [historyId, setHistoryId] = useState<string>("");
   const [transferOld, setTransferOld] = useState("");
   const [transferNew, setTransferNew] = useState("");
@@ -169,21 +167,11 @@ function AdminLicensesPage() {
   });
 
   const actionMut = useMutation({
-    mutationFn: async (args: { op: string; id: string; days?: number; reason?: string }) => {
-      if (args.op === "revoke") return revokeCloudLicense(args.id, args.reason || "");
+    mutationFn: async (args: { op: string; id: string; days?: number }) => {
+      if (args.op === "revoke") return revokeCloudLicense(args.id);
       if (args.op === "suspend") return suspendCloudLicense(args.id);
       if (args.op === "unsuspend") return unsuspendCloudLicense(args.id);
-      if (args.op === "renew") {
-        const days = args.days || renewDays;
-        const slot = `${args.id}:${days}`;
-        const now = Date.now();
-        const prev = renewKeys.current[slot];
-        const key = prev && now - prev.at < 20000
-          ? prev.key
-          : `${slot}:${now}`;
-        renewKeys.current[slot] = { key, at: now };
-        return renewCloudLicense(args.id, days, key);
-      }
+      if (args.op === "renew") return renewCloudLicense(args.id, args.days || renewDays);
       if (args.op === "force") return forceValidateCloudLicense(args.id);
       throw new Error("Unknown op");
     },
@@ -202,7 +190,7 @@ function AdminLicensesPage() {
         });
       } else {
         toast.success(`${vars.op} sent`, {
-          description: `Pushed to ${n} device(s). An online till applies this within about 30 seconds. A till that was offline applies it on the next check after it reconnects, also about 30 seconds.`,
+          description: `Pushed to ${n} device(s). Online POS applies within ~30s; offline POS within ~15 min of reconnect.`,
         });
       }
       refreshAll();
@@ -347,13 +335,6 @@ function AdminLicensesPage() {
                 <Plus className="mr-1.5 h-4 w-4" />{createMut.isPending ? "Creating…" : "Issue license"}
               </Button>
               <Input type="number" className="w-24" value={renewDays} onChange={(e) => setRenewDays(Number(e.target.value) || 30)} title="Renew days" />
-              <Input
-                className="min-w-[180px] flex-1"
-                placeholder="Revoke reason"
-                value={revokeReason}
-                onChange={(e) => setRevokeReason(e.target.value)}
-                title="Revoke reason"
-              />
             </div>
             {cloudQ.isLoading ? (
               <p className="text-sm text-muted-foreground">Loading…</p>
@@ -431,7 +412,7 @@ function AdminLicensesPage() {
                       </div>
                       <div className="mt-3 flex flex-wrap gap-1.5">
                         <Button size="sm" variant="outline" onClick={() => activateMut.mutate(row.license_key)} disabled={row.status === "suspended" || row.status === "revoked"}>Activate here</Button>
-                        <Button size="sm" variant="outline" disabled={actionMut.isPending} onClick={() => actionMut.mutate({ op: "renew", id: row.id!, days: renewDays })}>
+                        <Button size="sm" variant="outline" onClick={() => actionMut.mutate({ op: "renew", id: row.id!, days: renewDays })}>
                           <CalendarPlus className="mr-1 h-3.5 w-3.5" />Extend
                         </Button>
                         <Button size="sm" variant="outline" onClick={() => actionMut.mutate({ op: "force", id: row.id! })}>
@@ -443,13 +424,8 @@ function AdminLicensesPage() {
                         ) : (
                           <Button size="sm" variant="outline" disabled={row.status === "revoked"} onClick={() => actionMut.mutate({ op: "suspend", id: row.id! })}>Suspend</Button>
                         )}
-                        <Button size="sm" variant="destructive" disabled={row.status === "revoked" || actionMut.isPending} onClick={() => {
-                          const reason = revokeReason.trim();
-                          if (!reason) {
-                            toast.error("Enter a revoke reason");
-                            return;
-                          }
-                          actionMut.mutate({ op: "revoke", id: row.id!, reason });
+                        <Button size="sm" variant="destructive" disabled={row.status === "revoked"} onClick={() => {
+                          if (confirm("Revoke this license on all devices?")) actionMut.mutate({ op: "revoke", id: row.id! });
                         }}>
                           <Ban className="mr-1 h-3.5 w-3.5" />Revoke
                         </Button>

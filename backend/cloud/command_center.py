@@ -189,46 +189,20 @@ class CommandCenter:
             if not did or did in seen:
                 continue
             seen.add(did)
-            device_params = dict(params or {})
-            if command == 'extend_license':
-                try:
-                    from backend.cloud.lease_signer import issue_lease
-                    from backend.cloud.platform_service import service_select as _select
-                    lic_rows = _select(
-                        'licenses',
-                        f'id=eq.{quote(str(license_id), safe="")}&select=org_id,plan,expires_at&limit=1',
-                    ) or []
-                    lic = lic_rows[0] if lic_rows else {}
-                    lease = issue_lease({
-                        'device_id': did,
-                        'org_id': lic.get('org_id') or org_id,
-                        'plan': lic.get('plan') or 'basic',
-                        'status': 'active',
-                        'license_expires_at': device_params.get('expires_at') or lic.get('expires_at'),
-                        'entitlements': ['pos', 'cloud_sync'],
-                    })
-                    if lease:
-                        device_params['signed_lease'] = lease
-                except Exception as exc:
-                    logger.debug('Extend lease was not attached: %s', exc)
-            results.append(self.issue_command(org_id, did, command, device_params, issued_by))
+            results.append(self.issue_command(org_id, did, command, params, issued_by))
         return results
 
     def poll_pending(self, device_id: str) -> list[dict]:
         try:
             from backend.cloud.net_gate import network_up
-            from backend.cloud.platform_service import service_select
-            from backend.cloud.qa_license_store import qa_db_path
-            qa = bool(qa_db_path())
             if not network_up(1.0):
                 return []
-            if not qa:
-                from backend.cloud.platform_service import has_service_role
-                from backend.cloud_backup.paths import load_identity
-                if not has_service_role():
-                    identity = load_identity() or {}
-                    if not str(identity.get('access_token') or '').strip():
-                        return []
+            from backend.cloud.platform_service import has_service_role, service_select
+            from backend.cloud_backup.paths import load_identity
+            if not has_service_role():
+                identity = load_identity() or {}
+                if not str(identity.get('access_token') or '').strip():
+                    return []
             return service_select(
                 'remote_commands',
                 f'device_id=eq.{quote(device_id, safe="")}&status=eq.pending&select=*&order=issued_at.asc',
@@ -351,10 +325,11 @@ class CommandCenter:
             return False, str(e), None
 
     def _cmd_suspend_license(self, params: dict) -> tuple[bool, str, dict | None]:
+        # Treat suspend as soft revoke until unsuspend/renew
         try:
             from licensing.license_engine import LicenseEngine
             eng = LicenseEngine()
-            ok, msg = eng.suspend_from_cloud(reason=params.get('reason') or 'Suspended by MugoByte Platform')
+            ok, msg = eng.revoke_from_cloud(reason=params.get('reason') or 'Suspended by MugoByte Platform')
             return ok, msg, eng.get_status_dict()
         except Exception as e:
             return False, str(e), None
@@ -363,10 +338,6 @@ class CommandCenter:
         try:
             from licensing.license_engine import LicenseEngine
             eng = LicenseEngine()
-            if eng.store.get('revoked'):
-                return False, 'This licence is revoked. An extension cannot restore it.', eng.get_status_dict()
-            if params.get('signed_lease'):
-                eng.remember_signed_lease(str(params.get('signed_lease')))
             days = int(params.get('days') or params.get('extra_days') or 0)
             expires_at = params.get('expires_at')
             ok, msg = eng.extend_from_cloud(

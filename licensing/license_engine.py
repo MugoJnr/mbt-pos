@@ -73,8 +73,6 @@ def _migrate_legacy_lic_store(canonical_dir: str, legacy_dir: str) -> None:
     migration forever, leaving shops stuck on the activation screen after restart.
     """
     try:
-        if os.environ.get('MBT_LICENSE_QA_DB'):
-            return
         if os.path.normcase(os.path.abspath(canonical_dir)) == os.path.normcase(
             os.path.abspath(legacy_dir)
         ):
@@ -719,16 +717,6 @@ def resolve_device_id() -> str:
     Licensed PCs: use whichever id decrypts the stored token (legacy wmic OK).
     Unlicensed PCs: prefer stable MachineGuid fingerprint over stale cache.
     """
-    override = (os.environ.get('MBT_QA_DEVICE_ID') or '').strip()
-    if (
-        override
-        and len(override) == 40
-        and os.environ.get('MBT_TEST_INSTANCE') == '1'
-        and os.environ.get('MBT_LICENSE_QA_DB')
-        and not getattr(sys, 'frozen', False)
-        and (os.environ.get('MBT_ENV') or '').strip().lower() not in ('prod', 'production')
-    ):
-        return override
     _inner, did = _resolve_inner_license_token()
     if _inner and did:
         _write_cached_device_id(did)
@@ -963,32 +951,15 @@ class LicenseStore:
         db.close()
 
     def get(self, key: str, default=None):
-        kind, value = self.get_entry(key)
-        if kind == 'ok':
-            return value
-        return default
-
-    def get_entry(self, key: str):
-        """Return ('missing'|'unreadable'|'ok', value).
-
-        A row that does not decrypt is not the same as a missing row.
-        Callers that trust a signature use this so a broken cache cannot
-        fall through to an older, longer token.
-        """
         try:
-            db = sqlite3.connect(self.db_path)
-            row = db.execute(
-                "SELECT value FROM license_data WHERE key=?", (key,)
-            ).fetchone()
+            db  = sqlite3.connect(self.db_path)
+            row = db.execute("SELECT value FROM license_data WHERE key=?", (key,)).fetchone()
             db.close()
-        except Exception:
-            return 'missing', None
-        if not row:
-            return 'missing', None
-        dec = decrypt_payload(row[0], self.device_id)
-        if not dec or 'v' not in dec:
-            return 'unreadable', None
-        return 'ok', dec['v']
+            if row:
+                dec = decrypt_payload(row[0], self.device_id)
+                return dec['v'] if dec else default
+        except Exception: pass
+        return default
 
     def log(self, event: str, detail: str = ''):
         try:
@@ -1148,11 +1119,6 @@ class LicenseEngine:
         self._license_data = {}
         self._last_sync    = 0
         self._tamper_count = 0
-        self._lease_block = ''
-        self._lease_status = ''
-        self._lease_not_after = 0
-        self._lease_issued_at = 0
-        self._entitlement_source = 'legacy'
         self._lock         = threading.Lock()
         # MBT-033: with a pinned Portal public key the signed lease decides.
         self._lease_mode     = _lease.lease_enforcement_active()
@@ -1183,21 +1149,11 @@ class LicenseEngine:
             self.store = LicenseStore(self.device_id)
         token = inner or self.store.get('license_token')
         if not token:
-            # A signed lease is enough on its own. A local revoked flag is not.
-            if self._lease_row_present():
-                self._license_data = {}
-                self._evaluate_state()
-                return
             # Revoke must survive revalidate() — empty token alone looks
             # like "never activated" and would skip the revoked hard-lock UI.
             if self.store.get('revoked'):
                 self._license_data = {}
                 self._state = STATE_INACTIVE
-                return
-            if self.store.get('suspended'):
-                self._license_data = {}
-                self._state = STATE_INACTIVE
-                self._lease_block = 'suspended'
                 return
             # A copied licence store is encrypted for another device. The row
             # is present, but this computer cannot read it. That is not a
@@ -1220,10 +1176,6 @@ class LicenseEngine:
 
         data = decrypt_payload(token, self.device_id)
         if not data:
-            if self._lease_row_present():
-                self._license_data = {}
-                self._evaluate_state()
-                return
             # Token exists but cannot be decrypted with THIS device's key
             # → either tampered, or DB was copied from a different machine
             self._license_data = {}
@@ -1234,10 +1186,6 @@ class LicenseEngine:
 
         # Hard device binding check — device_id baked into token
         if data.get('device_id') != self.device_id:
-            if self._lease_row_present():
-                self._license_data = {}
-                self._evaluate_state()
-                return
             self._license_data = {}
             self._state = STATE_TAMPERED
             self.store.set('tampered', True)
@@ -1408,17 +1356,10 @@ class LicenseEngine:
 
     def _evaluate_legacy_state(self):
         if not self._license_data:
-            if self.store.get('revoked'):
-                self._state = STATE_INACTIVE
-            elif self.store.get('suspended'):
-                self._state = STATE_INACTIVE
-                self._lease_block = 'suspended'
-            else:
-                self._state = STATE_UNACTIVATED
+            self._state = STATE_INACTIVE if self.store.get('revoked') else STATE_UNACTIVATED
             return
 
-        from backend.cloud.qa_license_store import observed_unix_now
-        local_now  = observed_unix_now()
+        local_now  = int(time.time())
         last_local = int(self.store.get('last_checked_ts', 0) or 0)
 
         # A short CMOS lag must not be treated as an attack. A backward clock
@@ -1684,8 +1625,6 @@ class LicenseEngine:
             self.store.set('revoked', False)
             if license_key:
                 self.store.set('cloud_license_key', license_key)
-            if signed_lease:
-                self.remember_signed_lease(signed_lease)
             self._license_data = lic
             self._tamper_count = 0
             self._evaluate_state()
@@ -1758,7 +1697,6 @@ class LicenseEngine:
         """Trusted cloud/admin revoke — no local signature required."""
         with self._lock:
             self.store.set('license_token', '')
-            self.store.set('signed_lease', '')
             self.store.set('tampered', False)
             self.store.set('revoked', True)
             self.store.set('cloud_license_key', '')
@@ -1774,19 +1712,6 @@ class LicenseEngine:
             self.store.log('REVOKED', reason)
         return True, "License revoked."
 
-    def suspend_from_cloud(self, reason: str = 'Suspended by MugoByte Platform') -> Tuple[bool, str]:
-        """Block this till until the portal restores the licence. Records stay."""
-        with self._lock:
-            self.store.set('license_token', '')
-            self.store.set('signed_lease', '')
-            self.store.set('suspended', True)
-            self.store.set('revoked', False)
-            self._license_data = {}
-            self._state = STATE_INACTIVE
-            self._lease_block = 'suspended'
-            self.store.log('SUSPENDED', reason)
-        return True, "Licence suspended."
-
     def extend(self, extra_days: int, sig: str) -> Tuple[bool, str]:
         raw = f"extend:{extra_days}:{self.device_id}".encode()
         if not _verify_sig(raw, sig):
@@ -1800,19 +1725,12 @@ class LicenseEngine:
             if not self._license_data and not expires_at:
                 return False, "No active license to extend."
             local_now = int(time.time())
-            if self.store.get('revoked'):
-                return False, "This licence is revoked. An extension cannot restore it."
-            if self.store.get('suspended'):
-                return False, "This licence is suspended. Restore it before extending."
             if expires_at:
                 try:
                     exp = datetime.fromisoformat(str(expires_at).replace('Z', '+00:00'))
                     new_exp = int(exp.timestamp())
                 except Exception:
                     return False, "Invalid expires_at from cloud"
-                current_exp = int((self._license_data or {}).get('expires_at') or 0)
-                if current_exp and new_exp < current_exp:
-                    return False, "The extension date is earlier than the current expiry."
                 if not self._license_data:
                     # Rebuild minimal license from cloud renew
                     self._license_data = {
@@ -1834,6 +1752,7 @@ class LicenseEngine:
             )
             token = encrypt_payload(self._license_data, self.device_id)
             self.store.set('license_token', token)
+            self.store.set('revoked', False)
             self.store.set('tampered', False)
             if local_now > self.store.get('highest_ts_seen', 0):
                 self.store.set('highest_ts_seen', local_now)
@@ -1861,20 +1780,13 @@ class LicenseEngine:
             status = (payload or {}).get('status') or message
             msg_l = str(message or '').lower()
             st_l = str(status).lower()
-            if st_l == 'suspended' or 'suspended' in msg_l:
-                self.suspend_from_cloud(reason=f'Cloud validation failed: {message or status}')
-                return False, message or 'Licence suspended'
-            if st_l == 'revoked' or 'revoked' in msg_l:
+            if st_l in ('revoked', 'suspended') or 'revoked' in msg_l or 'suspended' in msg_l:
                 self.revoke_from_cloud(reason=f'Cloud validation failed: {message or status}')
                 return False, message or 'License invalid on cloud'
             self.store.set('requires_online', True)
             self.store.log('CLOUD_VALIDATE_FAIL', message or str(status))
             return False, message or 'Cloud validation failed'
-        self.store.set('revoked', False)
-        self.store.set('suspended', False)
-        if payload and payload.get('signed_lease'):
-            self.remember_signed_lease(str(payload.get('signed_lease') or ''))
-        # Sync expiry from cloud if provided. A signed lease still caps it.
+        # Sync expiry from cloud if provided
         if payload and payload.get('expires_at'):
             try:
                 self.extend_from_cloud(0, reason='Cloud revalidation sync', expires_at=payload['expires_at'])
@@ -2309,16 +2221,6 @@ def protected_write_block_reason(engine=None) -> str:
     try:
         if eng.is_valid:
             return ''
-        if getattr(eng, '_lease_block', '') == 'suspended' or eng.store.get('suspended'):
-            return (
-                "Licence suspended. Shop changes are blocked. "
-                "Your shop data is unchanged. An administrator can restore this licence."
-            )
-        if getattr(eng, '_lease_block', '') == 'clock':
-            return (
-                "This computer's clock is behind the licence. Shop changes are blocked. "
-                "Your shop data is unchanged. Correct the clock or reconnect to renew."
-            )
         state = eng.state
         if state == STATE_EXPIRED:
             if getattr(eng, '_needs_online', False):

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import re
 import secrets
@@ -22,29 +21,6 @@ logger = logging.getLogger('cloud.license')
 def _utc_stamp() -> str:
     """A real UTC instant. Naive local time was being stored with a +00:00 label."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def _licence_now_utc() -> datetime:
-    """Current UTC instant. An isolated QA portal may shift this with its clock file."""
-    try:
-        from backend.cloud.qa_license_store import qa_clock_utc
-        shifted = qa_clock_utc()
-        if shifted is not None:
-            return shifted
-    except Exception:
-        pass
-    return datetime.now(timezone.utc)
-
-
-def _as_utc(value) -> datetime:
-    """Parse a licence instant as UTC. A trailing Z is UTC, not local time."""
-    if isinstance(value, datetime):
-        dt = value
-    else:
-        dt = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 PLANS = {
     'trial': {'days': 30, 'max_devices': 1, 'max_products': 100, 'max_users': 2},
@@ -118,32 +94,6 @@ def generate_license_key(plan: str = 'trial', product_id: str | None = None) -> 
     # three-group keys stay valid: nothing parses the group count.
     token = secrets.token_hex(10).upper()
     return 'MBT-' + prefix + '-' + '-'.join(token[i:i + 4] for i in range(0, 20, 4))
-
-
-def _with_signed_lease(payload: dict, lic: dict, device_id: str) -> dict:
-    """Attach a signed lease when this server holds the private key.
-
-    Missing key or a signing error leaves the existing activation result
-    unchanged. An unsigned lease is never added.
-    """
-    try:
-        from backend.cloud.lease_signer import issue_lease
-        token = issue_lease({
-            'device_id': device_id,
-            'org_id': (lic or {}).get('org_id') or '',
-            'plan': (lic or {}).get('plan') or 'basic',
-            'status': 'active',
-            'license_expires_at': (lic or {}).get('expires_at'),
-            'entitlements': ['pos', 'cloud_sync'],
-        })
-    except Exception as exc:
-        logger.warning('Signed lease was not issued: %s', exc)
-        token = None
-    if not token:
-        return payload
-    issued = dict(payload)
-    issued['signed_lease'] = token
-    return issued
 
 
 def generate_activation_token(license_key: str, device_id: str, secret: str = '') -> str:
@@ -637,12 +587,6 @@ class CloudLicenseServer:
 
         inactive = self._find_activation(lic['id'], expanded, active_only=False, expand=False)
         if inactive and not inactive.get('is_active', True):
-            # Reuse a released seat only while one is free. A one-seat move
-            # must not let the old computer turn itself back on beside the
-            # computer that now holds the seat.
-            max_dev = int(lic.get('max_devices') or 1)
-            if self._count_active_seats(lic['id']) >= max_dev:
-                return False, f'Device limit reached ({max_dev})', None
             canonical = self._pick_canonical_device_id(expanded or ids)
             return self._reactivate_seat(
                 lic, inactive, canonical or str(inactive.get('device_id') or ''), actor=actor,
@@ -680,8 +624,7 @@ class CloudLicenseServer:
             'device_id': device_id,
             'actor_email': actor or None,
         })
-        payload = {'token': token, 'plan': lic['plan'], 'expires_at': lic.get('expires_at')}
-        return True, 'Activated', _with_signed_lease(payload, lic, canonical_id or device_id)
+        return True, 'Activated', {'token': token, 'plan': lic['plan'], 'expires_at': lic.get('expires_at')}
 
     def validate(self, license_key: str, device_id: str,
                  device_aliases: list | None = None) -> tuple[bool, str, dict | None]:
@@ -712,7 +655,6 @@ class CloudLicenseServer:
             'expires_at': lic.get('expires_at'),
             'max_devices': lic.get('max_devices'),
         }
-        return True, 'Valid', _with_signed_lease(payload, lic, device_id)
 
     def lease_for_device(self, license_key: str, device_id: str,
                          device_aliases: list | None = None,
@@ -837,38 +779,27 @@ class CloudLicenseServer:
             self._update('license_activations', f'license_id=eq.{_pg_eq(license_id)}', {'is_active': False})
         except Exception as e:
             logger.warning('revoke activations clear failed: %s', e)
-        self._log_history(license_id, 'revoked', actor, {'reason': str(reason or '').strip()})
+        self._log_history(license_id, 'revoked', actor)
         return True
 
     def renew(self, license_id: str, days: int = 30, actor: str | None = None) -> bool:
         rows = self._rows('licenses', f'id=eq.{_pg_eq(license_id)}&select=expires_at')
         if not rows:
-            return False, 'License not found'
-        status = str(rows[0].get('status') or 'active').lower()
-        if status == 'revoked':
-            return False, 'A revoked licence cannot be extended. Issue a new licence.'
-        if status == 'suspended':
-            return False, 'Restore the suspended licence before extending it.'
-        now = _licence_now_utc()
+            return False
         current = rows[0].get('expires_at')
         try:
-            base = _as_utc(current) if current else now
+            base = datetime.fromisoformat(str(current).replace('Z', '')) if current else datetime.now()
         except Exception:
-            base = now
-        if base < now:
-            base = now
+            base = datetime.now()
+        if base < datetime.now():
+            base = datetime.now()
         new_expiry = base + timedelta(days=days)
         self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {
             'expires_at': new_expiry.isoformat(),
             'status': 'active',
         })
-        self._log_history(license_id, 'renewed', actor, {
-            'days': days,
-            'previous_expiry': str(current or ''),
-            'new_expiry': new_expiry.replace(microsecond=0).isoformat(),
-            'idempotency_key': key,
-        })
-        return True, new_expiry.replace(microsecond=0).isoformat()
+        self._log_history(license_id, 'renewed', actor, {'days': days, 'new_expiry': new_expiry.isoformat()})
+        return True
 
     def transfer_device(self, license_id: str, old_device_id: str, new_device_id: str, actor: str | None = None) -> tuple[bool, str, bool]:
         from urllib.parse import quote
