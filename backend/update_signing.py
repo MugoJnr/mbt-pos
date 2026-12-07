@@ -33,9 +33,23 @@ SIGNATURE_SUFFIXES = ('.sig',)
 PUBKEY_FILE_NAME = 'update_pubkey.pem'
 HELPER_PUBKEY_XML_NAME = 'update_pubkey.xml'
 
-# Release public keys (PEM). Empty until the owner creates the offline
-# release key with scripts/sign_update_release.py and ships the public half.
-PINNED_PUBLIC_KEYS_PEM: tuple[str, ...] = ()
+# Release public keys (PEM). Same key as deploy/update_pubkey.pem and
+# deploy/update_pubkey.xml (the SYSTEM helper's copy). The private half signs
+# releases with scripts/sign_update_release.py and never ships.
+PINNED_PUBLIC_KEYS_PEM: tuple[str, ...] = (
+    """-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAq4Ia4fTzsr7X7WRpfD5i
+jeyD3A5ejm0bHsNURAYvMoTZM0qjG3xhaBg3CSZtJp7AqUo07yWZ/tdLy9lgnpxf
+ciL+xgYaPKH9pvXRzcgQ/w+xou0Q3u+WdaHVAw37lMnBtXQ4wXbTEI0Lvk9NeaI9
+fxEVn+hwsM7iIJyUBPvn7HQ0/nDlseiwydv1I6mH+zhEk8q5gwmQlnXcuT+/ks+f
+nBnyNRVneCl/3tlV4/2sJABUBp00arJsfqd9lvb8L+UdBfOfNSiOTxf0TowsUVrY
+KZ3LUckszqzN02Dwal4gY7KusowbD/lc90Js0+D/XtUQmWMvxi0ZHr1GaIWuyTxa
+PI1LuKhLUVvghv51Lpm/gfL2ijyX6yzUUkU4hpPp6U6MKgS4k/DXfCyANE22vsMY
+BdAurQ0B9KGVoKh/5xa+9yXIZ/4CkRF8L+d80SExggSGhTfLBF85jTlfrl59HGiK
+NxMA1ceQRI5p7V7MJi3bj/bU/BZY6EtdxGthMylU+85pAgMBAAE=
+-----END PUBLIC KEY-----
+""",
+)
 
 _SHA_RE = re.compile(r'^[0-9a-f]{64}$')
 _VER_RE = re.compile(r'^[0-9][0-9.]{0,31}$')

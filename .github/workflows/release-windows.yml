@@ -1,0 +1,155 @@
+# Build, sign and publish one MBT POS desktop release.
+#
+# Run it from the Actions tab (Run workflow) on main and give the ref to
+# build. The version comes from version.json at that ref; bump it there first.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   RELEASES_REPO_TOKEN        fine-grained PAT, Contents read/write on MugoJnr/mbt-pos-releases only
+#   MBT_UPDATE_SIGNING_KEY     release signing private key PEM (encrypted, RSA-3072)
+#   MBT_UPDATE_KEY_PASSPHRASE  passphrase for that key
+#   MBT_SUPABASE_SERVICE_KEY   Portal service_role key, used only to write the app_updates row
+#
+# The job refuses to publish without a signature that verifies against the
+# public key shipped in deploy/update_pubkey.pem, because tills from 3.1.101
+# install silently only a signed release.
+
+name: Release Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build (version.json there is the release version)
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      MBT_SUPABASE_URL: https://mxfvbylmlynotvghnzqg.supabase.co
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check required secrets
+        shell: pwsh
+        env:
+          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          MBT_UPDATE_SIGNING_KEY: ${{ secrets.MBT_UPDATE_SIGNING_KEY }}
+          MBT_UPDATE_KEY_PASSPHRASE: ${{ secrets.MBT_UPDATE_KEY_PASSPHRASE }}
+          MBT_SUPABASE_SERVICE_KEY: ${{ secrets.MBT_SUPABASE_SERVICE_KEY }}
+        run: |
+          $missing = @()
+          foreach ($n in 'RELEASES_REPO_TOKEN','MBT_UPDATE_SIGNING_KEY','MBT_UPDATE_KEY_PASSPHRASE','MBT_SUPABASE_SERVICE_KEY') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n))) { $missing += $n }
+          }
+          if ($missing.Count -gt 0) { throw "Missing repository secrets: $($missing -join ', ')" }
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.0,<7.0" pyserial
+
+      - name: Unit tests for the updater and release scripts
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/test_public_release_feed.py tests/test_release_signing_pipeline.py tests/test_authz_hardening_mbt009_update_signature.py
+
+      - name: Download cloudflared
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "tools\cloudflared.exe"
+          if (-not (Test-Path "tools\cloudflared.exe")) { throw "cloudflared download failed" }
+
+      - name: Build web dashboards
+        shell: cmd
+        run: build_web.bat
+
+      - name: Confirm secrets are not bundled
+        run: |
+          python -c "from config.deploy import verify_installer_bundle; ok,msg=verify_installer_bundle(); print(msg); raise SystemExit(0 if ok else 1)"
+
+      - name: Build MBT_POS.exe
+        run: python -m PyInstaller --noconfirm --clean mbt_pos.spec
+
+      - name: Embed runtime manifest
+        run: python scripts/publish_release_3.py --embed-before-nsis
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --yes --no-progress
+
+      - name: Build MBT_POS_Setup.exe
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe"
+          )
+          $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) { throw "makensis.exe was not installed" }
+          & $makensis installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit $LASTEXITCODE" }
+          $setup = Get-Item "dist\MBT_POS_Setup.exe"
+          if ($setup.Length -lt 50000000) { throw "installer is too small ($($setup.Length) bytes)" }
+          Write-Host "installer bytes=$($setup.Length)"
+
+      - name: Stamp checksum, sign and verify
+        shell: pwsh
+        env:
+          MBT_UPDATE_SIGNING_KEY: ${{ secrets.MBT_UPDATE_SIGNING_KEY }}
+          MBT_UPDATE_KEY_PASSPHRASE: ${{ secrets.MBT_UPDATE_KEY_PASSPHRASE }}
+        run: |
+          $key = Join-Path $env:RUNNER_TEMP "update_signing_private.pem"
+          Set-Content -LiteralPath $key -Value $env:MBT_UPDATE_SIGNING_KEY -NoNewline -Encoding ascii
+          try {
+            python scripts/publish_release_3.py --stamp-only --sign --key $key
+            if ($LASTEXITCODE -ne 0) { throw "signing failed with exit $LASTEXITCODE" }
+          } finally {
+            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+          }
+          python scripts/verify_installer_integrity.py
+          if ($LASTEXITCODE -ne 0) { throw "installer integrity check failed" }
+
+      - name: Publish to both GitHub repositories and the Portal
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          MBT_SUPABASE_SERVICE_KEY: ${{ secrets.MBT_SUPABASE_SERVICE_KEY }}
+          MBT_ALLOW_LIVE_SCRIPTS: "1"
+          MBT_CONFIRM_PRODUCTION: mxfvbylmlynotvghnzqg.supabase.co
+        run: |
+          python scripts/publish_release_3.py --publish
+          if ($LASTEXITCODE -ne 0) { throw "publish failed with exit $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mbt-pos-installer
+          path: |
+            dist/MBT_POS_Setup.exe
+            dist/MBT_POS_Setup.exe.sha256
+            dist/MBT_POS_Setup.exe.sig
+          if-no-files-found: ignore
+          retention-days: 14

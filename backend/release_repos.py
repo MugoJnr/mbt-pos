@@ -19,9 +19,12 @@ LEGACY_RELEASE_REPO = "MugoJnr/mbt-pos"
 RELEASE_REPOS = (PUBLIC_RELEASE_REPO, LEGACY_RELEASE_REPO)
 
 # Names that are safe to copy onto the public releases repository.
+SIGNATURE_ASSET_NAME = "MBT_POS_Setup.exe.sig"
+
 MIRROR_ASSET_NAMES = frozenset({
     "MBT_POS_Setup.exe",
     "MBT_POS_Setup.exe.sha256",
+    "MBT_POS_Setup.exe.sig",
     "MBT_POS_Setup.sha256",
     "checksums.sha256",
     "SHA256SUMS",

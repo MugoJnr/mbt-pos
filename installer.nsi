@@ -10,8 +10,8 @@
 ;=============================================================================
 ; General Settings
 ;=============================================================================
-!define APP_VERSION "3.1.100"
-!define APP_VERSION_QUAD "3.1.100.0"
+!define APP_VERSION "3.1.101"
+!define APP_VERSION_QUAD "3.1.101.0"
 Unicode True
 Name "MBT POS"
 OutFile "dist\MBT_POS_Setup.exe"
@@ -153,8 +153,8 @@ Section "MBT POS" SecMain
     File "deploy\register_update_helper.ps1"
     ; Release public key (MBT-009). Without it the helper refuses every job
     ; and updates go through the UAC prompt instead.
-    File /nonfatal "deploy\update_pubkey.xml"
-    File /nonfatal "deploy\update_pubkey.pem"
+    File "deploy\update_pubkey.xml"
+    File "deploy\update_pubkey.pem"
     SetOutPath "$INSTDIR"
 
     ; Job exchange folder for the SYSTEM helper. Users may write jobs; the

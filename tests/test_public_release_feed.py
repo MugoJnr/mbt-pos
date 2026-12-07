@@ -258,8 +258,11 @@ class PublishMirrorTests(unittest.TestCase):
             sidecar = Path(td) / "MBT_POS_Setup.exe.sha256"
             setup.write_bytes(b"installer")
             sidecar.write_text(CHECKSUM + "  MBT_POS_Setup.exe\n")
+            signature = Path(td) / "MBT_POS_Setup.exe.sig"
+            signature.write_text("c2ln\n")
             with patch.object(publish, "SETUP", setup), \
                     patch.object(publish, "SIDECAR", sidecar), \
+                    patch.object(publish, "SIGNATURE", signature), \
                     patch.object(publish, "_release_exists", return_value=False), \
                     patch.object(publish.subprocess, "check_call", side_effect=fake_call):
                 publish.publish_public_release(
