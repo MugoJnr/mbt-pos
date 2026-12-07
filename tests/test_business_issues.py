@@ -316,11 +316,23 @@ class IssueRuleTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT cost_price FROM products WHERE id=1").fetchone()[0], 40)
 
     def test_expiry_write_off_touches_only_the_expired_batch(self):
+        from datetime import timedelta
+        from desktop.utils.shop_time import shop_today
+        today = shop_today()
+        expired_on = (today - timedelta(days=30)).isoformat()
+        near_on = (today + timedelta(days=3)).isoformat()
+        later_on = (today + timedelta(days=40)).isoformat()
         self.db.execute("ALTER TABLE cost_layers ADD COLUMN expiry_date TEXT")
         self.db.execute("INSERT INTO products VALUES (1,'Feed','F',80,40,62,'kg',1)")
-        self.db.execute("INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (1,1,12,100,'2020-01-01')")
-        self.db.execute("INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (2,1,20,110,'2026-12-01')")
-        self.db.execute("INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (3,1,30,120,'2027-06-01')")
+        self.db.execute(
+            "INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (1,1,12,100,?)",
+            (expired_on,))
+        self.db.execute(
+            "INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (2,1,20,110,?)",
+            (near_on,))
+        self.db.execute(
+            "INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (3,1,30,120,?)",
+            (later_on,))
         self.db.commit()
         scan(self.db)
         codes = {(item["rule_code"], item["entity_id"]) for item in list_issues(self.db, ADMIN)}
