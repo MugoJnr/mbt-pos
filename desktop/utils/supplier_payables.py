@@ -241,7 +241,8 @@ def _actor(api) -> dict:
 
 
 def record_payment(api, supplier_id, amount, *, method="cash", reference="", notes="",
-                   mode="oldest", allocations=None, client_token="", paid_at="") -> dict:
+                   mode="oldest", allocations=None, client_token="", paid_at="",
+                   allow_overpay=False) -> dict:
     from desktop.utils.security import has_permission
     if not has_permission(_actor(api), "supplier.pay"):
         return {"error": "You cannot record a supplier payment.", "status": 403}
@@ -312,6 +313,19 @@ def record_payment(api, supplier_id, amount, *, method="cash", reference="", not
                     continue
                 chosen.append((int(invoice["id"]), part))
                 left = money(left - part)
+        owed = money(sum(money(part) for _receipt_id, part in chosen))
+        extra = money(amount - owed)
+        if extra > 0.009 and not allow_overpay:
+            db.rollback()
+            return {
+                "error": (
+                    f"This payment is {extra:,.2f} more than {supplier['name']} is owed. "
+                    "Confirm it to leave the extra as supplier credit."
+                ),
+                "status": 409,
+                "overpayment": extra,
+                "supplier_name": supplier["name"],
+            }
         who = getattr(api, "_username", "") or getattr(api, "_role", "") or "staff"
         saved = _insert_payment(
             db, supplier_id=supplier_id, amount=amount, method=method,
@@ -677,7 +691,7 @@ def update_receipt_header(api, receipt_id, *, reference=None, notes=None, due_da
         db.close()
 
 
-def request_delivery_action(api, receipt_id, kind, reason, requested_date="") -> dict:
+def request_delivery_action(api, receipt_id, kind, reason, requested_date="", pin="") -> dict:
     from desktop.utils.security import has_permission
     role = (getattr(api, "_role", "") or "").lower()
     if not has_permission(_actor(api), "supplier.request"):
@@ -692,7 +706,7 @@ def request_delivery_action(api, receipt_id, kind, reason, requested_date="") ->
         return {"error": "Enter the requested date as YYYY-MM-DD.", "status": 400}
     if role == "superadmin":
         if kind == "void":
-            saved = api.reverse_stock_receipt(int(receipt_id), reason=reason)
+            saved = api.reverse_stock_receipt(int(receipt_id), reason=reason, pin=pin)
         else:
             saved = backdate_receipt(api, int(receipt_id), requested_date, reason)
         if not isinstance(saved, dict):
@@ -933,6 +947,35 @@ def return_receipt_line(api, receipt_id, product_id, quantity, *, reason="", pin
              f"{prod['name']} returned {qty:g}. Received stays {received:g}. Net {net:g}.",
              getattr(api, "_user_id", None), getattr(api, "_username", ""), token or None, now),
         )
+        returned_cost = money(qty * float(line["unit_cost"] or 0))
+        if returned_cost > 0:
+            from desktop.utils.accounting_engine import post_journal, seed_chart_of_accounts
+            seed_chart_of_accounts(db)
+            posted = post_journal(
+                db,
+                [
+                    {
+                        "account_code": "2000",
+                        "debit": returned_cost,
+                        "memo": f"Return to supplier {header['receipt_number']}",
+                    },
+                    {
+                        "account_code": "1200",
+                        "credit": returned_cost,
+                        "memo": f"Inventory returned {prod['name']}",
+                    },
+                ],
+                description=f"Return to supplier {header['receipt_number']}",
+                entry_date=_today(),
+                source_module="stock_receipts",
+                source_id=f"return:{header['id']}:{line['id']}:{now}",
+                entry_type="supplier_return",
+                user_id=getattr(api, "_user_id", None),
+                username=getattr(api, "_username", "") or "",
+            )
+            if posted.get("error"):
+                db.rollback()
+                return {"error": posted["error"], "status": 500}
         db.commit()
         _audit(getattr(api, "_user_id", None), getattr(api, "_username", ""),
                "SUPPLIER_RETURN", "inventory", f"receipt={header['receipt_number']} qty={qty}")

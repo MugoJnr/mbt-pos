@@ -139,6 +139,10 @@ class _NewSupplierDialog(QDialog):
         self._name.setPlaceholderText('Supplier name')
         self._name.setMinimumHeight(40)
         lay.addWidget(self._name)
+        self._phone = QLineEdit()
+        self._phone.setPlaceholderText('Phone')
+        self._phone.setMinimumHeight(40)
+        lay.addWidget(self._phone)
         row = QHBoxLayout()
         cancel = SecondaryBtn('Cancel', 40)
         cancel.clicked.connect(self.reject)
@@ -161,6 +165,9 @@ class _NewSupplierDialog(QDialog):
 
     def supplier_name(self) -> str:
         return self._name.text().strip()
+
+    def supplier_phone(self) -> str:
+        return self._phone.text().strip()
 
 
 class ReceiveStockDialog(QDialog):
@@ -202,7 +209,11 @@ class ReceiveStockDialog(QDialog):
         sup_col = QVBoxLayout(sup_host)
         sup_col.setContentsMargins(0, 0, 0, 0)
         sup_col.setSpacing(6)
-        self._sup = SearchableSelect(placeholder='Search suppliers', items=supplier_items)
+        self._sup = SearchableSelect(
+            placeholder='No suppliers yet — create one' if not supplier_items else 'Search suppliers',
+            items=supplier_items,
+        )
+        self._sup.set_empty_label('Create a supplier')
         self._sup.setMinimumHeight(40)
         self._sup.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         new_sup = SecondaryBtn('New supplier', 36)
@@ -444,7 +455,7 @@ class ReceiveStockDialog(QDialog):
             if label.strip().lower() == name.lower():
                 self._reload_suppliers(sid)
                 return
-        res = self.api.create_supplier({'name': name})
+        res = self.api.create_supplier({'name': name, 'phone': dlg.supplier_phone()})
         if not (res and res.get('success')):
             QMessageBox.warning(self, 'Supplier', (res or {}).get('error', 'Could not add the supplier.'))
             return
@@ -658,8 +669,12 @@ class ReceiveStockDialog(QDialog):
             table.setItem(i, 1, QTableWidgetItem(str(row.get('supplier_name') or '')))
             table.setItem(i, 2, QTableWidgetItem(_money(row.get('grand_total'))))
             table.setItem(i, 3, QTableWidgetItem(_money(row.get('amount_paid'))))
-            table.setItem(i, 4, QTableWidgetItem(_money(row.get('outstanding'))))
             status = row.get('payment_status') or row.get('status') or 'posted'
+            outstanding = row.get('outstanding')
+            if str(row.get('status') or '').lower() == 'reversed':
+                status = 'VOIDED'
+                outstanding = 0
+            table.setItem(i, 4, QTableWidgetItem(_money(outstanding)))
             table.setItem(i, 5, QTableWidgetItem(str(status)))
             table.item(i, 0).setData(Qt.UserRole, row.get('id'))
         table.cellDoubleClicked.connect(lambda *_: open_selected())
@@ -782,9 +797,10 @@ class DeliveryReceiptDialog(QDialog):
             after = line.get('new_stock')
             table.setItem(i, 5, QTableWidgetItem('—' if before is None else _qty(before)))
             table.setItem(i, 6, QTableWidgetItem('—' if after is None else _qty(after)))
+        reversed_delivery = str(self.receipt.get('status') or '').lower() == 'reversed'
         paid = _money(self.receipt.get('amount_paid'))
-        outstanding = _money(self.receipt.get('outstanding'))
-        pay_status = self.receipt.get('payment_status') or 'UNPAID'
+        outstanding = '0.00' if reversed_delivery else _money(self.receipt.get('outstanding'))
+        pay_status = 'VOIDED' if reversed_delivery else (self.receipt.get('payment_status') or 'UNPAID')
         total = QLabel(
             f"Invoice {_money(self.receipt.get('grand_total'))}    "
             f"Paid {paid}    Outstanding {outstanding}    {pay_status}"
@@ -886,16 +902,28 @@ class DeliveryReceiptDialog(QDialog):
             self.accept()
 
     def _pay(self):
-        from PyQt5.QtWidgets import QInputDialog
-        amount, ok = QInputDialog.getDouble(
-            self, 'Supplier payment', 'Amount to pay on this invoice',
-            float(self.receipt.get('outstanding') or 0), 0, 99999999, 2,
-        )
-        if not ok or amount <= 0:
+        from desktop.dialogs.supplier_payment_dialog import prompt_supplier_payment
+        if str(self.receipt.get('status') or '').lower() == 'reversed':
+            QMessageBox.warning(self, 'Payment', 'A voided delivery cannot be paid.')
             return
+        chosen = prompt_supplier_payment(
+            self,
+            supplier_name=str(self.receipt.get('supplier_name') or 'Supplier'),
+            outstanding=float(self.receipt.get('outstanding') or 0),
+        )
+        if not chosen:
+            return
+        amount = chosen['amount']
+        receipt_id = self.receipt.get('id') or self.receipt.get('receipt_id')
+        if not receipt_id:
+            QMessageBox.warning(self, 'Payment', 'This delivery has no invoice to allocate the payment to.')
+            return
+        owed = float(self.receipt.get('outstanding') or self.receipt.get('grand_total') or 0)
         res = self.api.record_supplier_payment(
-            self.receipt.get('supplier_id'), amount, method='cash', mode='manual',
-            allocations=[{'receipt_id': self.receipt.get('id'), 'amount': amount}],
+            self.receipt.get('supplier_id'), amount,
+            method=chosen['method'], reference=chosen['reference'],
+            mode='manual', allow_overpay=bool(chosen.get('allow_overpay')),
+            allocations=[{'receipt_id': int(receipt_id), 'amount': min(amount, owed)}],
         )
         if not res or not res.get('success'):
             QMessageBox.warning(self, 'Payment', (res or {}).get('error', 'Could not record the payment.'))
@@ -931,15 +959,23 @@ class DeliveryReceiptDialog(QDialog):
         self._reload()
 
     def _void(self):
-        from PyQt5.QtWidgets import QInputDialog, QLineEdit
+        from PyQt5.QtWidgets import QInputDialog, QLineEdit, QMessageBox
+        number = self.receipt.get('receipt_number') or 'this delivery'
+        confirm = QMessageBox.question(
+            self, 'Void this delivery?',
+            f'Void {number}? Stock, the supplier balance, and the journal entry are reversed.',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
         reason, ok = QInputDialog.getText(self, 'Void delivery', 'Reason')
         if not ok or not reason.strip():
             return
-        pin = ''
-        if (getattr(self.api, '_role', '') or '').lower() != 'superadmin':
-            pin, ok = QInputDialog.getText(self, 'Void delivery', 'Super-Admin PIN', QLineEdit.Password)
-            if not ok:
-                return
+        pin, ok = QInputDialog.getText(
+            self, 'Void delivery', 'Super Admin PIN', QLineEdit.Password,
+        )
+        if not ok or not str(pin or '').strip():
+            return
         res = self.api.reverse_stock_receipt(self.receipt.get('id'), reason=reason.strip(), pin=pin)
         if not res or not res.get('success'):
             QMessageBox.warning(self, 'Void', (res or {}).get('error', 'Could not void the delivery.'))

@@ -1073,6 +1073,19 @@ class SalesTab(QWidget):
             cfg = {}
         method = self._pay.currentText() if hasattr(self, '_pay') else 'Cash'
         credit = float(self._credit_to_apply or 0)
+        # A credit sale has no cash tender. Rounding must not change that total.
+        if self._is_credit_sale():
+            cart_total = round(max(0.0, float(self._subtotal) - float(self._discount)) + float(self._tax), 2)
+            info = {
+                'adjustment': 0.0, 'applied': False, 'amount_due': cart_total,
+                'cart_total': cart_total, 'original_due': cart_total,
+                'original': cart_total, 'cash_original': 0.0, 'cash_rounded': 0.0,
+                'electronic': 0.0, 'rounded_total': cart_total,
+            }
+            self._rounding_info = info
+            self._original_total = cart_total
+            self._rounding_adj = 0.0
+            return info
         # Electronic portion only on Cash / Mixed (split tender)
         elec = self._elec_portion() if self._is_split_method(method) else 0.0
         # Mixed always applies cash-portion rounding rules
@@ -1098,7 +1111,8 @@ class SalesTab(QWidget):
         adj = float(info.get('adjustment') or 0)
         # Rounding badge/lines ONLY when Cash/Mixed + enabled + non-zero delta
         show_round = (
-            self._is_split_method(method)
+            not self._is_credit_sale()
+            and self._is_split_method(method)
             and bool(st.get('enabled'))
             and CashRoundingService.should_apply('cash', st)
             and abs(adj) > 0.009
@@ -1522,7 +1536,7 @@ class SalesTab(QWidget):
                 stock_n = 0
             if stock_n <= 0:
                 _sfx('warning')
-                soft_warn(self, f'{(hit.get("name") or "Item")} is out of stock.')
+                self._stock_notice(f'{(hit.get("name") or "Item")} is out of stock. It was not added.')
             else:
                 self._add(hit, from_scan=True)
             self._search.clear()
@@ -1828,6 +1842,55 @@ class SalesTab(QWidget):
         item['total'] = round(gross - disc, 2)
         return item['total']
 
+    def _stock_notice(self, text: str = ''):
+        """Keep a stock message on the sale panel. A toast alone is not enough."""
+        lbl = getattr(self, '_stock_notice_lbl', None)
+        if lbl is None:
+            lbl = QLabel(self)
+            lbl.setWordWrap(True)
+            lbl.setObjectName('stockNotice')
+            self._stock_notice_lbl = lbl
+            host = getattr(self, '_cart_host', None) or self
+            lay = host.layout() if hasattr(host, 'layout') else None
+            if lay is not None:
+                lay.insertWidget(min(1, lay.count()), lbl)
+        if text:
+            lbl.setText(text)
+            lbl.setStyleSheet(
+                'color:#9B1C1C; background:#FEE2E2; font-size:14px; font-weight:700;'
+                ' padding:8px; border-radius:6px;')
+            lbl.show()
+        else:
+            lbl.clear()
+            lbl.hide()
+
+    def _stock_for(self, product_id):
+        for product in getattr(self, 'products', None) or []:
+            try:
+                if int(product.get('id') or 0) == int(product_id or 0):
+                    return float(product.get('stock') or 0)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _cart_stock_block(self) -> str:
+        lines = []
+        seen = {}
+        for item in getattr(self, 'cart', None) or []:
+            pid = item.get('product_id')
+            seen[pid] = seen.get(pid, 0) + float(item.get('quantity') or 0)
+        for pid, qty in seen.items():
+            stock = self._stock_for(pid)
+            if stock is None:
+                continue
+            if qty > stock + 1e-6:
+                name = next((
+                    str(i.get('base_name') or i.get('product_name') or 'Item')
+                    for i in self.cart if i.get('product_id') == pid
+                ), 'Item')
+                lines.append(f'{name} needs {qty:g} but only {stock:g} is in stock.')
+        return ' '.join(lines)
+
     def _add(self, p, from_scan: bool = False):
         if from_scan:
             _sfx('barcode_scan')
@@ -1848,6 +1911,18 @@ class SalesTab(QWidget):
         ), 4)
         step = qty_step_for_unit(p.get('unit'), decimal_qty=p.get('allow_decimal_qty'))
         quantity = 1.0 if current <= 0 else round(current + step, 4)
+        try:
+            stock_n = float(p.get('stock', 0) or 0)
+        except (TypeError, ValueError):
+            stock_n = 0
+        if quantity > stock_n + 1e-6:
+            name = p.get('name') or p.get('product_name') or 'Item'
+            self._stock_notice(
+                f'{name} is out of stock.' if stock_n <= 0
+                else f'{name} only has {stock_n:g} in stock. The sale was not increased.')
+            _sfx('warning')
+            return
+        self._stock_notice('')
         self._replace_product_lines(p, quantity)
 
     def _cart_fg(self):
@@ -2588,37 +2663,56 @@ class SalesTab(QWidget):
         self._recalc()
 
     def _qty(self, idx, v):
-        if 0 <= idx < len(self.cart):
-            from PyQt5.QtWidgets import QMessageBox
-            from desktop.utils.quantities import QuantityError, parse_quantity
-            unit = self.cart[idx].get('unit')
-            try:
-                q = parse_quantity(v, unit, decimal_qty=self.cart[idx].get('allow_decimal_qty'))
-            except QuantityError as exc:
-                message = str(exc)
-                if 'whole units' in message:
-                    name = self.cart[idx].get('product_name') or 'This product'
-                    message = f"'{name}' is sold in whole units."
-                if hasattr(self, '_cart_list'):
-                    self._cart_list.update_row(idx, self.cart[idx])
-                from PyQt5.QtWidgets import QWidget
-                if isinstance(self, QWidget):
-                    QMessageBox.warning(self, 'Quantity', message)
-                return
-            self._cart_select_idx = idx
-            self.cart[idx]['quantity'] = q
-            if self.cart[idx].get('fifo_override'):
-                self._apply_line_total(self.cart[idx])
-                self._refresh_cart()
-                return
-            product_id = self.cart[idx].get('product_id')
-            total = round(sum(
-                float(item.get('quantity') or 0)
-                for item in self.cart
-                if item.get('product_id') == product_id and not item.get('fifo_override')
-            ), 4)
-            self._replace_product_lines(self.cart[idx], total)
+        if not (0 <= idx < len(self.cart)):
             return
+        from PyQt5.QtCore import QTimer
+        from desktop.utils.quantities import QuantityError, parse_quantity
+        unit = self.cart[idx].get('unit')
+        try:
+            q = parse_quantity(v, unit, decimal_qty=self.cart[idx].get('allow_decimal_qty'))
+        except QuantityError as exc:
+            message = str(exc)
+            if 'whole units' in message:
+                name = self.cart[idx].get('product_name') or 'This product'
+                message = f"'{name}' is sold in whole units."
+            QTimer.singleShot(0, lambda i=idx, text=message: self._reject_qty(i, text))
+            return
+        self._cart_select_idx = idx
+        self.cart[idx]['quantity'] = q
+        self._apply_line_total(self.cart[idx])
+        self._recalc()
+        # Rebuilding the cart inside the spin signal deletes the box and crashes the till.
+        self._qty_pending = (idx, q)
+        QTimer.singleShot(0, self._flush_qty)
+
+    def _reject_qty(self, idx, message):
+        if hasattr(self, '_cart_list') and 0 <= idx < len(self.cart):
+            self._cart_list.update_row(idx, self.cart[idx])
+        from PyQt5.QtWidgets import QMessageBox, QWidget
+        if isinstance(self, QWidget):
+            QMessageBox.warning(self, 'Quantity', message)
+
+    def _flush_qty(self):
+        pending = getattr(self, '_qty_pending', None)
+        self._qty_pending = None
+        if not pending:
+            return
+        idx, q = pending
+        if not (0 <= idx < len(self.cart)):
+            return
+        if abs(float(self.cart[idx].get('quantity') or 0) - float(q)) > 0.0001:
+            return
+        if self.cart[idx].get('fifo_override'):
+            self._apply_line_total(self.cart[idx])
+            self._refresh_cart()
+            return
+        product_id = self.cart[idx].get('product_id')
+        total = round(sum(
+            float(item.get('quantity') or 0)
+            for item in self.cart
+            if item.get('product_id') == product_id and not item.get('fifo_override')
+        ), 4)
+        self._replace_product_lines(self.cart[idx], total)
 
     def _change_qty(self, idx, delta):
         if not (0 <= idx < len(self.cart)):
@@ -2889,14 +2983,20 @@ class SalesTab(QWidget):
         is_credit = self._is_credit_sale()
         is_debt = is_part or is_credit
         due = self._amount_due()
+        stock_block = self._cart_stock_block()
+        if stock_block:
+            self._stock_notice(stock_block + ' The sale was not completed.')
+            _sfx('warning')
+            return
         self._pending_alloc = None
-        if pay_method == 'Mixed' and self._using_tender_lines():
+        if self._using_tender_lines() and (pay_method == 'Mixed' or is_part):
             from desktop.utils.payment_tenders import allocate_sale
-            rows = self._tender_lines.rows_for_sale(due)
+            rows = self._tender_lines.rows_for_sale(due, credit_remainder=is_part)
             alloc = allocate_sale(due, rows)
             if alloc.get('error'):
-                soft_warn(self, alloc['error'])
+                self._tender_lines.show_error(alloc['error'])
                 return
+            self._tender_lines.show_error('')
             if float(alloc.get('credit') or 0) > 0.009:
                 is_debt = True
                 is_part = True
@@ -3173,7 +3273,14 @@ class SalesTab(QWidget):
                 'cash_rounding_adj': round_adj,
                 'electronic_paid': elec,
                 'electronic_method': elec_method_name if elec > 0.009 else '',
-                'cash_paid':      cash_paid_now if (is_split or elec > 0.009) else paid_now,
+                'cash_paid':      (
+                    0.0 if (
+                        not is_split and not is_part and not is_credit
+                        and str(pay_method or '').strip().lower() not in ('', 'cash', 'part payment', 'mixed', 'credit sale')
+                        and elec <= 0.009
+                    )
+                    else (cash_paid_now if (is_split or elec > 0.009) else paid_now)
+                ),
                 'cash_original':  float(info.get('cash_original') or 0),
                 'cash_rounded':   float(info.get('cash_rounded') or 0),
                 'payment_method': pay_label,
@@ -3282,10 +3389,18 @@ class SalesTab(QWidget):
                 if isinstance(res, dict) and res.get('code') == 'batch_price_review':
                     self._apply_batch_price_lines(res.get('lines') or [])
                 _sfx('error')
-                soft_warn(self, err or 'Failed to record sale.')
+                message = err or 'Failed to record sale.'
+                if 'stock' in str(message).lower() or 'insufficient' in str(message).lower():
+                    self._stock_notice(str(message))
+                else:
+                    soft_warn(self, message)
         except Exception as e:
             _sfx('error')
-            soft_warn(self, f'Sale failed: {e}')
+            message = f'Sale failed: {e}'
+            if 'stock' in str(e).lower() or 'insufficient' in str(e).lower():
+                self._stock_notice(message)
+            else:
+                soft_warn(self, message)
 
     def _choose_batch(self, idx):
         """Sell one named batch instead of the oldest stock. The cart updates before payment."""
@@ -3631,6 +3746,7 @@ class SalesTab(QWidget):
         prefill = getattr(self, '_last_receipt', '') or ''
         if prompt_return_sale(self.api, self, receipt_prefill=prefill):
             _sfx('ok')
+            self.refresh()
             self.sale_completed.emit()
 
     def _create_debt_invoice(self, sale_id, receipt_number, total, paid, method,

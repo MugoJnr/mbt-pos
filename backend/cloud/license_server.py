@@ -10,12 +10,17 @@ import hmac
 import logging
 import re
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from runtime_security import get_activation_hmac_secret
 from backend.cloud.pgrest import eq_value as _pg_eq
 
 logger = logging.getLogger('cloud.license')
+
+
+def _utc_stamp() -> str:
+    """A real UTC instant. Naive local time was being stored with a +00:00 label."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 PLANS = {
     'trial': {'days': 30, 'max_devices': 1, 'max_products': 100, 'max_users': 2},
@@ -155,7 +160,7 @@ class CloudLicenseServer:
         }
         if email:
             row['assigned_email'] = email
-            row['assigned_at'] = datetime.now().isoformat()
+            row['assigned_at'] = _utc_stamp()
         if reserved:
             row['reserved_device_id'] = reserved
         if created_by:
@@ -287,7 +292,7 @@ class CloudLicenseServer:
             'assigned_email': email or None,
             'reserved_device_id': reserved or None,
             'claim_status': 'claimed' if has_seat else 'reserved',
-            'assigned_at': datetime.now().isoformat(),
+            'assigned_at': _utc_stamp(),
         }
         self._update('licenses', f'id=eq.{quote(license_id, safe="")}', patch)
         self._log_history(license_id, 'assigned', actor, {
@@ -503,9 +508,9 @@ class CloudLicenseServer:
             'claim_status': 'claimed',
         }
         if not lic.get('claimed_at'):
-            patch['claimed_at'] = datetime.now().isoformat()
+            patch['claimed_at'] = _utc_stamp()
         if not lic.get('activated_at'):
-            patch['activated_at'] = datetime.now().isoformat()
+            patch['activated_at'] = _utc_stamp()
         self._update('licenses', f'id=eq.{_pg_eq(lic["id"])}', patch)
         self._log_history(lic['id'], 'reactivated', actor or None, {
             'device_id': token_device,
@@ -588,8 +593,10 @@ class CloudLicenseServer:
             )
 
         max_dev = int(lic.get('max_devices') or 1)
+        reserved_here = str(lic.get('reserved_device_id') or '').strip()
+        issued_for_this_computer = bool(reserved_here and reserved_here in set(expanded or ids))
         active_count = self._count_active_seats(lic['id'])
-        if active_count >= max_dev:
+        if active_count >= max_dev and not issued_for_this_computer:
             # Heal inflated activated_devices counters before rejecting.
             synced = self._sync_activated_devices(lic['id'])
             if synced >= max_dev:
@@ -607,10 +614,10 @@ class CloudLicenseServer:
         seat_count = self._sync_activated_devices(lic['id'])
         patch = {
             'activated_devices': seat_count,
-            'activated_at': datetime.now().isoformat(),
+            'activated_at': _utc_stamp(),
             'status': 'active',
             'claim_status': 'claimed',
-            'claimed_at': datetime.now().isoformat(),
+            'claimed_at': _utc_stamp(),
         }
         self._update('licenses', f'id=eq.{_pg_eq(lic["id"])}', patch)
         self._log_history(lic['id'], 'activated', actor or None, {
@@ -637,7 +644,7 @@ class CloudLicenseServer:
 
         try:
             self._update('license_activations', f'id=eq.{_pg_eq(activations[0]["id"])}', {
-                'last_validated_at': datetime.now().isoformat(),
+                'last_validated_at': _utc_stamp(),
             })
         except Exception as e:
             # Shop tills read with the owner's JWT; once tenant writes are
@@ -694,7 +701,7 @@ class CloudLicenseServer:
         if out_status == 'active':
             try:
                 self._update('license_activations', f'id=eq.{_pg_eq(seat["id"])}', {
-                    'last_validated_at': datetime.now().isoformat(),
+                    'last_validated_at': _utc_stamp(),
                 })
             except Exception as e:
                 logger.debug('lease last_validated_at skipped: %s', e)
@@ -765,7 +772,7 @@ class CloudLicenseServer:
     def revoke(self, license_id: str, actor: str | None = None) -> bool:
         self._update('licenses', f'id=eq.{_pg_eq(license_id)}', {
             'status': 'revoked',
-            'revoked_at': datetime.now().isoformat(),
+            'revoked_at': _utc_stamp(),
             'activated_devices': 0,
         })
         try:

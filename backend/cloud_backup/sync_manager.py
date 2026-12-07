@@ -79,7 +79,8 @@ ENTITY_TABLE_MAP = {
     'sale_item': 'sale_items',
     'customer': 'customers',
     'supplier': 'suppliers',
-    'expense': 'expenses',
+    'expense': 'expense_entries',
+    'supplier_payment': 'supplier_payments',
     'purchase': 'purchases',
     'purchase_item': 'purchase_items',
     'employee': 'employees',
@@ -115,7 +116,7 @@ ENTITY_FIELD_ALLOWLIST = {
         'discount', 'tax', 'total', 'payment_method', 'amount_paid',
         'change_amount', 'status', 'customer_id', 'credit_applied',
         'electronic_paid', 'original_total', 'cash_rounding_adj',
-        'variance_handling', 'created_at', 'updated_at',
+        'variance_handling', 'sale_date', 'created_at', 'updated_at',
     },
     'sale_item': {
         'id', 'sale_id', 'product_id', 'product_name', 'sku', 'category',
@@ -202,6 +203,14 @@ def _is_secret_setting_key(key: str) -> bool:
     return any(frag in k for frag in SETTING_SECRET_KEY_FRAGMENTS)
 
 
+def debt_payment_is_opening_or_reversed(row: dict | None) -> bool:
+    """An opening tender is already on the sale. A reversed payment is not money collected."""
+    raw = row or {}
+    if str(raw.get('notes') or '').startswith('Initial payment'):
+        return True
+    return str(raw.get('reversed') or '').lower() in ('1', 'true')
+
+
 def serialize_entity_payload(entity_type: str, row: dict | None) -> dict:
     """Return a redacted/allowlisted payload safe for cloud analytics sync."""
     if not row:
@@ -240,6 +249,12 @@ def serialize_entity_payload(entity_type: str, row: dict | None) -> dict:
     out.pop('national_id', None)
     out.pop('mpesa_ref', None)
     out.pop('payment_reference', None)
+    if entity_type == 'sale':
+        sale_day = str(out.get('sale_date') or '')[:10]
+        if len(sale_day) == 10 and sale_day[4] == '-' and sale_day[7] == '-':
+            # The portal dates a sale by this timestamp. Noon in Nairobi stays
+            # on the business day recorded at the till.
+            out['created_at'] = f'{sale_day}T12:00:00+03:00'
     return out
 
 
@@ -917,9 +932,16 @@ class _DoNotUse:
                         (event['row_id'],),
                     ).fetchone()
                     if current:
-                        payload = serialize_entity_payload(
-                            entity_type, dict(current)
-                        )
+                        if (
+                            entity_type == 'debt_payment'
+                            and debt_payment_is_opening_or_reversed(dict(current))
+                        ):
+                            deleted = True
+                            payload = {'record_kind': 'opening_or_reversed'}
+                        else:
+                            payload = serialize_entity_payload(
+                                entity_type, dict(current)
+                            )
                     else:
                         deleted = True
                 elif deleted:
@@ -990,15 +1012,17 @@ class _DoNotUse:
             return len(event_ids)
         except Exception as error:
             if 'rows' in locals() and rows:
-                retry_at = datetime.now() + timedelta(
-                    seconds=min(3600, 30 * (2 ** min(int(rows[0]['attempts']), 7)))
-                )
+                retry_at = (
+                    datetime.now(timezone.utc) + timedelta(
+                        seconds=min(3600, 30 * (2 ** min(int(rows[0]['attempts']), 7)))
+                    )
+                ).strftime('%Y-%m-%d %H:%M:%S')
                 ids = [row['id'] for row in rows]
                 placeholders = ','.join('?' for _ in ids)
                 conn.execute(
                     f"UPDATE sync_outbox SET attempts=attempts+1, last_error=?, "
                     f"available_at=? WHERE id IN ({placeholders})",
-                    [str(error)[:500], retry_at.strftime('%Y-%m-%d %H:%M:%S'), *ids],
+                    [str(error)[:500], retry_at, *ids],
                 )
                 conn.commit()
             self._last_error = str(error)
@@ -1153,10 +1177,13 @@ class _DoNotUse:
             daily_path = f'{base}/daily/{day}.mbtenc'
             # Manual runs still refresh latest+daily; no unique timestamped blob.
             object_path = latest_path
+            staging_path = f'{base}/staging/{stamp}.mbtenc'
 
             client = SupabaseClient()
             self._emit('Uploading to MugoByte Platform…', 55)
             try:
+                # The current latest file stays in place until this copy is stored.
+                client.upload_file(staging_path, enc_path, content_type='application/octet-stream')
                 client.upload_file(latest_path, enc_path, content_type='application/octet-stream')
                 try:
                     client.upload_file(daily_path, enc_path, content_type='application/octet-stream')
@@ -1249,6 +1276,14 @@ class _DoNotUse:
             except Exception:
                 pass
 
+            try:
+                from backend.local_db_backup import _record_backup_history
+                _record_backup_history(
+                    'ok', reason or 'cloud', latest_path, enc_size,
+                    'Desktop cloud backup', _utc_now(),
+                )
+            except Exception:
+                logger.debug('cloud backup history was not recorded', exc_info=True)
             backup_id = (row or {}).get('id') if isinstance(row, dict) else ''
             # Merge into existing state so analytics_backfill / other checkpoints
             # survive every backup write.

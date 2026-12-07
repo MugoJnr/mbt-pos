@@ -92,10 +92,22 @@ class NoWheelControlsFilter(QObject):
         if isinstance(obj, (QDateEdit, QDateTimeEdit)):
             forward_wheel_to_scroll_parent(obj, event)
             return True
-        if isinstance(obj, (QAbstractSpinBox, QSpinBox, QDoubleSpinBox)):
-            if obj.hasFocus():
-                return False
-            forward_wheel_to_scroll_parent(obj, event)
+        spin = obj if isinstance(obj, (QAbstractSpinBox, QSpinBox, QDoubleSpinBox)) else None
+        if spin is None:
+            parent = obj.parentWidget() if hasattr(obj, 'parentWidget') else None
+            while parent is not None and spin is None:
+                if isinstance(parent, (QAbstractSpinBox, QSpinBox, QDoubleSpinBox)):
+                    spin = parent
+                    break
+                parent = parent.parentWidget()
+        if isinstance(spin, (QDateEdit, QDateTimeEdit)):
+            forward_wheel_to_scroll_parent(spin, event)
+            return True
+        if spin is not None:
+            # A wheel never changes a quantity or an amount, focused or not.
+            # Wine reports focus while the pointer is only hovering, and that
+            # turned an unfocused split amount from 100 into 98.
+            forward_wheel_to_scroll_parent(spin, event)
             return True
 
         # 3. Sliders
@@ -120,10 +132,6 @@ def _patch_wheel_event(cls):
             if view is not None and view.isVisible():
                 if orig_wheel:
                     orig_wheel(self, event)
-                return
-        if isinstance(self, (QAbstractSpinBox, QSpinBox, QDoubleSpinBox)) and not isinstance(self, (QDateEdit, QDateTimeEdit)):
-            if self.hasFocus() and orig_wheel:
-                orig_wheel(self, event)
                 return
         forward_wheel_to_scroll_parent(self, event)
         event.ignore()

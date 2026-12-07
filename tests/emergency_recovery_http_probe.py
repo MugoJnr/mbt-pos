@@ -114,10 +114,10 @@ def main() -> int:
             return 1
         token = created_body['token']
         format_ok = bool(re.fullmatch(
-            r'[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){2}',
+            r'[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}(?:-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4}){2}',
             token or '',
         ))
-        if (not format_ok) or ('MBT1.' in token) or any(ch in token for ch in '01IO'):
+        if (not format_ok) or ('MBT1.' in token) or any(ch in token for ch in '01ILO'):
             print('FORMAT')
             return 1
         first = client.post(

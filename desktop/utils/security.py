@@ -43,7 +43,7 @@ _PERMISSIONS = {
         'restock.view',
     },
     ROLE_MANAGER: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price',
         'categories.create',
@@ -65,7 +65,7 @@ _PERMISSIONS = {
         'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
     ROLE_ADMIN: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price', 'inventory.direct_price',
         'inventory.sales.override_fifo',
@@ -92,7 +92,7 @@ _PERMISSIONS = {
         'restock.view', 'restock.create', 'restock.manage', 'restock.purchase',
     },
     ROLE_SUPERADMIN: {
-        'sales.create', 'sales.view_all', 'sales.void', 'sales.request_void', 'sales.request_backdate', 'sales.edit',
+        'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.edit',
         'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price', 'inventory.direct_price',
@@ -141,6 +141,7 @@ _ACTION_LABELS = {
     'sales.view_own': 'View own sales',
     'sales.view_all': 'View every sale',
     'sales.void': 'Void a sale',
+    'sales.refund': 'Refund a sale',
     'sales.request_void': 'Request a sale void',
     'sales.request_backdate': 'Request a backdated sale',
     'sales.business_day': 'Choose a business day',
@@ -356,6 +357,9 @@ def effective_actions(user: dict) -> set:
         return set()
     extra = {item for item in grants if item in known and item not in NOT_GRANTABLE}
     removed = {item for item in denials if item in known}
+    # A viewer stays read-only. A tab or a grant cannot add a write.
+    if role == ROLE_VIEWER:
+        return base - removed
     return (base - removed) | (extra - removed)
 
 
@@ -524,10 +528,23 @@ def _pin_verify(pin: str, stored: str) -> bool:
 
 
 def set_superadmin_pin(pin: str, api) -> bool:
-    """Hash and store the super-admin PIN."""
+    """Hash and store the super-admin PIN where verification reads it."""
     try:
         h = _pin_hash(pin)
         api.update_settings({'superadmin_pin_hash': h})
+        user_id = getattr(api, '_user_id', None)
+        if user_id and (getattr(api, '_role', '') or '').lower() == 'superadmin':
+            from desktop.utils.api_client import _db
+            from desktop.utils.superadmin_pin import set_superadmin_user_pin
+            db = _db()
+            try:
+                saved = set_superadmin_user_pin(db, int(user_id), pin)
+                if saved.get('error'):
+                    logger.error('set_superadmin_pin: %s', saved.get('error'))
+                    return False
+                db.commit()
+            finally:
+                db.close()
         return True
     except Exception as e:
         logger.error(f"set_superadmin_pin: {e}")
@@ -545,6 +562,8 @@ def verify_superadmin_pin(pin: str, api, parent_widget=None,
         from desktop.utils.api_client import _audit, _db
         from desktop.utils.superadmin_pin import verify_superadmin_user_pin
         name = username or getattr(api, '_authoriser_username', '') or ''
+        if not name and (getattr(api, '_role', '') or '').lower() == 'superadmin':
+            name = getattr(api, '_username', '') or ''
         db = _db()
         try:
             result = verify_superadmin_user_pin(db, name, pin)
