@@ -1,12 +1,29 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, EmptyState, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { KES } from "@/lib/format";
+import {
+  batchTitle,
+  buildGroupRepair,
+  chosenIssueIds,
+  emptyDraft,
+  fixButtonText,
+  flagLabel,
+  qtyText,
+  resultMessage,
+  type Batch,
+  type BatchGroup,
+  type FixDraft,
+  type GroupLine,
+  type Problem,
+  type ProductRow,
+} from "@/lib/issue-groups";
 
 export const Route = createFileRoute("/issues")({
   component: IssuesPage,
@@ -25,9 +42,13 @@ type Issue = {
   repair?: { fields?: string[]; label?: string; unsupported?: boolean };
 };
 
-type Payload = {
-  issues: Issue[];
-  summary: { open: number; info: number; attention: number; important: number; critical: number };
+type Summary = { open: number; info: number; attention: number; important: number; critical: number };
+
+type GroupedPayload = {
+  products: ProductRow[];
+  other: Issue[];
+  totals: { products: number; receipts: number; issues: number; other: number };
+  summary: Summary;
 };
 
 const TONE: Record<string, "info" | "warn" | "err" | "ok"> = {
@@ -130,6 +151,411 @@ function RepairForm({ issue, onDone }: { issue: Issue; onDone: () => void }) {
   );
 }
 
+function FlagBadges({ batch }: { batch: Batch }) {
+  const shown = batch.flags.filter((flag) => flag !== "empty");
+  if (!shown.length) return null;
+  return (
+    <>
+      {shown.map((flag) => (
+        <Badge key={flag} tone={flag === "negative" || flag === "expired" ? "err" : "warn"}>
+          {flagLabel(flag)}
+        </Badge>
+      ))}
+    </>
+  );
+}
+
+function LineTable({
+  problem,
+  group,
+  draft,
+  setDraft,
+  canFix,
+}: {
+  problem: Problem;
+  group: BatchGroup;
+  draft: FixDraft;
+  setDraft: (next: FixDraft) => void;
+  canFix: boolean;
+}) {
+  const bulk = problem.bulk;
+  const lineLevel = !!bulk && bulk.level === "line" && canFix;
+  const overrideLabel =
+    bulk?.override === "returned_qty" ? "Returned qty" : bulk?.override === "unit_cost" ? "Own price" : "";
+  if (!group.lines.length) return null;
+  const toggle = (id: number) =>
+    setDraft({
+      ...draft,
+      excluded: draft.excluded.includes(id) ? draft.excluded.filter((x) => x !== id) : [...draft.excluded, id],
+    });
+  return (
+    <div className="mt-2 overflow-x-auto">
+      <table className="w-full min-w-[560px] text-left text-sm">
+        <thead className="text-xs uppercase tracking-wide text-text2">
+          <tr>
+            {lineLevel ? <th className="w-8 py-1 pr-2">Fix</th> : null}
+            <th className="py-1 pr-3">Receipt</th>
+            <th className="py-1 pr-3">Date</th>
+            <th className="py-1 pr-3 text-right">Qty</th>
+            <th className="py-1 pr-3 text-right">Price</th>
+            <th className="py-1 pr-3 text-right">Cost</th>
+            {lineLevel && overrideLabel ? <th className="py-1 text-right">{overrideLabel}</th> : null}
+          </tr>
+        </thead>
+        <tbody>
+          {group.lines.map((line: GroupLine, index) => (
+            <tr key={`${line.issue_id}-${line.sale_id}-${index}`} className="border-t border-border">
+              {lineLevel ? (
+                <td className="py-1 pr-2">
+                  <input
+                    type="checkbox"
+                    aria-label={`Include receipt ${line.receipt}`}
+                    checked={!draft.excluded.includes(line.issue_id)}
+                    onChange={() => toggle(line.issue_id)}
+                  />
+                </td>
+              ) : null}
+              <td className="py-1 pr-3 font-medium">
+                {line.receipt}
+              </td>
+              <td className="py-1 pr-3 text-text2">{line.date}</td>
+              <td className="py-1 pr-3 text-right tabular-nums">{qtyText(line.qty)}</td>
+              <td className="py-1 pr-3 text-right tabular-nums">{KES(line.unit_price)}</td>
+              <td className="py-1 pr-3 text-right tabular-nums">
+                {line.unit_cost == null ? "No cost" : KES(line.unit_cost)}
+              </td>
+              {lineLevel && overrideLabel ? (
+                <td className="py-1 text-right">
+                  <Input
+                    value={draft.overrides[line.issue_id] || ""}
+                    onChange={(event) =>
+                      setDraft({ ...draft, overrides: { ...draft.overrides, [line.issue_id]: event.target.value } })
+                    }
+                    placeholder="same"
+                    className="ml-auto h-8 w-24 text-right"
+                  />
+                </td>
+              ) : null}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {group.lines.some((line) => line.should_use_batch) ? (
+        <p className="mt-1 text-xs text-text2">
+          These should have used {batchTitle(group.lines[0].should_use_batch)}, which still had stock.
+        </p>
+      ) : null}
+      {group.lines.some((line) => line.informational) ? (
+        <p className="mt-1 text-xs text-text2">
+          These receipts already sold from this batch at no cost. Setting the batch price fixes new sales and the
+          stock value. It does not rewrite past receipts.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function ProblemBlock({
+  product,
+  problem,
+  canManage,
+  onDone,
+}: {
+  product: ProductRow;
+  problem: Problem;
+  canManage: boolean;
+  onDone: () => void;
+}) {
+  const [draft, setDraft] = useState<FixDraft>(emptyDraft());
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const bulk = problem.bulk;
+  const canFix = canManage && !!bulk?.supported;
+  const single = !bulk && problem.issue_ids.length === 1 && !problem.repair?.unsupported;
+
+  async function submit() {
+    const built = buildGroupRepair(problem, draft);
+    if ("error" in built) {
+      toast.error(built.error);
+      return;
+    }
+    setBusy(true);
+    const result = await POST<{ error?: string; note?: string; applied?: unknown[] }>(
+      `/issues/product/${product.product_id}/repair`,
+      built.body,
+    );
+    setBusy(false);
+    const message = resultMessage(result || {});
+    if (message.ok) {
+      toast.success(message.text);
+      setDraft(emptyDraft());
+      onDone();
+    } else toast.error(message.text);
+  }
+
+  async function dismissOrSnooze(kind: "dismiss" | "snooze") {
+    if (reason.trim().length < 3) {
+      toast.error("Enter a reason first.");
+      return;
+    }
+    const result = await POST<{ error?: string; applied?: number[]; skipped?: { reason: string }[] }>(
+      `/issues/product/${product.product_id}/${kind}`,
+      { rule_code: problem.rule_code, reason, days: 3, issue_ids: chosenIssueIds(problem, draft) },
+    );
+    if (!result || result.error) {
+      toast.error(result?.error || "Not saved.");
+      return;
+    }
+    const skipped = result.skipped?.length || 0;
+    toast.success(
+      `${kind === "dismiss" ? "Dismissed" : "Snoozed for 3 days"} ${result.applied?.length || 0}.` +
+        (skipped ? ` ${skipped} left alone because they also affect another product.` : ""),
+    );
+    setReason("");
+    onDone();
+  }
+
+  const asIssue: Issue | null = single
+    ? {
+        id: problem.issue_ids[0],
+        rule_code: problem.rule_code,
+        severity: problem.severity,
+        title: problem.title,
+        explanation: problem.description,
+        status: "open",
+        repair: problem.repair,
+      }
+    : null;
+
+  return (
+    <div className="rounded-lg border border-border p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge tone={TONE[problem.severity] || "info"}>{problem.severity}</Badge>
+        <h4 className="font-semibold text-text">{problem.title}</h4>
+        <span className="text-xs text-text2">{problem.rule_code}</span>
+      </div>
+      <p className="mt-1 text-sm text-text2">{problem.description}</p>
+      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm">
+        {problem.receipt_count ? (
+          <span>
+            <b className="tabular-nums">{problem.receipt_count}</b> receipt{problem.receipt_count === 1 ? "" : "s"}
+          </span>
+        ) : null}
+        {problem.units ? (
+          <span>
+            <b className="tabular-nums">{qtyText(problem.units)}</b> {product.unit || "units"}
+          </span>
+        ) : null}
+        {problem.value_impact ? (
+          <span>
+            {problem.value_impact.label}: <b className="tabular-nums">{KES(problem.value_impact.amount)}</b>
+          </span>
+        ) : null}
+      </div>
+
+      {problem.batch_groups.map((group) => {
+        const key = group.batch ? group.batch.layer_id : "none";
+        const batchLevel = !!bulk && bulk.level === "batch" && canFix && group.issue_id != null;
+        return (
+          <div key={key} className="mt-3 rounded-md bg-muted/40 p-2">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              {batchLevel ? (
+                <input
+                  type="checkbox"
+                  aria-label={`Include ${group.batch?.label}`}
+                  checked={!draft.excluded.includes(group.issue_id as number)}
+                  onChange={() => {
+                    const id = group.issue_id as number;
+                    setDraft({
+                      ...draft,
+                      excluded: draft.excluded.includes(id)
+                        ? draft.excluded.filter((x) => x !== id)
+                        : [...draft.excluded, id],
+                    });
+                  }}
+                />
+              ) : null}
+              <span className="font-medium">{batchTitle(group.batch)}</span>
+              {group.batch ? <FlagBadges batch={group.batch} /> : null}
+              {group.batch ? (
+                <span className="text-xs text-text2">
+                  {qtyText(group.batch.remaining_qty)} left ·{" "}
+                  {group.batch.unit_cost ? `cost ${KES(group.batch.unit_cost)}` : "no cost"}
+                  {group.batch.expires_on ? ` · expires ${group.batch.expires_on}` : ""}
+                </span>
+              ) : null}
+              {batchLevel && bulk?.override === "unit_cost" ? (
+                <Input
+                  value={draft.overrides[group.issue_id as number] || ""}
+                  onChange={(event) =>
+                    setDraft({
+                      ...draft,
+                      overrides: { ...draft.overrides, [group.issue_id as number]: event.target.value },
+                    })
+                  }
+                  placeholder="This batch's own price"
+                  className="ml-auto h-8 w-44 text-right"
+                />
+              ) : null}
+            </div>
+            {group.batch || group.lines.length ? (
+              <p className="mt-1 text-xs text-text2">
+                {group.receipt_count} receipt{group.receipt_count === 1 ? "" : "s"}
+                {group.value_impact != null ? ` · ${KES(group.value_impact)}` : ""}
+              </p>
+            ) : null}
+            <LineTable problem={problem} group={group} draft={draft} setDraft={setDraft} canFix={canFix} />
+          </div>
+        );
+      })}
+
+      {canFix && bulk ? (
+        <div className="mt-3 flex flex-wrap items-end gap-2">
+          <p className="w-full text-xs text-text2">{bulk.label}</p>
+          {bulk.fields.includes("unit_cost") ? (
+            <Input
+              value={draft.unit_cost}
+              onChange={(event) => setDraft({ ...draft, unit_cost: event.target.value })}
+              placeholder="Buying price"
+              className="h-10 w-40"
+            />
+          ) : null}
+          {bulk.fields.includes("reason") ? (
+            <Input
+              value={draft.reason}
+              onChange={(event) => setDraft({ ...draft, reason: event.target.value })}
+              placeholder={problem.rule_code === "SALE-UNCOSTED" ? "Reason, e.g. invoice number" : "Reason"}
+              className="h-10 min-w-[200px] flex-1"
+            />
+          ) : null}
+          {bulk.fields.includes("confirm") ? (
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={draft.confirm}
+                onChange={(event) => setDraft({ ...draft, confirm: event.target.checked })}
+              />
+              I confirm this change
+            </label>
+          ) : null}
+          <Button variant="primary" className="min-h-[40px]" disabled={busy} onClick={() => void submit()}>
+            {busy ? "Saving…" : fixButtonText(problem, draft)}
+          </Button>
+        </div>
+      ) : null}
+      {canManage && asIssue ? <RepairForm issue={asIssue} onDone={onDone} /> : null}
+      {canManage && !bulk && !asIssue ? (
+        <p className="mt-2 text-xs text-text2">{problem.repair?.label}</p>
+      ) : null}
+      {canManage && problem.severity !== "critical" ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Input
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+            placeholder="Reason, if you dismiss or snooze"
+            className="h-10 min-w-[220px] flex-1"
+          />
+          <Button variant="secondary" className="min-h-[40px]" onClick={() => void dismissOrSnooze("snooze")}>
+            Snooze 3 days
+          </Button>
+          <Button variant="secondary" className="min-h-[40px]" onClick={() => void dismissOrSnooze("dismiss")}>
+            Dismiss
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ProductCard({
+  product,
+  status,
+  canManage,
+  onDone,
+}: {
+  product: ProductRow;
+  status: string;
+  canManage: boolean;
+  onDone: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const Chevron = open ? ChevronDown : ChevronRight;
+  const manage = canManage && status === "open";
+  return (
+    <Card className="p-0">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        className="flex w-full flex-wrap items-center gap-x-4 gap-y-1 p-4 text-left"
+      >
+        <Chevron className="h-4 w-4 shrink-0 text-text2" />
+        <Badge tone={TONE[product.severity] || "info"}>{product.severity}</Badge>
+        <span className="min-w-[160px] flex-1">
+          <span className="block font-semibold text-text">{product.product_name}</span>
+          <span className="block text-sm text-text2">
+            {product.headline}
+            {product.problem_count > 1 ? ` and ${product.problem_count - 1} more` : ""}
+          </span>
+        </span>
+        <span className="text-sm tabular-nums">
+          <b>{product.receipt_count}</b> receipt{product.receipt_count === 1 ? "" : "s"}
+        </span>
+        {product.units ? (
+          <span className="text-sm tabular-nums">
+            <b>{qtyText(product.units)}</b> {product.unit || "units"}
+          </span>
+        ) : null}
+        {product.value_impact != null ? (
+          <span className="text-sm tabular-nums">
+            <b>{KES(product.value_impact)}</b> at stake
+          </span>
+        ) : null}
+      </button>
+      {open ? (
+        <div className="space-y-3 border-t border-border p-4">
+          {product.problems.map((problem) => (
+            <ProblemBlock
+              key={problem.rule_code}
+              product={product}
+              problem={problem}
+              canManage={manage}
+              onDone={onDone}
+            />
+          ))}
+          {product.batches.length ? (
+            <details className="text-sm">
+              <summary className="cursor-pointer font-medium">Batches of this product ({product.batches.length})</summary>
+              <ul className="mt-2 space-y-1">
+                {product.batches.map((batch) => (
+                  <li key={batch.layer_id} className="flex flex-wrap items-center gap-2">
+                    <span>{batchTitle(batch)}</span>
+                    <span className="text-xs text-text2">
+                      {qtyText(batch.remaining_qty)} left ·{" "}
+                      {batch.unit_cost ? `cost ${KES(batch.unit_cost)}` : "no cost"}
+                    </span>
+                    <FlagBadges batch={batch} />
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+          <div className="flex gap-4 text-sm font-semibold">
+            <a href="/inventory" className="text-gold underline">
+              Open inventory
+            </a>
+            {product.receipt_count ? (
+              <a href="/receipts" className="text-gold underline">
+                Open receipts
+              </a>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 function IssuesPage() {
   const { user } = useAuth();
   const role = String(user?.role || "").toLowerCase();
@@ -138,7 +564,7 @@ function IssuesPage() {
   const [reason, setReason] = useState("");
   const q = useQuery({
     queryKey: ["issues", status],
-    queryFn: () => GET<Payload>(`/issues?status=${status}&scan=1`),
+    queryFn: () => GET<GroupedPayload>(`/issues/grouped?status=${status}&scan=1`),
   });
   const refresh = () => qc.invalidateQueries({ queryKey: ["issues"] });
   const dismiss = useMutation({
@@ -163,7 +589,9 @@ function IssuesPage() {
       }
     },
   });
-  const rows = q.data?.issues || [];
+  const products = q.data?.products || [];
+  const rows = q.data?.other || [];
+  const totals = q.data?.totals;
   const counts = q.data?.summary;
   const canManage = ["manager", "admin", "superadmin"].includes(role);
 
@@ -173,7 +601,7 @@ function IssuesPage() {
         eyebrow="Operations"
         title="Business issues"
         icon={<AlertTriangle className="h-4 w-4" />}
-        description="These warnings do not stop a sale. Opening a row does not mark it resolved."
+        description="One row per product. Open a row to see every receipt and batch it affects, then fix it once. These warnings do not stop a sale."
         actions={
           <Button variant="secondary" onClick={refresh} className="min-h-[44px]">
             Check again
@@ -202,7 +630,7 @@ function IssuesPage() {
       </div>
       {q.isLoading ? (
         <div className="py-12 text-center text-sm text-text2">Checking the shop records…</div>
-      ) : rows.length === 0 ? (
+      ) : products.length === 0 && rows.length === 0 ? (
         <Card>
           <EmptyState
             icon={<AlertTriangle className="h-8 w-8 text-muted-fg" />}
@@ -211,47 +639,78 @@ function IssuesPage() {
           />
         </Card>
       ) : (
-        <div className="space-y-3">
-          {rows.map((issue) => {
-            const productId = issue.destination?.product_id;
-            const href = issue.destination?.web || "/inventory";
-            return (
-              <Card key={issue.id} className="p-4">
-                <div className="mb-2 flex flex-wrap items-center gap-2">
-                  <Badge tone={TONE[issue.severity] || "info"}>{issue.severity}</Badge>
-                  <span className="text-xs text-text2">{issue.rule_code}</span>
-                  <span className="text-xs text-text2">{(issue.first_detected || "").slice(0, 16)}</span>
-                </div>
-                <h3 className="font-semibold text-text">{issue.title}</h3>
-                <p className="mt-1 text-sm text-text2">{issue.explanation}</p>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <a href={href} className="text-sm font-semibold text-gold underline">
-                    Open {productId ? "inventory" : "the related screen"}
-                  </a>
-                  {status === "open" && canManage && !issue.repair?.unsupported ? (
-                    <RepairForm issue={issue} onDone={refresh} />
-                  ) : null}
-                </div>
-                {status === "open" && canManage && issue.severity !== "critical" ? (
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <Input
-                      value={reason}
-                      onChange={(event) => setReason(event.target.value)}
-                      placeholder="Reason, if you dismiss or snooze"
-                      className="h-10 min-w-[240px] flex-1"
-                    />
-                    <Button variant="secondary" className="min-h-[40px]" onClick={() => snooze.mutate(issue.id)}>
-                      Snooze 3 days
-                    </Button>
-                    <Button variant="secondary" className="min-h-[40px]" onClick={() => dismiss.mutate(issue.id)}>
-                      Dismiss
-                    </Button>
-                  </div>
-                ) : null}
-              </Card>
-            );
-          })}
-        </div>
+        <>
+          {products.length ? (
+            <section className="mb-6">
+              <h2 className="mb-1 text-sm font-semibold uppercase tracking-wide text-text2">By product</h2>
+              <p className="mb-3 text-xs text-text2">
+                {totals?.products ?? products.length} product{products.length === 1 ? "" : "s"} · {totals?.receipts ?? 0}{" "}
+                receipt{totals?.receipts === 1 ? "" : "s"} affected · {totals?.issues ?? 0} stored issues
+              </p>
+              <div className="space-y-3">
+                {products.map((product) => (
+                  <ProductCard
+                    key={product.product_id}
+                    product={product}
+                    status={status}
+                    canManage={canManage}
+                    onDone={refresh}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+          {rows.length ? (
+            <section>
+              {products.length ? (
+                <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-text2">
+                  Other issues (not tied to one product)
+                </h2>
+              ) : null}
+            <div className="space-y-3">
+              {rows.map((issue) => {
+                const productId = issue.destination?.product_id;
+                const href = issue.destination?.web || "/inventory";
+                return (
+                  <Card key={issue.id} className="p-4">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <Badge tone={TONE[issue.severity] || "info"}>{issue.severity}</Badge>
+                      <span className="text-xs text-text2">{issue.rule_code}</span>
+                      <span className="text-xs text-text2">{(issue.first_detected || "").slice(0, 16)}</span>
+                    </div>
+                    <h3 className="font-semibold text-text">{issue.title}</h3>
+                    <p className="mt-1 text-sm text-text2">{issue.explanation}</p>
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <a href={href} className="text-sm font-semibold text-gold underline">
+                        Open {productId ? "inventory" : "the related screen"}
+                      </a>
+                      {status === "open" && canManage && !issue.repair?.unsupported ? (
+                        <RepairForm issue={issue} onDone={refresh} />
+                      ) : null}
+                    </div>
+                    {status === "open" && canManage && issue.severity !== "critical" ? (
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <Input
+                          value={reason}
+                          onChange={(event) => setReason(event.target.value)}
+                          placeholder="Reason, if you dismiss or snooze"
+                          className="h-10 min-w-[240px] flex-1"
+                        />
+                        <Button variant="secondary" className="min-h-[40px]" onClick={() => snooze.mutate(issue.id)}>
+                          Snooze 3 days
+                        </Button>
+                        <Button variant="secondary" className="min-h-[40px]" onClick={() => dismiss.mutate(issue.id)}>
+                          Dismiss
+                        </Button>
+                      </div>
+                    ) : null}
+                  </Card>
+                );
+              })}
+            </div>
+            </section>
+          ) : null}
+        </>
       )}
     </AppShell>
   );

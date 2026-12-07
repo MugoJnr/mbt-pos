@@ -77,7 +77,14 @@ def repair_fields(rule_code: str) -> dict:
     }
 
 
-def repair_issue(db, user: dict, issue_id: int, payload: dict | None = None) -> dict:
+def repair_issue(db, user: dict, issue_id: int, payload: dict | None = None, *,
+                 bulk: bool = False, note_prefix: str = "") -> dict:
+    """Correct one issue.
+
+    bulk=True is used by the per-product fix. The caller owns the transaction:
+    nothing is committed, rolled back or rescanned here, so a product fix can
+    apply many receipts in one all-or-nothing step and scan once at the end.
+    """
     from desktop.utils.business_issues import _event, _load_visible, can_manage, can_see, scan
 
     payload = payload or {}
@@ -92,17 +99,23 @@ def repair_issue(db, user: dict, issue_id: int, payload: dict | None = None) -> 
         return {"error": "You cannot correct this issue.", "status": 403}
     code = row["rule_code"]
     evidence = _evidence(row)
+    payload = dict(payload)
+    payload["_actor"] = _actor(user)
     try:
         changed = _apply(db, code, row, evidence, payload)
     except sqlite3.Error as exc:
-        db.rollback()
+        if not bulk:
+            db.rollback()
         return {"error": f"The correction was not saved. {exc}", "status": 500}
     if changed.get("error"):
-        db.rollback()
+        if not bulk:
+            db.rollback()
         return changed
     name = _actor(user)
     note = changed.get("note") or "Corrected the affected record."
-    _event(db, int(row["id"]), "repaired", name, note)
+    _event(db, int(row["id"]), "repaired", name, f"{note_prefix}{note}")
+    if bulk:
+        return {"success": True, "note": note, "unchanged": changed.get("unchanged") or []}
     db.commit()
     scan(db, name)
     fresh = db.execute(
@@ -115,6 +128,101 @@ def repair_issue(db, user: dict, issue_id: int, payload: dict | None = None) -> 
         "issue_status": fresh["status"] if fresh else "open",
         "note": note,
         "unchanged": changed.get("unchanged") or [],
+    }
+
+
+def uncosted_gaps(db, sale_id: int) -> list:
+    """Sold units on one receipt that no cost use covers, one entry per product.
+
+    Same rule as the SALE-UNCOSTED scan: units still sold (sold minus returned)
+    minus the quantity that live (not reversed) cost uses cover. Revenue is the
+    line total for those units only.
+    """
+    sold = (
+        "(si.quantity - COALESCE(si.returned_qty,0))"
+        if "returned_qty" in _columns(db, "sale_items") else "si.quantity"
+    )
+    rows = db.execute(
+        f"""SELECT si.product_id, MAX(si.product_name) AS name,
+                   SUM({sold}) AS qty, SUM(COALESCE(si.total,0) * {sold} / si.quantity) AS total
+            FROM sale_items si
+            WHERE si.sale_id=? AND si.quantity > 0 AND {sold} > 0 AND si.product_id IS NOT NULL
+            GROUP BY si.product_id""",
+        (int(sale_id),),
+    ).fetchall()
+    gaps = []
+    for row in rows:
+        covered = db.execute(
+            """SELECT COALESCE(SUM(quantity),0) FROM cost_layer_uses
+               WHERE sale_id=? AND product_id=? AND COALESCE(reversed,0)=0""",
+            (int(sale_id), int(row["product_id"])),
+        ).fetchone()[0]
+        qty = float(row["qty"] or 0)
+        gap = round(qty - float(covered or 0), 4)
+        if gap <= 0.001:
+            continue
+        total = float(row["total"] or 0)
+        gaps.append({
+            "product_id": int(row["product_id"]),
+            "product_name": row["name"] or "",
+            "gap_qty": gap,
+            "revenue": round(total * gap / qty, 2) if qty else 0.0,  # total is already net of returns
+        })
+    return gaps
+
+
+def _apply_uncosted(db, row, entity_id: str, payload: dict) -> dict:
+    """Record the entered cost for sold units that had no batch to cost against.
+
+    This goes through the same audited path as the Cost Reconciliation screen:
+    a one-off cost batch is created for exactly the uncosted quantity and used
+    up by that receipt at once. Real stock batches, the product card cost and the
+    receipt total are not touched, so FIFO costs stay as they were. Running it
+    again finds nothing uncovered and writes nothing.
+    """
+    from desktop.utils.cost_reconciliation import apply_cost
+    from desktop.utils.stock_layers import stamp_sale_costs
+
+    cost, error = _number(payload.get("unit_cost"), "buying price")
+    if error:
+        return error
+    if cost is None or cost <= 0:
+        return {"error": "Enter the buying price for these units. Today's product card price is not copied in.", "status": 400}
+    sale_id = int(entity_id)
+    sale = db.execute("SELECT id FROM sales WHERE id=?", (sale_id,)).fetchone()
+    if sale is None:
+        return {"error": "That receipt was not found.", "status": 404}
+    gaps = uncosted_gaps(db, sale_id)
+    wanted = payload.get("product_id")
+    if wanted not in (None, ""):
+        try:
+            wanted = int(wanted)
+        except (TypeError, ValueError):
+            return {"error": "Choose a valid product.", "status": 400}
+        gaps = [gap for gap in gaps if gap["product_id"] == wanted]
+    elif len(gaps) > 1:
+        return {
+            "error": "This receipt has uncosted units for more than one product. "
+                     "Fix each product from its own row so each gets its own cost.",
+            "status": 400,
+        }
+    if not gaps:
+        return {"error": "Those units already have a cost. Nothing was written.", "status": 409}
+    reason = str(payload.get("reason") or "").strip() or "Corrected from the Issues page"
+    actor = str(payload.get("_actor") or "")
+    done = []
+    for gap in gaps:
+        result = apply_cost(
+            db, sale_id, gap["product_id"], cost, reason, actor, f"issue:{int(row['id'])}",
+        )
+        if result.get("error"):
+            text = str(result["error"])
+            return {"error": text, "status": 409 if "already has a cost" in text else 400}
+        done.append(gap["product_name"] or str(gap["product_id"]))
+    stamp_sale_costs(db, sale_id)
+    return {
+        "note": f"Receipt {sale_id} gained a cost of {cost} for {', '.join(done)}. "
+                "The receipt total, the product card and the stock batches were not changed.",
     }
 
 
@@ -263,37 +371,7 @@ def _apply(db, code: str, row, evidence: dict, payload: dict) -> dict:
             )
         return {"note": f"Product {product_id} stock set from {previous:g} to {counted:g}. Reason: {reason}"}
     if code == "SALE-UNCOSTED":
-        cost, error = _number(payload.get("unit_cost"), "buying price")
-        if error:
-            return error
-        if cost is None or cost <= 0:
-            return {"error": "Enter the buying price for these units. Today's product card price is not copied in.", "status": 400}
-        sale_id = int(entity_id)
-        sale = db.execute("SELECT total FROM sales WHERE id=?", (sale_id,)).fetchone()
-        if sale is None:
-            return {"error": "That receipt was not found.", "status": 404}
-        lines = db.execute(
-            """SELECT product_id, quantity,
-                      COALESCE((SELECT SUM(u.quantity) FROM cost_layer_uses u
-                                WHERE u.sale_id=? AND u.product_id=sale_items.product_id
-                                  AND COALESCE(u.reversed,0)=0), 0) AS covered
-               FROM sale_items WHERE sale_id=? AND quantity > 0""",
-            (sale_id, sale_id),
-        ).fetchall()
-        added = 0
-        for line in lines:
-            gap = round(float(line["quantity"] or 0) - float(line["covered"] or 0), 4)
-            if gap <= 0.001:
-                continue
-            db.execute(
-                """INSERT INTO cost_layer_uses (sale_id, product_id, quantity, unit_cost, reversed)
-                   VALUES (?,?,?,?,0)""",
-                (sale_id, int(line["product_id"]), gap, cost),
-            )
-            added += 1
-        if added == 0:
-            return {"error": "Those units already have a cost. Nothing was written.", "status": 409}
-        return {"note": f"Receipt {sale_id} gained a cost of {cost} on {added} line(s). The receipt total was not changed."}
+        return _apply_uncosted(db, row, entity_id, payload)
     if code == "SALE-PAY-SHORT":
         paid, error = _number(payload.get("amount_paid"), "amount paid")
         if error:
