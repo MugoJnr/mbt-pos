@@ -22,7 +22,18 @@ os.environ["MBT_TEST_INSTANCE"] = "1"
 os.makedirs(os.path.join(_ROOT, "data"), exist_ok=True)
 open(os.path.join(_ROOT, "data", ".initialized"), "w").close()
 
-EVIDENCE = r"C:\MBT_Build\qa-receipts-20261111\evidence\renders"
+def _receipt_evidence_dir() -> str:
+    """Where sample receipt images are written.
+
+    Defaults to a temp directory. Set MBT_RECEIPT_EVIDENCE_DIR to keep the
+    images. A hard-coded Windows path was committed as a literal backslash
+    name and Windows runners could not check the repo out.
+    """
+    override = (os.environ.get("MBT_RECEIPT_EVIDENCE_DIR") or "").strip()
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return override
+    return tempfile.mkdtemp(prefix="mbt-receipt-renders-")
 
 
 def _db():
@@ -211,7 +222,7 @@ class ReceiptPrintingTests(unittest.TestCase):
         from PIL import Image, ImageDraw, ImageFont
         from printing.direct import render_text
         from printing.sheet import columns_for, consumption_lines, sale_item_lines
-        os.makedirs(EVIDENCE, exist_ok=True)
+        evidence = _receipt_evidence_dir()
         db = _db()
         db.execute("UPDATE system_settings SET value='58' WHERE key='paper_size'")
         db.execute(
@@ -242,8 +253,8 @@ class ReceiptPrintingTests(unittest.TestCase):
             draw = ImageDraw.Draw(image)
             for index, line in enumerate(lines):
                 draw.text((8, 8 + index * 14), line, fill="black", font=font)
-            image.save(os.path.join(EVIDENCE, f"{name}.png"))
-            self.assertTrue(os.path.getsize(os.path.join(EVIDENCE, f"{name}.png")) > 100)
+            image.save(os.path.join(evidence, f"{name}.png"))
+            self.assertTrue(os.path.getsize(os.path.join(evidence, f"{name}.png")) > 100)
         voided = samples["consumption-void"]
         self.assertIn("VOIDED", voided)
         self.assertIn("INTERNAL CONSUMPTION", voided)

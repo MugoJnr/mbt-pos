@@ -58,3 +58,8 @@ backend/keys/
 Safety-Backup/cloud_config.json
 _build_secret.txt
 
+# Windows drive paths must never be committed. A literal backslash name
+# fails checkout on the Windows release runner.
+C:*
+*MBT_Build*
+
