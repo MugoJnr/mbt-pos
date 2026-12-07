@@ -36,7 +36,7 @@ def start_stocktake(db, name: str) -> dict:
 
 def record_count(db, stocktake_id: int, product_id: int, counted_qty: float) -> dict:
     ensure_stocktake(db)
-    from desktop.utils.quantities import QuantityError, parse_quantity
+    from desktop.utils.quantities import QuantityError, parse_quantity, product_decimal_flag
     product = db.execute(
         "SELECT name, unit FROM products WHERE id=?", (int(product_id),)
     ).fetchone()
@@ -45,7 +45,10 @@ def record_count(db, stocktake_id: int, product_id: int, counted_qty: float) -> 
     unit = product['unit'] if hasattr(product, 'keys') else product[1]
     name = product['name'] if hasattr(product, 'keys') else product[0]
     try:
-        counted = parse_quantity(counted_qty, unit, allow_zero=True)
+        counted = parse_quantity(
+            counted_qty, unit, allow_zero=True,
+            decimal_qty=product_decimal_flag(db, product_id),
+        )
     except QuantityError as exc:
         message = str(exc)
         if 'whole units' in message:

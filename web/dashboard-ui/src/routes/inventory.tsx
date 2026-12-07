@@ -273,7 +273,7 @@ function Inventory() {
   const [recvBusy, setRecvBusy] = useState(false);
   const recvTokenRef = useRef("");
   const [recvLines, setRecvLines] = useState<
-    { product_id: number | string; name: string; sku?: string; unit?: string; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean; batch_code?: string; manufactured_on?: string; expires_on?: string; new_product?: { name: string; sku?: string; barcode?: string; unit?: string; category?: string } | null }[]
+    { product_id: number | string; name: string; sku?: string; unit?: string; allow_decimal_qty?: number | null; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean; batch_code?: string; manufactured_on?: string; expires_on?: string; new_product?: { name: string; sku?: string; barcode?: string; unit?: string; category?: string } | null }[]
   >([]);
   const [showNewProduct, setShowNewProduct] = useState(false);
   const [npName, setNpName] = useState("");
@@ -854,7 +854,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                   setAdjMsg("Select a product.");
                   return;
                 }
-                const parsedAdj = parseQuantity(adjQty, selectedProduct?.unit, { allowZero: adjDir === "set" });
+                const parsedAdj = parseQuantity(adjQty, selectedProduct?.unit, { allowZero: adjDir === "set", decimalQty: selectedProduct?.allow_decimal_qty });
                 if ("error" in parsedAdj) {
                   setAdjMsg(parsedAdj.error.includes("whole units")
                     ? `${selectedProduct?.name || "This product"} is sold in whole units.`
@@ -1323,11 +1323,11 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
               variant="secondary"
               onClick={() => {
                 const productForQty = products.find((p) => p.id === Number(recvId));
-                const parsedQty = parseQuantity(recvQty || "0", productForQty?.unit, { allowZero: true });
-                const parsedRejected = parseQuantity(recvRejected.trim() === "" ? "0" : recvRejected, productForQty?.unit, { allowZero: true });
+                const parsedQty = parseQuantity(recvQty || "0", productForQty?.unit, { allowZero: true, decimalQty: productForQty?.allow_decimal_qty });
+                const parsedRejected = parseQuantity(recvRejected.trim() === "" ? "0" : recvRejected, productForQty?.unit, { allowZero: true, decimalQty: productForQty?.allow_decimal_qty });
                 const parsedOrdered = recvOrdered.trim() === ""
                   ? null
-                  : parseQuantity(recvOrdered, productForQty?.unit, { allowZero: true });
+                  : parseQuantity(recvOrdered, productForQty?.unit, { allowZero: true, decimalQty: productForQty?.allow_decimal_qty });
                 if (!recvId || "error" in parsedQty) {
                   setRecvMsg("error" in parsedQty ? parsedQty.error : "Select a product and a quantity before adding a line.");
                   return;
@@ -1377,6 +1377,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     name: product?.name || "Product",
                     sku: product?.sku || "",
                     unit: product?.unit || "pcs",
+                    allow_decimal_qty: product?.allow_decimal_qty ?? null,
                     quantity: qty,
                     unit_cost: recvFree ? 0 : cost,
                     rejected_qty: rejected,
@@ -1557,6 +1558,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     for (const line of recvLines) {
                       const parsed = parseQuantity(String(line.quantity), line.unit, {
                         allowZero: Number(line.rejected_qty || 0) > 0,
+                        decimalQty: line.allow_decimal_qty,
                       });
                       if ("error" in parsed) {
                         setRecvMsg(`${line.name}: ${parsed.error}`);
@@ -1793,7 +1795,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
               setStocktakeId(id);
             }
             const countedProduct = products.find((p) => p.id === Number(stocktakeProduct));
-            const counted = parseQuantity(stocktakeQty, countedProduct?.unit, { allowZero: true });
+            const counted = parseQuantity(stocktakeQty, countedProduct?.unit, { allowZero: true, decimalQty: countedProduct?.allow_decimal_qty });
             if (!stocktakeProduct || "error" in counted) {
               setStocktakeMsg("error" in counted
                 ? (counted.error.includes("whole units")
@@ -1893,7 +1895,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
               e.preventDefault();
               const data = new FormData(e.currentTarget);
               const askProduct = products.find((p) => p.id === Number(data.get("product_id")));
-              const asked = parseQuantity(String(data.get("requested_qty") || ""), askProduct?.unit, { allowZero: true });
+              const asked = parseQuantity(String(data.get("requested_qty") || ""), askProduct?.unit, { allowZero: true, decimalQty: askProduct?.allow_decimal_qty });
               if ("error" in asked) {
                 setRecvMsg(asked.error.includes("whole units")
                   ? `${askProduct?.name || "This product"} is sold in whole units.`

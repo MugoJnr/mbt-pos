@@ -56,7 +56,7 @@ function ConsumptionPage() {
   const [pane, setPane] = useState<"record" | "history" | "report">(canRecord ? "record" : "history");
   const [viewId, setViewId] = useState<number | null>(null);
   const [editId, setEditId] = useState<number | null>(null);
-  const [editLines, setEditLines] = useState<{ id: number; name: string; sku: string; quantity: string; stock: number; unit: string }[]>([]);
+  const [editLines, setEditLines] = useState<{ id: number; name: string; sku: string; quantity: string; stock: number; unit: string; allow_decimal_qty?: number | null }[]>([]);
   const [editReason, setEditReason] = useState("");
   const [editCategory, setEditCategory] = useState("Cleaning");
   const today = shopTodayISO();
@@ -66,7 +66,7 @@ function ConsumptionPage() {
   const [productQuery, setProductQuery] = useState("");
   const [productId, setProductId] = useState("");
   const [qty, setQty] = useState("1");
-  const [lines, setLines] = useState<{ id: number; name: string; sku: string; quantity: number | string; stock: number; unitCost: number; unit: string }[]>([]);
+  const [lines, setLines] = useState<{ id: number; name: string; sku: string; quantity: number | string; stock: number; unitCost: number; unit: string; allow_decimal_qty?: number | null }[]>([]);
   const [reason, setReason] = useState("Cleaning");
   const [notes, setNotes] = useState("");
   const [takenBy, setTakenBy] = useState("");
@@ -136,7 +136,7 @@ function ConsumptionPage() {
   async function addLine(chosen?: any) {
     setError("");
     const picked = chosen && typeof chosen.id !== "undefined" && chosen.name ? chosen : product;
-    const parsed = parseQuantity(qty, String(picked?.unit || ""));
+    const parsed = parseQuantity(qty, String(picked?.unit || ""), { decimalQty: picked?.allow_decimal_qty });
     if (!picked) return setError("Choose a product from the list.");
     if ("error" in parsed) {
       return setError(parsed.error.includes("whole units") ? `${picked.name} is sold in whole units.` : parsed.error);
@@ -171,6 +171,7 @@ function ConsumptionPage() {
         stock: pickedStock,
         unitCost: pickedCost,
         unit: String(picked.unit || "pcs"),
+        allow_decimal_qty: picked.allow_decimal_qty ?? null,
       },
     ]);
     setProductId(String(picked.id));
@@ -202,7 +203,7 @@ function ConsumptionPage() {
     }
     const items = [];
     for (const line of lines) {
-      const parsed = parseQuantity(String(line.quantity), line.unit);
+      const parsed = parseQuantity(String(line.quantity), line.unit, { decimalQty: line.allow_decimal_qty });
       if ("error" in parsed) return setError(`${line.name}: ${parsed.error}`);
       items.push({ product_id: line.id, quantity: parsed.quantity });
     }
@@ -308,6 +309,7 @@ function ConsumptionPage() {
       quantity: String(item.quantity ?? ""),
       stock: Number(item.stock || 0) + Number(item.quantity || 0),
       unit: String(item.unit || "pcs"),
+      allow_decimal_qty: item.allow_decimal_qty ?? products.find((p: any) => Number(p.id) === Number(item.product_id))?.allow_decimal_qty ?? null,
     })));
   }
 
@@ -317,7 +319,7 @@ function ConsumptionPage() {
     if (editReason.trim().length < 3) return setError("Enter why this consumption is being corrected.");
     const items = [];
     for (const line of editLines) {
-      const parsed = parseQuantity(String(line.quantity), line.unit);
+      const parsed = parseQuantity(String(line.quantity), line.unit, { decimalQty: line.allow_decimal_qty });
       if ("error" in parsed) return setError(`${line.name}: ${parsed.error}`);
       items.push({ product_id: line.id, quantity: parsed.quantity });
     }

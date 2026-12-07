@@ -682,9 +682,10 @@ class ReceiveStockDialog(QDialog):
         from desktop.utils.quantities import QuantityError, parse_quantity
         unit = product.get('unit') or ''
         try:
-            qty = parse_quantity(self._qty.value(), unit, allow_zero=True)
-            rejected = parse_quantity(self._rejected.value(), unit, allow_zero=True)
-            ordered = parse_quantity(self._ordered.value(), unit, allow_zero=True)
+            flag = product.get('allow_decimal_qty')
+            qty = parse_quantity(self._qty.value(), unit, allow_zero=True, decimal_qty=flag)
+            rejected = parse_quantity(self._rejected.value(), unit, allow_zero=True, decimal_qty=flag)
+            ordered = parse_quantity(self._ordered.value(), unit, allow_zero=True, decimal_qty=flag)
         except QuantityError as exc:
             message = str(exc)
             if 'whole units' in message:
@@ -713,6 +714,7 @@ class ReceiveStockDialog(QDialog):
             'name': product.get('name') or 'Product',
             'sku': product.get('sku') or '',
             'unit': product.get('unit') or '',
+            'allow_decimal_qty': flag,
             'quantity': qty,
             'rejected_qty': rejected,
             'unit_cost': 0 if explicit else cost,
@@ -760,7 +762,7 @@ class ReceiveStockDialog(QDialog):
         line = self._lines[idx]
         from desktop.utils.quantities import QuantityError, parse_quantity
         try:
-            qty = parse_quantity(value, line.get('unit'))
+            qty = parse_quantity(value, line.get('unit'), decimal_qty=line.get('allow_decimal_qty'))
         except QuantityError as exc:
             message = str(exc)
             if 'whole units' in message:
