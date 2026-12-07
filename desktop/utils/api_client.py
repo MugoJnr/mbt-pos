@@ -309,6 +309,14 @@ def _upgrade_pw_hash_if_legacy(db, user_id, password: str, stored) -> bool:
 _SCHEMA_READY = False
 
 
+def _product_code(value):
+    """A product SKU or barcode as stored. Blank means no code, saved as NULL."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
     """Open SQLite connection. Schema bootstrap runs once per process (not every call)."""
     global _SCHEMA_READY
@@ -1054,6 +1062,13 @@ def _migrate_columns(conn: sqlite3.Connection):
             conn.execute("ALTER TABLE products ADD COLUMN cost_confirmed INTEGER DEFAULT 0")
         if prod_cols and 'allow_decimal_qty' not in prod_cols:
             conn.execute("ALTER TABLE products ADD COLUMN allow_decimal_qty INTEGER")
+        if prod_cols and 'sku' in prod_cols:
+            # products.sku is UNIQUE: many NULLs are fine, only one "" is.
+            # Older dashboard edits saved "" for "no SKU", which then blocked
+            # every other product without a SKU from being saved.
+            conn.execute(
+                "UPDATE products SET sku=NULL WHERE sku IS NOT NULL AND TRIM(sku)=''"
+            )
     except Exception:
         pass
     try:
@@ -2902,7 +2917,7 @@ class APIClient:
                 (name, sku, stored_category,
                  float(data.get('price') or 0), cost_value,
                  initial_stock, int(data.get('min_stock', 5) or 5),
-                 data.get('unit') or 'pcs', data.get('barcode'))
+                 data.get('unit') or 'pcs', _product_code(data.get('barcode')))
             )
             pid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
             if 'allow_decimal_qty' in data:
@@ -3092,6 +3107,11 @@ class APIClient:
             return {'error': 'You cannot change this product.', 'status': 403}
         if 'name' in data and not str(data.get('name') or '').strip():
             return {'error': 'Product name is required.', 'status': 400}
+        if 'sku' in data or 'barcode' in data:
+            data = dict(data)
+            for key in ('sku', 'barcode'):
+                if key in data:
+                    data[key] = _product_code(data.get(key))
         if 'category' in data:
             resolved = self.resolve_product_category(data.get('category'))
             if resolved.get('error'):
@@ -3118,6 +3138,16 @@ class APIClient:
             old = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
             if not old:
                 return {'error': 'Product not found.', 'status': 404}
+            if data.get('sku'):
+                clash = db.execute(
+                    "SELECT id, name FROM products WHERE sku=? AND id<>?",
+                    (data['sku'], pid),
+                ).fetchone()
+                if clash:
+                    return {
+                        'error': f"SKU {data['sku']} is already used by {clash['name'] or 'another product'}.",
+                        'status': 409,
+                    }
             if 'is_active' in data:
                 try:
                     new_active = 1 if int(data.get('is_active') or 0) else 0
@@ -3195,9 +3225,9 @@ class APIClient:
         except sqlite3.IntegrityError as e:
             logger.warning(f"update_product integrity: {e}")
             msg = str(e).lower()
-            if 'sku' in msg or 'unique' in msg:
-                return {'error': 'Another product already uses this SKU / code.'}
-            return {'error': 'Update failed: duplicate value.'}
+            if 'products.sku' in msg:
+                return {'error': 'Another product already uses this SKU / code.', 'status': 409}
+            return {'error': 'Update failed: duplicate value.', 'status': 409}
         except Exception as e:
             logger.exception('update_product failed')
             return {'error': f'Could not update product: {e}'}
