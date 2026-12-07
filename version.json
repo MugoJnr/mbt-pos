@@ -1,8 +1,8 @@
 {
-    "version": "3.1.101",
-    "build": "RC-2026-12-07-v3.1.101",
+    "version": "3.1.102",
+    "build": "RC-2026-12-07-v3.1.102",
     "released": "2026-12-07",
-    "release_notes": "When a selling price is changed on the web dashboard, the open till screen shows the new price within a few seconds, and items already in the cart move to the new price unless the cashier typed a price by hand. This build also carries the security fixes made since 3.1.100 and signs future updates so they install without a Windows prompt.",
+    "release_notes": "The Issues page groups problems by product, lists the affected receipts and batches, and one fix covers that whole product. Decimal quantities work in stock adjust, counts, receiving, restock and returns. A product with no SKU can be edited again. When a selling price is changed on the web dashboard, the open till screen shows the new price, and items already in the cart move to the new price unless the cashier typed a price by hand.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.101/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.102/MBT_POS_Setup.exe"
 }

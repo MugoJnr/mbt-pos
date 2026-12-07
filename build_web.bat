@@ -52,30 +52,37 @@ if exist "%PLATFORM_DIR%\package.json" (
   echo  [OK] Platform SPA: "!PLATFORM_DIR!\dist"
 )
 
-:: Legacy dashboard-ui (optional fallback)
-if exist "%UI_DIR%\package.json" (
-  echo  [2/2] Building dashboard-ui ^(legacy fallback^)...
-  cd /d "%UI_DIR%"
-  if exist "package-lock.json" (
-    call npm ci
-    if errorlevel 1 call npm install
-  ) else (
-    call npm install
-  )
-  if errorlevel 1 (
-    echo  [!] dashboard-ui deps failed - continuing with platform SPA only.
-  ) else (
-    call npm run build
-    if errorlevel 1 (
-      echo  [!] dashboard-ui build failed - continuing with platform SPA only.
-    ) else (
-      echo  [OK] Legacy SPA: "!UI_DIR!\dist"
-    )
-  )
+:: Live Dashboard. The till serves web/dashboard-ui/dist, so a failed
+:: Vite build must stop the installer instead of shipping the old bundle.
+if not exist "%UI_DIR%\package.json" (
+  echo  [ERROR] dashboard-ui package.json missing.
+  exit /b 1
 )
+echo  [2/2] Building dashboard-ui...
+cd /d "%UI_DIR%"
+if exist "package-lock.json" (
+  call npm ci
+  if errorlevel 1 call npm install
+) else (
+  call npm install
+)
+if errorlevel 1 (
+  echo  [ERROR] dashboard-ui dependencies failed.
+  exit /b 1
+)
+call npm run build
+if errorlevel 1 (
+  echo  [ERROR] dashboard-ui Vite build failed.
+  exit /b 1
+)
+if not exist "dist\index.html" (
+  echo  [ERROR] dashboard-ui dist\index.html missing.
+  exit /b 1
+)
+echo  [OK] Live Dashboard: "!UI_DIR!\dist"
 
-if not exist "%PLATFORM_DIR%\dist\index.html" if not exist "%UI_DIR%\dist\index.html" (
-  echo  [ERROR] No web dist produced.
+if not exist "%UI_DIR%\dist\index.html" (
+  echo  [ERROR] Live Dashboard dist was not produced.
   exit /b 1
 )
 
