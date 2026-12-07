@@ -1,8 +1,8 @@
 {
-    "version": "3.1.100",
-    "build": "RC-2026-11-28-v3.1.100",
-    "released": "2026-11-28",
-    "release_notes": "Receive one supplier delivery with several products, including products that are new to the shop. Each line keeps its own quantity, buying price, selling price, and batch. The goods-received receipt stays with that delivery and can be opened again from delivery history. Staff names stay with the person who received the stock.",
-    "checksum_sha256": "c89bec3f8c05194bcde2acc521768ab697b1559be4184d70cce01e02978551f2",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.100/MBT_POS_Setup.exe"
+    "version": "3.1.101",
+    "build": "RC-2026-12-07-v3.1.101",
+    "released": "2026-12-07",
+    "release_notes": "When a selling price is changed on the web dashboard, the open till screen shows the new price within a few seconds, and items already in the cart move to the new price unless the cashier typed a price by hand. This build also carries the security fixes made since 3.1.100 and signs future updates so they install without a Windows prompt.",
+    "checksum_sha256": "",
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.101/MBT_POS_Setup.exe"
 }
