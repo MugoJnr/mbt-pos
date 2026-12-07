@@ -501,8 +501,13 @@ def _detect(db) -> tuple[list, set]:
                 ran.add("BATCH-NO-COST")
 
     if {"sales", "sale_items", "cost_layer_uses"} <= tables:
+        # Units still sold. A returned unit is not a sold unit, so it needs no cost.
+        sold_qty = (
+            "(si.quantity - COALESCE(si.returned_qty,0))"
+            if "returned_qty" in _columns(db, "sale_items") else "si.quantity"
+        )
         rows = db.execute(
-            """SELECT s.id, s.receipt_number, si.product_id, si.product_name, si.quantity,
+            f"""SELECT s.id, s.receipt_number, si.product_id, si.product_name, {sold_qty} AS quantity,
                       COALESCE((
                         SELECT SUM(u.quantity) FROM cost_layer_uses u
                         WHERE u.sale_id=si.sale_id AND u.product_id=si.product_id
@@ -510,7 +515,7 @@ def _detect(db) -> tuple[list, set]:
                       ), 0) AS covered
                FROM sale_items si
                JOIN sales s ON s.id=si.sale_id
-               WHERE s.status='completed' AND si.quantity > 0
+               WHERE s.status='completed' AND {sold_qty} > 0
                  AND date(COALESCE(NULLIF(s.sale_date,''), s.created_at)) >= date('now','-90 days')"""
         ).fetchall()
         grouped = {}
@@ -1144,16 +1149,18 @@ def _public(row) -> dict:
     }
 
 
-def list_issues(db, user: dict, status: str = "open", include_shadow: bool = False) -> list:
+def list_issues(db, user: dict, status: str = "open", include_shadow: bool = False,
+                limit: int = 400) -> list:
     ensure_issue_tables(db)
+    limit = max(1, int(limit or 400))
     if status == "all":
         rows = db.execute(
-            "SELECT * FROM business_issues ORDER BY last_detected DESC LIMIT 400"
+            "SELECT * FROM business_issues ORDER BY last_detected DESC LIMIT ?", (limit,)
         ).fetchall()
     else:
         rows = db.execute(
-            "SELECT * FROM business_issues WHERE status=? ORDER BY last_detected DESC LIMIT 400",
-            (status,),
+            "SELECT * FROM business_issues WHERE status=? ORDER BY last_detected DESC LIMIT ?",
+            (status, limit),
         ).fetchall()
     visible = []
     for row in rows:

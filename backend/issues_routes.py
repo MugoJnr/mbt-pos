@@ -14,6 +14,12 @@ from desktop.utils.business_issues import (
     snooze_issue,
     summary,
 )
+from desktop.utils.issue_groups import (
+    dismiss_product_group,
+    grouped_issues,
+    repair_product_group,
+    snooze_product_group,
+)
 from desktop.utils.issue_repairs import repair_fields, repair_issue
 
 
@@ -107,6 +113,66 @@ def register_issue_routes(web) -> None:
                 db.close()
 
         return _inner()
+
+    @web.route("/api/issues/grouped", methods=["GET"])
+    def issue_grouped():
+        from backend.app import token_required
+
+        @token_required
+        def _inner():
+            if not can_see(_user(), "stock"):
+                return jsonify({"error": "You cannot view business issues."}), 403
+            status = (request.args.get("status") or "open").strip().lower()
+            if status not in ("open", "resolved", "dismissed", "snoozed"):
+                status = "open"
+            db = _get_db()
+            try:
+                if request.args.get("scan") == "1":
+                    scan(db, str(_user().get("username") or "web"))
+                include = request.args.get("shadow") == "1"
+                return jsonify(grouped_issues(db, _user(), status, include_shadow=include))
+            finally:
+                db.close()
+
+        return _inner()
+
+    def _group_action(fn):
+        def view(product_id):
+            from backend.app import token_required
+
+            @token_required
+            def _inner():
+                body = request.get_json(silent=True) or {}
+                rule_code = str(body.get("rule_code") or "").strip().upper()
+                if not rule_code:
+                    return jsonify({"error": "Choose which problem to fix."}), 400
+                db = _get_db()
+                try:
+                    result = fn(db, _user(), product_id, rule_code, body)
+                    try:
+                        http_status = int(result.get("status") or 200)
+                    except (TypeError, ValueError):
+                        http_status = 200
+                    return jsonify(result), http_status
+                finally:
+                    db.close()
+
+            return _inner()
+
+        return view
+
+    web.add_url_rule(
+        "/api/issues/product/<int:product_id>/repair", "issue_product_repair",
+        _group_action(repair_product_group), methods=["POST"],
+    )
+    web.add_url_rule(
+        "/api/issues/product/<int:product_id>/dismiss", "issue_product_dismiss",
+        _group_action(dismiss_product_group), methods=["POST"],
+    )
+    web.add_url_rule(
+        "/api/issues/product/<int:product_id>/snooze", "issue_product_snooze",
+        _group_action(snooze_product_group), methods=["POST"],
+    )
 
     @web.route("/api/issues/summary", methods=["GET"])
     def issue_summary():

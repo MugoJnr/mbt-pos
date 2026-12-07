@@ -294,6 +294,11 @@ class IssueRuleTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT stock FROM products WHERE id=5").fetchone()[0], 3)
 
     def test_uncosted_sale_uses_the_entered_cost_not_the_product_card(self):
+        # The repair writes through the app's real cost tables (batch id is NOT NULL there).
+        from desktop.utils.stock_layers import ensure_cost_layers
+        self.db.execute("DROP TABLE cost_layer_uses")
+        self.db.execute("DROP TABLE cost_layers")
+        ensure_cost_layers(self.db)
         self.db.execute("INSERT INTO products VALUES (1,'Sugar','QA',150,40,10,'kg',1)")
         self.db.execute(
             "INSERT INTO sales VALUES (1,'RCP-1',150,150,'cash','completed',date('now'),datetime('now'),'')"
