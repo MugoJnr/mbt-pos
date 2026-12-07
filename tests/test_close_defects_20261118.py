@@ -219,9 +219,9 @@ class CloseDefectTests(unittest.TestCase):
             info = handle.read()
         with open(os.path.join(ROOT, "version.json"), encoding="utf-8") as handle:
             version = json.load(handle)
-        self.assertIn("3.1.99.0", info)
+        self.assertIn("3.1.100.0", info)
         self.assertNotIn("3.1.96.0", info)
-        self.assertEqual(version["version"], "3.1.99")
+        self.assertEqual(version["version"], "3.1.100")
 
     def test_receipts_tab_imports_the_table_scroll_type(self):
         import ast

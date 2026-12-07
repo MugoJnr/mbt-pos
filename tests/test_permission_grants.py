@@ -95,6 +95,7 @@ class PermissionSaveTests(unittest.TestCase):
         ]
         for item in self._patches:
             item.start()
+        os.environ.pop("MBT_BOOTSTRAP_ADMIN_PASSWORD", None)
         import desktop.utils.api_client as ac
         ac._SCHEMA_READY = False
         self.ac = ac

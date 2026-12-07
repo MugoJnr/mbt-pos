@@ -345,8 +345,18 @@ class DeviceAndBackupTests(_DisposableLicence):
         def _update(table, filt, payload):
             calls['update'].append((table, filt, dict(payload)))
 
-        def _rows(_table, _query):
-            return [{'org_id': 'org-disposable'}]
+        def _rows(table, _query):
+            if table == 'license_activations':
+                return [{
+                    'device_id': 'device-old',
+                    'is_active': True,
+                    'org_id': 'org-disposable',
+                }]
+            return [{
+                'org_id': 'org-disposable',
+                'status': 'active',
+                'max_devices': 1,
+            }]
 
         def _insert(table, payload, upsert=False, on_conflict=''):
             calls['insert'].append((table, dict(payload), upsert, on_conflict))

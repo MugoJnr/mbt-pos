@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-11-26-v3.1.99"
-APP_VERSION   = "3.1.99"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-11-28-v3.1.100"
+APP_VERSION   = "3.1.100"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -110,7 +110,16 @@ from desktop.tabs.ai_ops_tab        import AiOpsTab
 from desktop.tabs.license_tab       import LicenseTab
 from desktop.tabs.security_tab      import SecurityTab
 
-BACKEND_URL  = "http://127.0.0.1:5050"
+def _backend_url() -> str:
+    """Production stays on 5050. A disposable till can name another port."""
+    if os.environ.get('MBT_TEST_INSTANCE') == '1':
+        port = (os.environ.get('MBT_API_PORT') or '').strip()
+        if port.isdigit() and int(port) != 5050:
+            return f'http://127.0.0.1:{port}'
+    return 'http://127.0.0.1:5050'
+
+
+BACKEND_URL  = _backend_url()
 _main_window = None   # global ref ? prevents GC
 _web_svc     = None   # embedded Flask dashboard (app lifetime)
 
@@ -3537,7 +3546,9 @@ def main():
         from backend.updater import acquire_single_instance
         test_mutex = None
         if os.environ.get('MBT_TEST_INSTANCE') == '1' and os.environ.get('MBT_DATA_ROOT'):
-            test_mutex = 'Global\\MBT_POS_TestInstance'
+            import hashlib
+            digest = hashlib.sha256(os.environ.get('MBT_DATA_ROOT', '').encode()).hexdigest()[:12]
+            test_mutex = f'Global\\MBT_POS_TestInstance_{digest}'
         if not acquire_single_instance(test_mutex):
             sys.exit(0)
     except Exception:
@@ -3639,6 +3650,14 @@ def main():
     QApplication.processEvents()
 
     isolated = _isolated_disposable_till()
+    qa_portal = False
+    if isolated and os.environ.get('MBT_LICENSE_QA_DB'):
+        try:
+            from backend.cloud.qa_license_store import qa_db_path
+            qa_portal = bool(qa_db_path())
+        except Exception:
+            log.exception('Isolated licence portal was refused')
+            qa_portal = False
     splash.set_status("Initialising database...", 30)
     QApplication.processEvents()
     # Init DB directly ? no HTTP server needed
@@ -3648,7 +3667,7 @@ def main():
     except Exception as e:
         log.error(f"DB init: {e}")
 
-    if isolated:
+    if isolated and not qa_portal:
         log.info(
             'Disposable till. Embedded dashboard, cloud poller, and activation screen are not started. Data root %s',
             os.environ.get('MBT_DATA_ROOT'),
@@ -3658,7 +3677,8 @@ def main():
             from backend.cloud.device_service import get_device_service
             from backend.cloud.command_center import get_command_center
             from mbt_paths import get_db_path
-            get_device_service(lambda: APIClient(BACKEND_URL).get_settings() or {}).start_heartbeat()
+            if not qa_portal:
+                get_device_service(lambda: APIClient(BACKEND_URL).get_settings() or {}).start_heartbeat()
             get_command_center(get_db_path(), lambda: APIClient(BACKEND_URL).get_settings() or {}).start_poller(
                 lambda: __import__('backend.cloud_backup.device_manager', fromlist=['get_or_create_device_id']).get_or_create_device_id()
             )
@@ -3667,7 +3687,7 @@ def main():
 
     splash.set_status("Starting web dashboard...", 55)
     QApplication.processEvents()
-    if not isolated:
+    if not isolated or qa_portal:
         _start_web_dashboard()
 
     splash.set_status("Loading interface...", 80)
@@ -3689,7 +3709,7 @@ def main():
             if wiz.exec_() != QDialog.Accepted:
                 QApplication.instance().quit(); return
 
-        if _isolated_disposable_till():
+        if _isolated_disposable_till() and not os.environ.get('MBT_LICENSE_QA_DB'):
             licensed = True
             log.info('Disposable till opened without the shop licence store')
         else:

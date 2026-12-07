@@ -54,8 +54,9 @@ export function UserCapabilities({ account, onClose }: { account: any; onClose: 
   return (
     <div className="space-y-3">
       <p className="text-sm text-text2">
-        A ticked tab is on this person's menu. Inside it, each activity is Direct, Admin PIN, or Request approval. One choice is used. The same settings apply on the till and on this dashboard.
+        A ticked tab is on this person's menu. Inside it, each activity is Direct, Admin PIN, or Request approval. Turning a permission on or off below changes only this person. Other people in the same role keep their own settings, and the role default is not rewritten.
       </p>
+      <UserPermissionOverrides account={account} />
       <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search activities" aria-label="Search activities" />
       {screenQ.isLoading ? <p className="text-sm text-text2">Loading capabilities…</p> : null}
       <div className="max-h-[28rem] space-y-2 overflow-auto pr-1">
@@ -113,6 +114,68 @@ export function UserCapabilities({ account, onClose }: { account: any; onClose: 
       <div className="flex justify-end">
         <Button variant="ghost" onClick={onClose}>Close</Button>
       </div>
+    </div>
+  );
+}
+
+type PermissionRow = { key: string; label: string; group: string; state: string; source: string; effective: boolean };
+
+export function UserPermissionOverrides({ account }: { account: any }) {
+  const qc = useQueryClient();
+  const [query, setQuery] = useState("");
+  const [msg, setMsg] = useState("");
+  const [saving, setSaving] = useState("");
+  const rowsQ = useQuery({
+    queryKey: ["permission-overrides", account?.id],
+    queryFn: () => GET<{ permissions?: PermissionRow[]; error?: string }>(`/users/${account.id}/permission-overrides`),
+  });
+  const needle = query.trim().toLowerCase();
+  const rows = (rowsQ.data?.permissions || []).filter((row) => !needle || `${row.label} ${row.group} ${row.key}`.toLowerCase().includes(needle));
+
+  async function setState(row: PermissionRow, state: "inherit" | "on" | "off") {
+    setSaving(row.key);
+    setMsg("");
+    const saved = await PUT<any>(`/users/${account.id}`, { permission_override: { action: row.key, state } });
+    setSaving("");
+    if (!saved?.success) {
+      setMsg(saved?.error || "That permission was not changed.");
+      return;
+    }
+    setMsg(`${row.label}: ${state === "inherit" ? "role default" : state}. Other staff were not changed.`);
+    await qc.invalidateQueries({ queryKey: ["permission-overrides", account.id] });
+    await qc.invalidateQueries({ queryKey: ["user-capabilities", account.id] });
+  }
+
+  return (
+    <div className="rounded-xl border border-border p-3">
+      <div className="text-sm font-semibold text-text">This person only</div>
+      <p className="mt-1 text-xs text-text2">Role default, on for this person, or off for this person. Restricted items stay locked.</p>
+      <Input className="mt-2" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search permissions" aria-label="Search permissions" />
+      <div className="mt-2 max-h-64 space-y-2 overflow-auto">
+        {rows.map((row) => (
+          <div key={row.key} className="grid gap-1 border-b border-border pb-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+            <div>
+              <div className="text-sm text-text">{row.label}</div>
+              <div className="text-xs text-text2">{row.source}</div>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {(["inherit", "on", "off"] as const).map((state) => (
+                <button
+                  key={state}
+                  type="button"
+                  disabled={saving === row.key || row.state === "restricted"}
+                  aria-pressed={row.state === state || (state === "inherit" && row.state === "inherited")}
+                  className={`rounded-lg border px-2 py-1 text-xs ${(row.state === state || (state === "inherit" && row.state === "inherited")) ? "border-gold bg-gold/15 font-semibold text-text" : "border-border text-text2"}`}
+                  onClick={() => void setState(row, state)}
+                >
+                  {state === "inherit" ? "Role default" : state === "on" ? "On" : "Off"}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      {msg ? <p className="mt-2 text-sm text-text2">{msg}</p> : null}
     </div>
   );
 }

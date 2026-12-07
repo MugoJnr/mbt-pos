@@ -41,6 +41,23 @@ class ActivationMessageTests(unittest.TestCase):
         done = "Cloud license activated! Plan: Monthly (30 days)"
         self.assertEqual(explain_activation_failure(done), done)
 
+    def test_unknown_key_does_not_talk_about_an_email(self):
+        text = explain_activation_failure("License key not found")
+        self.assertIn("was not accepted", text)
+        self.assertNotIn("email", text.lower())
+
+    def test_missing_assignment_still_names_the_email(self):
+        text = explain_activation_failure("No licence is reserved for this account")
+        self.assertIn("email", text.lower())
+
+    def test_device_limit_tells_the_owner_the_plan_is_full(self):
+        text = explain_activation_failure("Device limit reached (1)")
+        self.assertIn("already in use", text)
+        self.assertIn("was not added", text)
+        again = explain_activation_failure(text)
+        self.assertEqual(again, text)
+        self.assertNotIn("different computer", again.lower())
+
     def test_vague_failure_gets_a_next_step(self):
         text = explain_activation_failure("Activation failed")
         self.assertNotEqual(text, "Activation failed")

@@ -5,7 +5,7 @@ import { AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, EmptyState, Input, PageHeader } from "@/components/ui-kit";
-import { GET, POST, PUT } from "@/lib/api";
+import { GET, POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 
 export const Route = createFileRoute("/issues")({
@@ -21,7 +21,8 @@ type Issue = {
   status: string;
   first_detected?: string;
   destination?: { web?: string; product_id?: number; sale_id?: number };
-  evidence?: { name?: string; price?: number; cost_price?: number };
+  evidence?: { name?: string; price?: number; cost_price?: number; receipts?: string };
+  repair?: { fields?: string[]; label?: string; unsupported?: boolean };
 };
 
 type Payload = {
@@ -36,13 +37,105 @@ const TONE: Record<string, "info" | "warn" | "err" | "ok"> = {
   critical: "err",
 };
 
+function RepairForm({ issue, onDone }: { issue: Issue; onDone: () => void }) {
+  const fields = issue.repair?.fields || [];
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const set = (key: string, value: string) => setValues((current) => ({ ...current, [key]: value }));
+  async function submit() {
+    const body: Record<string, string | number | boolean> = {};
+    for (const field of fields) {
+      const raw = (values[field] || "").trim();
+      if (field === "action") body.action = raw || "cancel";
+      else if (["receipt_id", "sale_id", "original_sale_id", "counted_qty", "cost_price", "price", "unit_cost", "quantity", "amount_paid", "returned_qty"].includes(field)) {
+        body[field] = Number(raw);
+      } else body[field] = raw;
+    }
+    if (issue.rule_code === "STOCKTAKE-LEFT-OPEN") body.action = "cancel";
+    if (issue.rule_code === "BATCH-EXPIRED") body.action = "write_off";
+    if (fields.includes("confirm")) body.confirm = true;
+    setBusy(true);
+    const result = await POST<{ error?: string; success?: boolean; resolved?: boolean; note?: string }>(
+      `/issues/${issue.id}/repair`,
+      body,
+    );
+    setBusy(false);
+    if (!result || result.error || result.success === false) {
+      toast.error(result?.error || "The correction was not saved.");
+      return;
+    }
+    toast.success(result.resolved ? "Corrected. The issue is resolved." : (result.note || "Saved. The issue is being checked again."));
+    onDone();
+  }
+  return (
+    <div className="mt-3 flex flex-wrap items-end gap-2">
+      <p className="w-full text-xs text-text2">{issue.repair?.label}</p>
+      {["cost_price", "unit_cost", "price", "counted_qty", "quantity", "amount_paid"].some((field) => fields.includes(field)) ? (
+        <Input
+          value={values[fields.find((field) => ["cost_price", "unit_cost", "price", "counted_qty", "quantity", "amount_paid"].includes(field)) || ""] || ""}
+          onChange={(event) => {
+            const key = fields.find((field) => ["cost_price", "unit_cost", "price", "counted_qty", "quantity", "amount_paid"].includes(field)) || "cost_price";
+            set(key, event.target.value);
+          }}
+          placeholder={
+            fields.includes("counted_qty") ? "Counted quantity"
+              : fields.includes("quantity") ? "Quantity"
+              : fields.includes("amount_paid") ? "Amount paid"
+              : fields.includes("price") ? "Selling price"
+              : "Buying price"
+          }
+          className="h-10 w-40"
+        />
+      ) : null}
+      {fields.includes("reason") ? (
+        <Input value={values.reason || ""} onChange={(event) => set("reason", event.target.value)} placeholder="Reason" className="h-10 min-w-[180px] flex-1" />
+      ) : null}
+      {fields.includes("reference") ? (
+        <Input value={values.reference || ""} onChange={(event) => set("reference", event.target.value)} placeholder="New reference" className="h-10 min-w-[160px]" />
+      ) : null}
+      {fields.includes("mpesa_ref") ? (
+        <Input value={values.mpesa_ref || ""} onChange={(event) => set("mpesa_ref", event.target.value)} placeholder="Corrected M-Pesa code" className="h-10 min-w-[180px]" />
+      ) : null}
+      {fields.includes("returned_qty") ? (
+        <Input value={values.returned_qty || ""} onChange={(event) => set("returned_qty", event.target.value)} placeholder="Returned quantity" className="h-10 w-40" />
+      ) : null}
+      {fields.includes("original_sale_id") ? (
+        <Input value={values.original_sale_id || ""} onChange={(event) => set("original_sale_id", event.target.value)} placeholder="Original sale id" className="h-10 w-40" />
+      ) : null}
+      {fields.includes("debit_account") ? (
+        <Input value={values.debit_account || ""} onChange={(event) => set("debit_account", event.target.value)} placeholder="Debit account" className="h-10 min-w-[140px]" />
+      ) : null}
+      {fields.includes("credit_account") ? (
+        <Input value={values.credit_account || ""} onChange={(event) => set("credit_account", event.target.value)} placeholder="Credit account" className="h-10 min-w-[140px]" />
+      ) : null}
+      {fields.includes("receipt_id") || fields.includes("sale_id") ? (
+        <Input
+          value={values.receipt_id || values.sale_id || ""}
+          onChange={(event) => set(fields.includes("sale_id") ? "sale_id" : "receipt_id", event.target.value)}
+          placeholder={fields.includes("sale_id") ? "Receipt id" : "Delivery id"}
+          className="h-10 w-32"
+        />
+      ) : null}
+      <Button variant="primary" className="min-h-[40px]" disabled={busy} onClick={() => void submit()}>
+        {issue.rule_code === "STOCKTAKE-LEFT-OPEN" ? "Cancel count"
+          : issue.rule_code === "DEBT-BALANCE" ? "Reconcile balance"
+          : issue.rule_code === "BATCH-EXPIRED" ? "Write off this batch"
+          : issue.rule_code === "FIFO-SKIPPED" ? "Move to older batch"
+          : issue.rule_code === "BACKUP-UNVERIFIED" ? "Mark backup failed"
+          : issue.rule_code === "PERM-DRIFT" ? "Remove permission"
+          : issue.rule_code === "ACCT-UNBALANCED" ? "Post adjusting journal"
+          : "Save correction"}
+      </Button>
+    </div>
+  );
+}
+
 function IssuesPage() {
   const { user } = useAuth();
   const role = String(user?.role || "").toLowerCase();
   const qc = useQueryClient();
   const [status, setStatus] = useState("open");
   const [reason, setReason] = useState("");
-  const [cost, setCost] = useState("");
   const q = useQuery({
     queryKey: ["issues", status],
     queryFn: () => GET<Payload>(`/issues?status=${status}&scan=1`),
@@ -70,18 +163,6 @@ function IssuesPage() {
       }
     },
   });
-  const saveCost = useMutation({
-    mutationFn: (productId: number) => PUT(`/products/${productId}`, { cost_price: Number(cost) }),
-    onSuccess: (res: { error?: string; success?: boolean }) => {
-      if (res?.error || res?.success === false) toast.error(res?.error || "The price was not saved.");
-      else {
-        toast.success("Buying price saved. The issue is being checked again.");
-        setCost("");
-        refresh();
-      }
-    },
-  });
-
   const rows = q.data?.issues || [];
   const counts = q.data?.summary;
   const canManage = ["manager", "admin", "superadmin"].includes(role);
@@ -134,7 +215,6 @@ function IssuesPage() {
           {rows.map((issue) => {
             const productId = issue.destination?.product_id;
             const href = issue.destination?.web || "/inventory";
-            const costRule = ["INV-NO-BUYING-PRICE", "INV-NEGATIVE-COST", "INV-SELL-BELOW-COST"].includes(issue.rule_code);
             return (
               <Card key={issue.id} className="p-4">
                 <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -148,23 +228,8 @@ function IssuesPage() {
                   <a href={href} className="text-sm font-semibold text-gold underline">
                     Open {productId ? "inventory" : "the related screen"}
                   </a>
-                  {costRule && productId && status === "open" ? (
-                    <>
-                      <Input
-                        value={cost}
-                        onChange={(event) => setCost(event.target.value)}
-                        placeholder="Buying price"
-                        className="h-10 w-36"
-                      />
-                      <Button
-                        variant="primary"
-                        className="min-h-[40px]"
-                        disabled={saveCost.isPending}
-                        onClick={() => saveCost.mutate(productId)}
-                      >
-                        Save buying price
-                      </Button>
-                    </>
+                  {status === "open" && canManage && !issue.repair?.unsupported ? (
+                    <RepairForm issue={issue} onDone={refresh} />
                   ) : null}
                 </div>
                 {status === "open" && canManage && issue.severity !== "critical" ? (

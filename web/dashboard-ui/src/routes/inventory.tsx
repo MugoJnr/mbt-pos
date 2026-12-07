@@ -1,5 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Search, RefreshCw, Package, Download } from "lucide-react";
 import { ProductPhoto } from "@/components/product-photo";
@@ -73,6 +74,7 @@ type StockReceipt = {
   cost_price?: number;
   reason?: string;
   username?: string;
+  actor_display_name?: string;
   created_at?: string;
   supplier_name?: string;
   supplier_phone?: string;
@@ -103,6 +105,10 @@ type StockReceipt = {
     returned_qty?: number;
     rejected_qty?: number;
     ordered_qty?: number | null;
+    sell_price?: number | null;
+    batch_code?: string;
+    manufactured_on?: string;
+    expires_on?: string;
   }[];
   grn_text?: string;
 };
@@ -116,17 +122,24 @@ function WorkPanel({
   onClose: () => void;
   children: ReactNode;
 }) {
-  return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 p-3 sm:p-6" onClick={onClose}>
+  return createPortal(
+    <div className="fixed inset-0 z-[80] overflow-y-auto bg-black/70 p-3 sm:p-6" onClick={onClose}>
       <div className="mx-auto w-full max-w-5xl" onClick={(e) => e.stopPropagation()}>
-        <div className="mb-2 flex items-center justify-between gap-3">
-          <div className="text-sm font-extrabold text-white">{title}</div>
+        <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3">
+          <div className="text-sm font-extrabold text-text">{title}</div>
           <Button variant="secondary" onClick={onClose}>Close</Button>
         </div>
-        {children}
+        <div className="w-full">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
+}
+
+function fifoLabel(fifo: string) {
+  if (fifo === "next") return "Sells next";
+  if (fifo === "later") return "Later";
+  return "Finished";
 }
 
 function SuppliersPanel({ canManage }: { canManage: boolean }) {
@@ -260,8 +273,15 @@ function Inventory() {
   const [recvBusy, setRecvBusy] = useState(false);
   const recvTokenRef = useRef("");
   const [recvLines, setRecvLines] = useState<
-    { product_id: number; name: string; sku?: string; unit?: string; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean }[]
+    { product_id: number | string; name: string; sku?: string; unit?: string; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean; batch_code?: string; manufactured_on?: string; expires_on?: string; new_product?: { name: string; sku?: string; barcode?: string; unit?: string; category?: string } | null }[]
   >([]);
+  const [showNewProduct, setShowNewProduct] = useState(false);
+  const [npName, setNpName] = useState("");
+  const [npSku, setNpSku] = useState("");
+  const [npBarcode, setNpBarcode] = useState("");
+  const [npUnit, setNpUnit] = useState("pcs");
+  const [npMatches, setNpMatches] = useState<{ id: number; name: string; sku?: string; reason: string }[]>([]);
+  const [npConfirm, setNpConfirm] = useState(false);
   const [batchSearch, setBatchSearch] = useState("");
   const batchesQ = useQuery({
     queryKey: ["batches", batchSearch],
@@ -269,6 +289,9 @@ function Inventory() {
   });
   const [recvCost, setRecvCost] = useState("");
   const [recvSell, setRecvSell] = useState("");
+  const [recvBatchCode, setRecvBatchCode] = useState("");
+  const [recvMade, setRecvMade] = useState("");
+  const [recvExpires, setRecvExpires] = useState("");
   const [recvRejected, setRecvRejected] = useState("");
   const [recvOrdered, setRecvOrdered] = useState("");
   const [recvFree, setRecvFree] = useState(false);
@@ -681,7 +704,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
       />
       {panel === "edit" && canEdit ? (
         <WorkPanel title="Edit product" onClose={() => setPanel(null)}>
-        <Card className="mb-3" id="adjust-product">
+        <Card className="mb-3 w-full" id="adjust-product">
           <div className="space-y-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-sm font-extrabold text-text">Adjust product</div>
@@ -889,10 +912,10 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
       ) : null}
       {panel === "batches" ? (
         <WorkPanel title="Batches" onClose={() => setPanel(null)}>
-        <Card className="mb-3">
-        <div className="p-4 space-y-3">
+        <Card className="mb-3 w-full">
+        <div className="w-full space-y-3 p-4">
           <div className="text-sm font-extrabold text-text">Batches</div>
-          <div className="text-xs text-text2">Every delivery batch, including finished batches. Open a product history row to change a selling price.</div>
+          <div className="text-xs text-text2">Every delivery, oldest first within each product. The open batch marked Sells next is the one FIFO uses. Finished batches stay here. Change a selling price from the product.</div>
           <Input
             aria-label="Search batches"
             value={batchSearch}
@@ -900,16 +923,19 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
             onChange={(e) => setBatchSearch(e.target.value)}
             className="h-11 max-w-md"
           />
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] text-sm">
+          <div className="w-full overflow-x-auto">
+            <table className="w-full min-w-[920px] text-sm">
               <thead className="text-left text-xs uppercase tracking-wide text-text2">
                 <tr>
                   <th className="px-2 py-2">Batch</th>
                   <th className="px-2 py-2">Product</th>
                   <th className="px-2 py-2">Supplier</th>
+                  <th className="px-2 py-2">Received</th>
+                  <th className="px-2 py-2">In</th>
                   <th className="px-2 py-2">Left</th>
                   <th className="px-2 py-2">Selling</th>
                   <th className="px-2 py-2">Price</th>
+                  <th className="px-2 py-2">FIFO</th>
                   <th className="px-2 py-2">Status</th>
                 </tr>
               </thead>
@@ -919,9 +945,12 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     <td className="px-2 py-2">{batch.batch_ref}</td>
                     <td className="px-2 py-2">{batch.product_name}</td>
                     <td className="px-2 py-2">{batch.supplier_name || "—"}</td>
+                    <td className="px-2 py-2">{String(batch.created_at || "").slice(0, 16) || "—"}</td>
+                    <td className="px-2 py-2 tabular-nums">{batch.original_qty}</td>
                     <td className="px-2 py-2 tabular-nums">{batch.remaining_qty}</td>
                     <td className="px-2 py-2 tabular-nums">{batch.effective_sell_price == null ? "—" : KES(batch.effective_sell_price)}</td>
                     <td className="px-2 py-2">{batch.price_mode === "custom" ? "Custom" : "Normal"}</td>
+                    <td className="px-2 py-2">{fifoLabel(batch.fifo)}</td>
                     <td className="px-2 py-2">{batch.status}</td>
                   </tr>
                 ))}
@@ -981,6 +1010,122 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                   ))}
                 </select>
               </label>
+              {canCreate ? (
+                <div className="md:col-span-2 rounded-xl border border-border p-3">
+                  <button type="button" className="text-sm font-semibold text-text" onClick={() => { setShowNewProduct((open) => !open); setNpMatches([]); setNpConfirm(false); }}>
+                    {showNewProduct ? "Hide new product" : "New product on this delivery"}
+                  </button>
+                  {showNewProduct ? (
+                    <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <label className="text-xs font-semibold text-text2">
+                        New product name
+                        <Input aria-label="New delivery product name" value={npName} onChange={(e) => { setNpName(e.target.value); setNpConfirm(false); }} className="mt-1 h-11" />
+                      </label>
+                      <label className="text-xs font-semibold text-text2">
+                        SKU or product code
+                        <Input aria-label="New delivery product SKU" value={npSku} onChange={(e) => { setNpSku(e.target.value); setNpConfirm(false); }} className="mt-1 h-11" />
+                      </label>
+                      <label className="text-xs font-semibold text-text2">
+                        Barcode
+                        <Input aria-label="New delivery product barcode" value={npBarcode} onChange={(e) => { setNpBarcode(e.target.value); setNpConfirm(false); }} className="mt-1 h-11" />
+                      </label>
+                      <label className="text-xs font-semibold text-text2">
+                        Unit
+                        <Input aria-label="New delivery product unit" value={npUnit} onChange={(e) => setNpUnit(e.target.value)} className="mt-1 h-11" />
+                      </label>
+                      <p className="md:col-span-2 text-xs text-text2">Use the quantity, buying price and selling price on this form. The product is created only when this delivery is saved.</p>
+                      {npMatches.length ? (
+                        <div className="md:col-span-2 rounded-lg bg-card p-3 text-sm text-text">
+                          <div className="font-semibold">Possible matches. Nothing is merged automatically.</div>
+                          {npMatches.map((match) => (
+                            <button
+                              key={`${match.id}-${match.reason}`}
+                              type="button"
+                              className="mt-2 block text-left text-sm underline"
+                              onClick={() => { setRecvId(String(match.id)); setShowNewProduct(false); setNpMatches([]); setRecvMsg(`Selected ${match.name}.`); }}
+                            >
+                              Use {match.name}{match.sku ? ` · ${match.sku}` : ""} ({match.reason})
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                      <Button
+                        variant="secondary"
+                        onClick={() => {
+                          const name = npName.trim();
+                          const sku = npSku.trim();
+                          const barcode = npBarcode.trim();
+                          const unit = npUnit.trim() || "pcs";
+                          if (!name) {
+                            setRecvMsg("Enter a name for the new product.");
+                            return;
+                          }
+                          const skuHit = products.find((p) => sku && String(p.sku || "").trim().toLowerCase() === sku.toLowerCase());
+                          const barcodeHit = products.find((p) => barcode && String(p.barcode || "").trim() === barcode);
+                          if (skuHit || barcodeHit) {
+                            const hit = skuHit || barcodeHit;
+                            setNpMatches([{ id: hit!.id, name: hit!.name || "Product", sku: hit!.sku, reason: skuHit ? "same SKU" : "same barcode" }]);
+                            setRecvMsg(`${skuHit ? `SKU ${sku}` : `Barcode ${barcode}`} already belongs to ${hit!.name}. Select that product instead.`);
+                            return;
+                          }
+                          const similar = products.filter((p) => {
+                            const existing = String(p.name || "").trim().toLowerCase();
+                            const wanted = name.toLowerCase();
+                            return existing && (existing === wanted || existing.includes(wanted) || wanted.includes(existing));
+                          });
+                          if (similar.length && !npConfirm) {
+                            setNpMatches(similar.slice(0, 8).map((p) => ({ id: p.id, name: p.name || "Product", sku: p.sku, reason: "similar name" })));
+                            setNpConfirm(true);
+                            setRecvMsg("Similar products exist. Choose one, or add the new product again to keep it separate.");
+                            return;
+                          }
+                          const parsedQty = parseQuantity(recvQty || "0", unit, { allowZero: false });
+                          if ("error" in parsedQty || parsedQty.quantity <= 0) {
+                            setRecvMsg("error" in parsedQty ? parsedQty.error : "Enter a quantity greater than zero.");
+                            return;
+                          }
+                          const cost = recvCost.trim() === "" ? null : Number(recvCost);
+                          const sell = recvSell.trim() === "" ? null : Number(recvSell);
+                          if (cost === null || !Number.isFinite(cost) || (cost === 0 && !recvFree) || cost < 0) {
+                            setRecvMsg("Enter a buying price for the new product, or tick Free stock.");
+                            return;
+                          }
+                          if (sell === null || !Number.isFinite(sell) || sell <= 0) {
+                            setRecvMsg("Enter a selling price for the new product.");
+                            return;
+                          }
+                          if (recvLines.some((line) => String(line.new_product?.name || "").toLowerCase() === name.toLowerCase() || (sku && String(line.new_product?.sku || "").toLowerCase() === sku.toLowerCase()))) {
+                            setRecvMsg(`${name} is already on this delivery.`);
+                            return;
+                          }
+                          setRecvLines((lines) => [...lines, {
+                            product_id: `new-${Date.now()}`,
+                            name,
+                            sku,
+                            unit,
+                            quantity: parsedQty.quantity,
+                            unit_cost: recvFree ? 0 : cost,
+                            explicit_zero: Boolean(recvFree && cost === 0),
+                            sell_price: sell,
+                            batch_code: recvBatchCode.trim(),
+                            manufactured_on: recvMade.trim(),
+                            expires_on: recvExpires.trim(),
+                            new_product: { name, sku, barcode, unit },
+                          }]);
+                          setNpName("");
+                          setNpSku("");
+                          setNpBarcode("");
+                          setNpConfirm(false);
+                          setNpMatches([]);
+                          setRecvMsg("");
+                        }}
+                      >
+                        Add new product to this delivery
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               <label className="text-xs font-semibold text-text2">
                 Quantity received
                 <Input
@@ -1120,6 +1265,18 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
               </label>
               ) : null}
               <label className="text-xs font-semibold text-text2">
+                Supplier batch number
+                <Input aria-label="Supplier batch number" value={recvBatchCode} onChange={(e) => setRecvBatchCode(e.target.value)} className="mt-1 h-11" placeholder="Optional" />
+              </label>
+              <label className="text-xs font-semibold text-text2">
+                Manufactured
+                <Input aria-label="Manufacturing date" value={recvMade} onChange={(e) => setRecvMade(e.target.value)} className="mt-1 h-11" placeholder="YYYY-MM-DD" />
+              </label>
+              <label className="text-xs font-semibold text-text2">
+                Expires
+                <Input aria-label="Expiry date" value={recvExpires} onChange={(e) => setRecvExpires(e.target.value)} className="mt-1 h-11" placeholder="YYYY-MM-DD" />
+              </label>
+              <label className="text-xs font-semibold text-text2">
                 Additional delivery cost
                 <Input
                   aria-label="Additional delivery cost"
@@ -1227,8 +1384,14 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     explicit_zero: Boolean(recvFree && cost === 0),
                     allow_excess: recvExcess,
                     sell_price: sell,
+                    batch_code: recvBatchCode.trim(),
+                    manufactured_on: recvMade.trim(),
+                    expires_on: recvExpires.trim(),
                   },
                 ]);
+                setRecvBatchCode("");
+                setRecvMade("");
+                setRecvExpires("");
                 setRecvRejected("");
                 setRecvSell("");
                 setRecvOrdered("");
@@ -1262,7 +1425,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         <tr key={line.product_id} className="border-t border-border">
                           <td className="px-3 py-2 text-text2">{index + 1}</td>
                           <td className="px-3 py-2">
-                            <div className="font-semibold text-text">{line.name}</div>
+                            <div className="font-semibold text-text">{line.name}{line.new_product ? " · new" : ""}</div>
                             <div className="text-xs text-text2">{line.sku || "—"} · {line.unit || "pcs"}</div>
                           </td>
                           <td className="px-3 py-2">
@@ -1400,7 +1563,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         return;
                       }
                       lines.push({
-                        product_id: line.product_id,
+                        ...(line.new_product ? { new_product: line.new_product } : { product_id: line.product_id }),
                         quantity: parsed.quantity,
                         unit_cost: line.unit_cost,
                         rejected_qty: Number(line.rejected_qty || 0),
@@ -1408,6 +1571,9 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         explicit_zero: Boolean(line.explicit_zero),
                         allow_excess: Boolean(line.allow_excess),
                         sell_price: line.sell_price ?? null,
+                        batch_code: line.batch_code || "",
+                        manufactured_on: line.manufactured_on || "",
+                        expires_on: line.expires_on || "",
                       });
                     }
                   } else {
@@ -1491,7 +1657,8 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                       notes: savedNotes,
                       status: "posted",
                       grouped: true,
-                      username: user?.username || user?.full_name,
+                      username: res.actor_display_name || user?.username || user?.full_name,
+                      actor_display_name: res.actor_display_name,
                       amount_paid: res.amount_paid,
                       outstanding: res.outstanding,
                       payment_status: res.payment_status,
@@ -1506,6 +1673,10 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         ordered_qty: line.ordered_qty,
                         unit_cost: line.unit_cost,
                         line_total: line.line_total,
+                        sell_price: line.sell_price,
+                        batch_code: line.batch_code,
+                        manufactured_on: line.manufactured_on,
+                        expires_on: line.expires_on,
                         old_stock: line.old_stock,
                         new_stock: line.new_stock,
                       })),
@@ -2144,12 +2315,12 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
         </div>
       ) : null}
 
-      {productDetail ? (
+      {productDetail ? createPortal(
         <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4"
+          className="fixed inset-0 z-[80] grid place-items-center overflow-y-auto bg-black/70 p-4"
           onClick={() => setProductDetail(null)}
         >
-          <div className="w-full max-w-lg" onClick={(e) => e.stopPropagation()}>
+          <div className="my-4 w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
             <Card className="overflow-hidden">
               <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
                 <div>
@@ -2211,7 +2382,8 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                   Change the quantity under Adjust stock. It is not changed here.
                 </div>
                 <div className="rounded-xl border border-border p-3">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-text2">Purchase batches</div>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-text2">Purchase batches, oldest first</div>
+                  <p className="mt-1 text-sm text-text2">FIFO sells the batch marked Sells next. Product name, price, and barcode are changed with Edit product details. That does not change these quantities.</p>
                   {historyQ.data?.batch_summary ? (
                     <p className="mt-1 text-sm text-text">
                       {historyQ.data.batch_summary.active_batches || 0} open
@@ -2220,98 +2392,95 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         : ""}
                     </p>
                   ) : null}
-                  <div className="mt-2 space-y-1 text-sm">
-                    {(historyQ.data?.batches || []).map((batch: any) => (
-                      <div key={batch.id} className="flex justify-between gap-3 text-text2">
-                        <span>
-                          {batch.batch_ref || `#${batch.id}`} {batch.supplier_name || (batch.legacy ? "Opening stock" : "Batch")}
-                          {batch.cost_origin === "inherited" ? " · inherited" : ""}
-                          {batch.reference_note ? ` · ${batch.reference_note}` : ""} · left {batch.remaining_qty}
-                        </span>
-                        <span className="flex items-center gap-3">
-                        {historyQ.data?.see_cost ? (
-                          <span>
-                            buy {KES(batch.purchase_unit_cost || batch.unit_cost || 0)}
-                            {Number(batch.extra_unit_cost) ? ` + ${KES(batch.extra_unit_cost)}` : ""}
-                            {" · landed "}{KES(batch.unit_cost || 0)}
-                            {batch.price_mode === "custom"
-                              ? ` · sells ${KES(batch.effective_sell_price || 0)} (custom)`
-                              : batch.effective_sell_price != null
-                                ? ` · sells ${KES(batch.effective_sell_price)}`
-                                : ""}
-                          </span>
-                        ) : batch.effective_sell_price != null ? (
-                          <span>
-                            sells {KES(batch.effective_sell_price)}
-                            {batch.price_mode === "custom" ? " (custom)" : ""}
-                          </span>
-                        ) : null}
-                        {historyQ.data?.can_set_batch_price && batch.status !== "exhausted" ? (
-                          <button
-                            type="button"
-                            className="text-xs font-semibold text-primary"
-                            onClick={async () => {
-                              const current = batch.sell_price == null ? "" : String(batch.sell_price);
-                              const entered = window.prompt(
-                                "Selling price for this batch. Leave blank to use the normal product price.",
-                                current,
-                              );
-                              if (entered === null) return;
-                              const trimmed = entered.trim();
-                              if (trimmed !== "") {
-                                const number = Number(trimmed);
-                                if (!Number.isFinite(number) || number < 0) {
-                                  toast.error("Enter a valid selling price.");
-                                  return;
-                                }
-                                const normal = Number(productDetail?.price || 0);
-                                if (number > normal + 0.001 && !window.confirm(
-                                  `This batch price is above the normal product price of ${KES(normal)}. Save it?`,
-                                )) return;
-                              }
-                              const res = await POST<any>(`/cost-layers/${batch.id}/sell-price`, {
-                                sell_price: trimmed === "" ? null : Number(trimmed),
-                              });
-                              if (!res || res.error) toast.error(res?.error || "The price was not saved.");
-                              else {
-                                if (res.warning) toast.warning(res.warning);
-                                else toast.success("Batch selling price saved.");
-                                qc.invalidateQueries({ queryKey: ["product-history", productDetail?.id] });
-                              }
-                            }}
-                          >
-                            Set price
-                          </button>
-                        ) : null}
-                        </span>
-                      </div>
-                    ))}
+                  <div className="mt-2 overflow-x-auto">
+                    <table className="w-full min-w-[720px] text-sm">
+                      <thead className="text-left text-xs uppercase tracking-wide text-text2">
+                        <tr>
+                          <th className="px-2 py-2">Batch</th>
+                          <th className="px-2 py-2">Supplier</th>
+                          <th className="px-2 py-2">Received</th>
+                          <th className="px-2 py-2">In</th>
+                          <th className="px-2 py-2">Left</th>
+                          {historyQ.data?.see_cost ? <th className="px-2 py-2">Buy</th> : null}
+                          {historyQ.data?.see_cost ? <th className="px-2 py-2">Landed</th> : null}
+                          <th className="px-2 py-2">Selling</th>
+                          <th className="px-2 py-2">FIFO</th>
+                          <th className="px-2 py-2"></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(historyQ.data?.batches || []).map((batch: any) => (
+                          <tr key={batch.id} className="border-t border-border">
+                            <td className="px-2 py-2">{batch.batch_ref || `#${batch.id}`}</td>
+                            <td className="px-2 py-2">{batch.supplier_name || (batch.legacy ? "Opening stock" : "—")}</td>
+                            <td className="px-2 py-2">{String(batch.created_at || "").slice(0, 16) || "—"}</td>
+                            <td className="px-2 py-2 tabular-nums">{batch.original_qty}</td>
+                            <td className="px-2 py-2 tabular-nums">{batch.remaining_qty}</td>
+                            {historyQ.data?.see_cost ? <td className="px-2 py-2 tabular-nums">{KES(batch.purchase_unit_cost || batch.unit_cost || 0)}</td> : null}
+                            {historyQ.data?.see_cost ? <td className="px-2 py-2 tabular-nums">{KES(batch.unit_cost || 0)}</td> : null}
+                            <td className="px-2 py-2 tabular-nums">
+                              {batch.effective_sell_price == null ? "—" : KES(batch.effective_sell_price)}
+                              {batch.price_mode === "custom" ? " custom" : ""}
+                            </td>
+                            <td className="px-2 py-2">{fifoLabel(batch.fifo)}</td>
+                            <td className="px-2 py-2">
+                              {historyQ.data?.can_set_batch_price && batch.status !== "exhausted" ? (
+                                <button
+                                  type="button"
+                                  className="text-xs font-semibold text-primary"
+                                  onClick={async () => {
+                                    const current = batch.sell_price == null ? "" : String(batch.sell_price);
+                                    const entered = window.prompt(
+                                      "Selling price for this batch. Leave blank to use the normal product price.",
+                                      current,
+                                    );
+                                    if (entered === null) return;
+                                    const trimmed = entered.trim();
+                                    if (trimmed !== "") {
+                                      const number = Number(trimmed);
+                                      if (!Number.isFinite(number) || number < 0) {
+                                        toast.error("Enter a valid selling price.");
+                                        return;
+                                      }
+                                      const normal = Number(productDetail?.price || 0);
+                                      if (number > normal + 0.001 && !window.confirm(
+                                        `This batch price is above the normal product price of ${KES(normal)}. Save it?`,
+                                      )) return;
+                                    }
+                                    const res = await POST<any>(`/cost-layers/${batch.id}/sell-price`, {
+                                      sell_price: trimmed === "" ? null : Number(trimmed),
+                                    });
+                                    if (!res || res.error) toast.error(res?.error || "The price was not saved.");
+                                    else {
+                                      if (res.warning) toast.warning(res.warning);
+                                      else toast.success("Batch selling price saved.");
+                                      qc.invalidateQueries({ queryKey: ["product-history", productDetail?.id] });
+                                    }
+                                  }}
+                                >
+                                  Set price
+                                </button>
+                              ) : null}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                     {historyQ.data && !(historyQ.data.batches || []).length ? (
-                      <div className="text-text2">No purchase batch is recorded for this product.</div>
+                      <div className="py-2 text-text2">No purchase batch is recorded for this product.</div>
                     ) : null}
                   </div>
                 </div>
-                {canEdit ? adjustFields : null}
-                {canEdit ? (
-                  <div className="flex flex-wrap gap-2">
-                    <Button onClick={saveEdit} disabled={editBusy}>
-                      {editBusy ? "Saving…" : "Save product details"}
-                    </Button>
-                    {canRemove ? (
-                      <Button variant="danger" onClick={() => archiveProduct(productDetail)}>Remove product</Button>
-                    ) : null}
-                  </div>
-                ) : null}
-                {editMsg ? <div className="text-sm text-text2">{editMsg}</div> : null}
               </div>
             </Card>
           </div>
-        </div>
+        </div>,
+        document.body,
       ) : null}
 
       {receipt ? (
         <div
-          className="fixed inset-0 z-50 overflow-y-auto bg-black/60 p-4"
+          className="fixed inset-0 z-[90] overflow-y-auto bg-black/60 p-4"
           onClick={() => setReceipt(null)}
         >
           <div className="mx-auto my-4 w-full max-w-3xl" onClick={(e) => e.stopPropagation()}>
@@ -2321,7 +2490,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
                   <div>
                     <div className="text-xs font-semibold uppercase tracking-wide text-text2">
-                      Goods received note
+                      Stock delivery / goods received receipt
                     </div>
                     <div className="mt-1 text-lg font-extrabold text-text">
                       {receipt.receipt_number || "Delivery"}
@@ -2340,7 +2509,16 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                       onClick={async () => {
                         if (!receipt.id) return;
                         const doc = await GET<{ text?: string; error?: string }>(`/stock-receipts/${receipt.id}/document`);
-                        if (doc?.text) setReceipt({ ...receipt, grn_text: doc.text });
+                        if (doc?.text) {
+                          setReceipt({ ...receipt, grn_text: doc.text });
+                          const page = window.open("", "stock-delivery-receipt", "noopener,width=480,height=720");
+                          if (page) {
+                            page.document.write(`<pre style="font:14px/1.4 ui-monospace,monospace">${doc.text.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch] || ch))}</pre>`);
+                            page.document.close();
+                            page.focus();
+                            page.print();
+                          }
+                        }
                       }}
                     >
                       Print / preview
@@ -2355,7 +2533,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     ["Supplier", receipt.supplier_name || "No supplier"],
                     ["Invoice reference", receipt.reference || receipt.reference_note || "—"],
                     ["Delivery note", receipt.notes || "—"],
-                    ["Received by", receipt.username || "—"],
+                    ["Received by", receipt.actor_display_name || receipt.username || "—"],
                   ].map(([label, value]) => (
                     <div key={label}>
                       <div className="text-xs text-text2">{label}</div>
@@ -2381,7 +2559,12 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                           <td className="px-3 py-2 text-text2">{index + 1}</td>
                           <td className="px-3 py-2">
                             <div className="font-semibold text-text">{line.product_name}</div>
-                            <div className="text-xs text-text2">{line.sku || "—"} · {line.unit || "pcs"}</div>
+                            <div className="text-xs text-text2">
+                              {line.sku || "—"} · {line.unit || "pcs"}
+                              {line.batch_code ? ` · Batch ${line.batch_code}` : ""}
+                              {line.expires_on ? ` · Expires ${line.expires_on}` : ""}
+                              {line.sell_price != null && line.sell_price !== "" ? ` · Sell ${Number(line.sell_price).toFixed(2)}` : ""}
+                            </div>
                           </td>
                           <td className="px-3 py-2 text-right tabular-nums text-text">
                             {Number(line.quantity || 0)}

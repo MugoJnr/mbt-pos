@@ -80,9 +80,12 @@ def _fit_receipt_columns(table):
             if col < table.columnCount():
                 header.setSectionResizeMode(col, QHeaderView.Interactive)
                 table.setColumnWidth(col, 180)
+        if table.columnCount() > 6:
+            header.setSectionResizeMode(6, QHeaderView.Fixed)
+            table.setColumnWidth(6, max(96, table.columnWidth(6)))
         if table.columnCount() > 7:
             header.setSectionResizeMode(7, QHeaderView.Fixed)
-            table.setColumnWidth(7, 96)
+            table.setColumnWidth(7, max(84, table.columnWidth(7)))
         table.setTextElideMode(Qt.ElideNone)
         table.setWordWrap(True)
         table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)

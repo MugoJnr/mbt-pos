@@ -53,6 +53,8 @@ crypto.secret
 .activation_hmac_secret
 .audit_chain_key
 *.audit_anchor
+lease_private.pem
+backend/keys/
 Safety-Backup/cloud_config.json
 _build_secret.txt
 

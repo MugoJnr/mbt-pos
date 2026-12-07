@@ -159,13 +159,14 @@ class AdminTab(QWidget):
         self._set_perms_dimmed(True)
         rl.addWidget(pc, 1)
         self._save_btn=PrimaryBtn('Save Permissions', 40); self._save_btn.setEnabled(False); self._save_btn.clicked.connect(self._save_perms)
+        self._id_btn=SecondaryBtn('Edit identity', 40); self._id_btn.setEnabled(False); self._id_btn.clicked.connect(self._edit_identity)
         self._pw_btn=SecondaryBtn('Reset Password', 40); self._pw_btn.setEnabled(False); self._pw_btn.clicked.connect(self._reset_pw)
         self._tog_btn=DangerBtn('Deactivate', 40); self._tog_btn.setEnabled(False); self._tog_btn.clicked.connect(self._toggle)
         self._perms_hint=Caption('Select a user in the table to edit role and tab access.')
         self._perms_hint.setWordWrap(True)
         self._perms_hint.setStyleSheet(
             f"color:{C['text2']}; font-size:12px; background:transparent; padding:4px 2px;")
-        rl.addWidget(self._save_btn); rl.addWidget(self._pw_btn); rl.addWidget(self._tog_btn)
+        rl.addWidget(self._save_btn); rl.addWidget(self._id_btn); rl.addWidget(self._pw_btn); rl.addWidget(self._tog_btn)
         rl.addWidget(self._perms_hint)
         rl.addSpacing(8)
         split.addWidget(rw); lay.addWidget(split, 1)
@@ -215,13 +216,13 @@ class AdminTab(QWidget):
         self.users=self.api.get_users() or []; self._populate(self.users); self._load_audit()
     def _filter(self):
         q=self._search.text().lower()
-        self._populate([u for u in self.users if q in u.get('username','').lower() or q in (u.get('full_name') or '').lower()])
+        self._populate([u for u in self.users if q in u.get('username','').lower() or q in (u.get('public_name') or u.get('full_name') or '').lower()])
     def _populate(self, users):
         self._tbl.setRowCount(0)
         for i,u in enumerate(users):
             self._tbl.insertRow(i); active=u.get('is_active',1)
             self._tbl.setItem(i,0,tbl_item(u.get('username','')))
-            self._tbl.setItem(i,1,tbl_item(u.get('full_name','') or ''))
+            self._tbl.setItem(i,1,tbl_item(u.get('public_name') or u.get('full_name') or ''))
             role_lbl = role_display_name(u.get('role',''))
             # Table uses short label; full title in tooltip
             short = role_lbl.split('(')[0].strip() if '(' in role_lbl else role_lbl
@@ -275,6 +276,8 @@ class AdminTab(QWidget):
             self._save_btn.setEnabled(False)
             if hasattr(self, '_cap_btn'):
                 self._cap_btn.setEnabled(False)
+            if hasattr(self, '_id_btn'):
+                self._id_btn.setEnabled(False)
             self._sel_lbl.setText('Select a user')
             self._role_cb.setEnabled(False)
             for cb in self._chks.values():
@@ -285,7 +288,7 @@ class AdminTab(QWidget):
         if not uname: return
         u=next((x for x in self.users if x['username']==uname.text()), None)
         if not u: return
-        self._uid=u['id']; self._sel_lbl.setText(f"Editing: {u.get('full_name') or u['username']}")
+        self._uid=u['id']; self._sel_lbl.setText(f"Editing: {u.get('public_name') or u.get('username')}")
         self._role_cb.set_value(u.get('role','cashier')); self._role_cb.setEnabled(True)
         perms=json.loads(u.get('tab_permissions') or '[]')
         sel_role = u.get('role', 'cashier')
@@ -295,12 +298,12 @@ class AdminTab(QWidget):
                 cb.setEnabled(is_superadmin_role(sel_role))
             else:
                 cb.setEnabled(True)
-        for b in (self._save_btn,self._cap_btn,self._pw_btn,self._tog_btn): b.setEnabled(True)
+        for b in (self._save_btn,self._cap_btn,self._id_btn,self._pw_btn,self._tog_btn): b.setEnabled(True)
         self._tog_btn.setText('Deactivate' if u.get('is_active',1) else 'Activate')
         self._set_perms_dimmed(False)
         if hasattr(self, '_perms_hint'):
             self._perms_hint.setText(
-                f'Editing access for {u.get("full_name") or u.get("username")}. '
+                f'Editing access for {u.get("public_name") or u.get("username")}. '
                 'Save to apply role and tab changes.')
             self._perms_hint.show()
 
@@ -346,7 +349,15 @@ class AdminTab(QWidget):
         perms=[tid for tid,cb in self._chks.items() if cb.isChecked()]
         if new_role == 'admin' and 'security' in perms:
             perms = [t for t in perms if t not in ('security', 'license')]
-        res=self.api.update_user(self._uid,{'role':new_role,'tab_permissions':perms})
+        payload = {'role': new_role, 'tab_permissions': perms}
+        current = next((item for item in self.users if item.get('id') == self._uid), {})
+        if new_role == 'superadmin' or (current.get('role') == 'superadmin' and new_role != 'superadmin'):
+            password, ok = QInputDialog.getText(
+                self, 'Confirm', 'Re-enter your password to change a Super Admin:', QLineEdit.Password)
+            if not ok:
+                return
+            payload['current_password'] = password
+        res=self.api.update_user(self._uid, payload)
         if res and res.get('success'):
             QMessageBox.information(self,'Saved','Permissions updated.'); self.refresh()
             return
@@ -397,13 +408,35 @@ class AdminTab(QWidget):
             QMessageBox.warning(self, 'Not Allowed', 'You cannot deactivate your own account.')
             return
         turning_off = bool(u.get('is_active', 1))
-        res = self.api.update_user(self._uid, {'is_active': 0 if turning_off else 1})
+        payload = {'is_active': 0 if turning_off else 1}
+        if u.get('role') == 'superadmin':
+            password, ok = QInputDialog.getText(
+                self, 'Confirm', 'Re-enter your password to change a Super Admin:', QLineEdit.Password)
+            if not ok:
+                return
+            payload['current_password'] = password
+        res = self.api.update_user(self._uid, payload)
         if res and res.get('success'):
             self.refresh()
             return
         QMessageBox.warning(
             self, 'Not Allowed',
             (res or {}).get('error') or 'This account was not changed.')
+    def _edit_identity(self):
+        if not self._uid:
+            return
+        user = next((item for item in self.users if item.get('id') == self._uid), None)
+        if not user:
+            return
+        dlg = _IdentityDlg(self, user)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        res = self.api.update_user(self._uid, dlg.data())
+        if res and res.get('success'):
+            self.refresh()
+            return
+        QMessageBox.warning(self, 'Identity', (res or {}).get('error') or 'The name was not saved.')
+
     def _add(self):
         dlg=_NewUserDlg(self)
         if dlg.exec_()==QDialog.Accepted:
@@ -421,7 +454,10 @@ class AdminTab(QWidget):
             logs=self.api.get_audit_log() or []; self._audit.setRowCount(0)
             for i,l in enumerate(logs[:50]):
                 self._audit.insertRow(i)
-                values = [(l.get('created_at') or '')[:19], l.get('username',''),
+                who = l.get('actor_display_name') or l.get('username') or ''
+                role_then = l.get('role_at_event') or ''
+                values = [(l.get('created_at') or '')[:19],
+                          f"{who} · {role_then}" if role_then else who,
                           l.get('action',''), l.get('module',''), l.get('details','')]
                 for j, v in enumerate(values):
                     cell = tbl_item(str(v))
@@ -454,6 +490,7 @@ class _CapabilityDialog(QDialog):
     def __init__(self, parent, user):
         super().__init__(parent)
         from desktop.utils.capability_modes import screen_for
+        from desktop.utils.security import user_permission_rows
         self.setWindowTitle('Capabilities')
         self.resize(760, 680)
         self.setMinimumSize(560, 480)
@@ -463,6 +500,12 @@ class _CapabilityDialog(QDialog):
         self._tabs = {}
         self._modes = {}
         screen = screen_for(user)
+        sources = {
+            row['key']: row['source']
+            for row in user_permission_rows(
+                user.get('role'), user.get('permission_grants'), user.get('permission_denials'),
+            )
+        }
         lay = QVBoxLayout(self)
         title = QLabel(f"{user.get('full_name') or user.get('username')} · {role_display_name(self._role)}")
         title.setStyleSheet('font-size:16px; font-weight:800;')
@@ -470,7 +513,8 @@ class _CapabilityDialog(QDialog):
         lay.addWidget(title)
         note = QLabel(
             'Tick a tab to show it. Inside an open tab, each activity is Direct, '
-            'Admin PIN, or Request approval. The same choice is used on the till and the web dashboard.'
+            'Admin PIN, or Request approval. Saving changes this person only. '
+            'Other people in the same role are not changed, and the role default stays in place.'
         )
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -486,7 +530,7 @@ class _CapabilityDialog(QDialog):
             self._tabs[tab] = box
             for item in section.get('activities') or []:
                 row = QHBoxLayout()
-                label = QLabel(item['label'])
+                label = QLabel(f"{item['label']} — {sources.get(item['key'], 'Role default')}")
                 label.setWordWrap(True)
                 choice = QComboBox()
                 choice.addItem('Direct', 'direct')
@@ -529,15 +573,99 @@ class _CapabilityDialog(QDialog):
         return getattr(self, '_payload', {'tab_permissions': [], 'permission_modes': {}})
 
 
+class _IdentityDlg(QDialog):
+    """Edit the person's names. The display name is generated from those names."""
+
+    def __init__(self, parent, user: dict):
+        super().__init__(parent)
+        self.setWindowTitle('Edit identity')
+        self.setFixedWidth(440)
+        from desktop.utils.theme import apply_themed_dialog
+        apply_themed_dialog(self)
+        self._user = user
+        lay = QFormLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(12)
+        self.first = QLineEdit(user.get('first_name') or '')
+        self.middle = QLineEdit(user.get('middle_name') or '')
+        self.surname = QLineEdit(user.get('surname') or '')
+        self.phone = QLineEdit(user.get('phone') or '')
+        self.email = QLineEdit(user.get('email') or '')
+        self.username = QLineEdit(user.get('username') or '')
+        self.format = Select()
+        self.format.set_items([
+            ('First name Surname', 'given_surname'),
+            ('Surname First name', 'surname_given'),
+            ('First Middle Surname', 'given_middle_surname'),
+        ])
+        self.format.set_value(user.get('name_format') or 'given_surname')
+        for widget in (self.first, self.middle, self.surname, self.phone, self.email, self.username):
+            widget.setMinimumHeight(40)
+        self.format.setMinimumHeight(40)
+        for label, widget in (
+            ('First name *', self.first),
+            ('Middle name', self.middle),
+            ('Surname *', self.surname),
+            ('Display format', self.format),
+            ('Username *', self.username),
+            ('Email', self.email),
+            ('Phone', self.phone),
+        ):
+            caption = QLabel(label)
+            caption.setStyleSheet(f"color:{C['text2']}; font-size:13.5px;")
+            lay.addRow(caption, widget)
+        buttons = QHBoxLayout()
+        save = PrimaryBtn('Save', 42)
+        save.clicked.connect(self._val)
+        cancel = SecondaryBtn('Cancel', 42)
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        lay.addRow(buttons)
+
+    def _val(self):
+        if not self.first.text().strip() or not self.surname.text().strip():
+            QMessageBox.warning(self, 'Required', 'First name and surname are required.')
+            return
+        if not self.username.text().strip():
+            QMessageBox.warning(self, 'Required', 'Username is required.')
+            return
+        self.accept()
+
+    def data(self):
+        return {
+            'first_name': self.first.text().strip(),
+            'middle_name': self.middle.text().strip(),
+            'surname': self.surname.text().strip(),
+            'name_format': self.format.current_value() or 'given_surname',
+            'username': self.username.text().strip(),
+            'email': self.email.text().strip(),
+            'phone': self.phone.text().strip(),
+        }
+
+
 class _NewUserDlg(QDialog):
     def __init__(self, parent):
-        super().__init__(parent); self.setWindowTitle('New User'); self.setFixedWidth(400)
-        from desktop.utils.theme import apply_themed_dialog,  MBT_STYLESHEET
+        super().__init__(parent); self.setWindowTitle('New User'); self.setFixedWidth(440)
+        from desktop.utils.theme import apply_themed_dialog
         apply_themed_dialog(self)
-        lay=QFormLayout(self); lay.setContentsMargins(22,20,22,20); lay.setSpacing(14)
+        lay=QFormLayout(self); lay.setContentsMargins(22,20,22,20); lay.setSpacing(12)
         self.uname=QLineEdit(); self.uname.setMinimumHeight(40)
-        self.fname=QLineEdit(); self.fname.setMinimumHeight(40)
+        self.first=QLineEdit(); self.first.setMinimumHeight(40)
+        self.middle=QLineEdit(); self.middle.setMinimumHeight(40)
+        self.surname=QLineEdit(); self.surname.setMinimumHeight(40)
+        self.email=QLineEdit(); self.email.setMinimumHeight(40)
+        self.phone=QLineEdit(); self.phone.setMinimumHeight(40)
         self.pw=QLineEdit(); self.pw.setEchoMode(QLineEdit.Password); self.pw.setMinimumHeight(40)
+        self.confirm=QLineEdit(); self.confirm.setEchoMode(QLineEdit.Password); self.confirm.setMinimumHeight(40)
+        self.confirm.setPlaceholderText('Required when the role is Super Admin')
+        self.format=Select()
+        self.format.set_items([
+            ('First name Surname', 'given_surname'),
+            ('Surname First name', 'surname_given'),
+            ('First Middle Surname', 'given_middle_surname'),
+        ])
+        self.format.setMinimumHeight(40)
         self.role=Select()
         roles = list(USER_ROLES)
         if not is_superadmin_role(parent.user.get('user',{}).get('role','')):
@@ -548,24 +676,32 @@ class _NewUserDlg(QDialog):
         self._hint = QLabel('')
         self._hint.setWordWrap(True)
         self._hint.setStyleSheet(f"color:{C['muted']}; font-size:11px;")
-        for lbl,w in [('Username *',self.uname),('Full Name',self.fname),('Password *',self.pw),('Role',self.role)]:
+        for lbl,w in [
+            ('First name *', self.first), ('Middle name', self.middle), ('Surname *', self.surname),
+            ('Display format', self.format), ('Username *', self.uname), ('Email', self.email),
+            ('Phone', self.phone), ('Password *', self.pw), ('Your password', self.confirm),
+            ('Role', self.role),
+        ]:
             l=QLabel(lbl); l.setStyleSheet(f"color:{C['text2']}; font-size:13.5px;"); lay.addRow(l,w)
         lay.addRow(self._hint)
         self._show_role_hint()
-        # Explicit styled buttons — QDialogButtonBox uses OS theme (black text on grey)
         btn_row = QHBoxLayout()
         save_btn   = PrimaryBtn('Save', 42);   save_btn.clicked.connect(self._val)
         cancel_btn = SecondaryBtn('Cancel', 42); cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn); btn_row.addWidget(save_btn)
         lay.addRow(btn_row)
     def _val(self):
+        if not self.first.text().strip() or not self.surname.text().strip():
+            QMessageBox.warning(self,'Required','First name and surname are required.'); return
         if not self.uname.text().strip(): QMessageBox.warning(self,'Required','Username required.'); return
         if len(self.pw.text())<6: QMessageBox.warning(self,'Weak','Min 6 chars.'); return
+        if (self.role.current_value() or '') == 'superadmin' and not self.confirm.text():
+            QMessageBox.warning(self,'Required','Re-enter your password to create a Super Admin.'); return
         self.accept()
     def _show_role_hint(self, role=None):
         role = role or self.role.current_value() or 'cashier'
         hints = {
-            'superadmin': 'Shop owner — full access, Security tab, stock overrides, license.',
+            'superadmin': 'This person gets their own Super Admin sign-in. Re-enter your password.',
             'admin': 'Shop manager — users, settings, reports. No Security or license.',
             'manager': 'Supervises sales and stock info. Cannot change users or security.',
             'cashier': 'Point of sale only.',
@@ -575,6 +711,18 @@ class _NewUserDlg(QDialog):
 
     def data(self):
         r=self.role.current_value() or 'cashier'
-        return {'username':self.uname.text().strip(),'full_name':self.fname.text().strip() or None,
-                'password':self.pw.text(),'role':r,
-                'tab_permissions': default_tab_permissions(r)}
+        payload = {
+            'username': self.uname.text().strip(),
+            'first_name': self.first.text().strip(),
+            'middle_name': self.middle.text().strip(),
+            'surname': self.surname.text().strip(),
+            'name_format': self.format.current_value() or 'given_surname',
+            'email': self.email.text().strip(),
+            'phone': self.phone.text().strip(),
+            'password': self.pw.text(),
+            'role': r,
+            'tab_permissions': default_tab_permissions(r),
+        }
+        if self.confirm.text():
+            payload['current_password'] = self.confirm.text()
+        return payload

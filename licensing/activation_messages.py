@@ -39,17 +39,22 @@ def explain_activation_failure(message: str) -> str:
             "This licence has expired. The shop records already on this computer are unchanged. "
             "Renew it in the Portal, then activate this computer again."
         )
-    if any(word in low for word in (
+    if 'device limit' in low or any(word in low for word in (
         'no free', 'no seat', 'all seats', 'seats are', 'maximum', 'max device', 'no device seat',
     )):
         return (
             "Every computer allowed by this plan is already in use. This computer was not added. "
             "In the Portal, release an old computer or transfer its licence to this one, then try again."
         )
-    if 'different device' in low or 'another device' in low or 'bound to' in low or 'transfer' in low:
+    if 'different device' in low or 'another device' in low or 'bound to' in low:
         return (
             "This licence is already on a different computer. "
             "In the Portal, transfer or release that computer, then activate this one."
+        )
+    if 'key not found' in low or 'unknown key' in low:
+        return (
+            "That key was not accepted. Paste the licence key from portal.mugobyte.com. It starts with MBT-. "
+            "A cashier password is not a licence key."
         )
     if 'not found' in low or 'no license' in low or 'no licence' in low or 'not reserved' in low:
         return (

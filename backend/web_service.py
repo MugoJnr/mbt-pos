@@ -7,6 +7,7 @@ No separate CMD window or Python subprocess — runs as a daemon thread.
 """
 import json
 import logging
+import os
 import threading
 import time
 import urllib.request
@@ -43,6 +44,10 @@ class WebDashboardService:
         cfg = _load_web_config()
         self.host = cfg.get('flask_host', host)
         self.port = port or int(cfg.get('flask_port', _DEFAULT_PORT))
+        if os.environ.get('MBT_TEST_INSTANCE') == '1':
+            override = (os.environ.get('MBT_API_PORT') or '').strip()
+            if override.isdigit() and int(override) not in (0, 5050):
+                self.port = int(override)
         self._server = None
         self._thread = None
         self._tunnel = None
@@ -58,6 +63,9 @@ class WebDashboardService:
             if self.running:
                 self._schedule_tunnel_start()
                 return True
+            if os.environ.get('MBT_TEST_INSTANCE') == '1' and int(self.port) == 5050:
+                log.error('Test instance refused to attach to port 5050')
+                return False
             if _is_alive(self.port):
                 log.info('Web dashboard already running on port %s', self.port)
                 self.running = True
@@ -107,6 +115,9 @@ class WebDashboardService:
 
     def _schedule_tunnel_start(self):
         """Never run tunnel restart / remote HTTPS on the caller thread."""
+        if os.environ.get('MBT_TEST_INSTANCE') == '1':
+            log.info('Test instance does not start the Cloudflare tunnel')
+            return
         if getattr(self, '_tunnel_start_scheduled', False):
             return
         self._tunnel_start_scheduled = True

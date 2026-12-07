@@ -113,7 +113,17 @@ def _service_headers(client: SupabaseClient) -> dict:
     }
 
 
+def _qa_store_path():
+    """Isolated QA database, or None. A bad QA path raises and must not fall through."""
+    from backend.cloud.qa_license_store import qa_db_path
+    return qa_db_path()
+
+
 def service_select(table: str, query: str = '', *, timeout: float = 8) -> list:
+    qa_path = _qa_store_path()
+    if qa_path:
+        from backend.cloud.qa_license_store import qa_select
+        return qa_select(qa_path, table, query)
     client = _svc()
     if not client.configured:
         return []
@@ -133,6 +143,10 @@ def service_select(table: str, query: str = '', *, timeout: float = 8) -> list:
 
 def service_select_strict(table: str, query: str = '', *, prefer: str = '') -> list:
     """Service-role select that raises on HTTP/config failures (never silent empty)."""
+    qa_path = _qa_store_path()
+    if qa_path:
+        from backend.cloud.qa_license_store import qa_select
+        return qa_select(qa_path, table, query)
     client = _svc()
     if not client.configured:
         raise SupabaseError('MugoByte Cloud is unavailable', 503)
@@ -188,6 +202,10 @@ def service_select_page(
 
 
 def service_insert(table: str, row: dict, upsert: bool = False, on_conflict: str = '') -> Any:
+    qa_path = _qa_store_path()
+    if qa_path:
+        from backend.cloud.qa_license_store import qa_insert
+        return qa_insert(qa_path, table, row, upsert=upsert, on_conflict=on_conflict)
     client = _svc()
     prefer = 'return=representation'
     if upsert:
@@ -205,6 +223,10 @@ def service_insert(table: str, row: dict, upsert: bool = False, on_conflict: str
 
 
 def service_update(table: str, query: str, patch: dict) -> Any:
+    qa_path = _qa_store_path()
+    if qa_path:
+        from backend.cloud.qa_license_store import qa_update
+        return qa_update(qa_path, table, query, patch)
     client = _svc()
     r = client._session.patch(
         client._url(f'/rest/v1/{table}?{query}'),
@@ -1477,16 +1499,26 @@ def admin_unsuspend_license(license_id: str, actor: str | None = None) -> dict:
     )
 
 
-def admin_revoke_license(license_id: str, actor: str | None = None) -> dict:
-    pushed = push_license_command(license_id, 'revoke_license', {'reason': 'Admin revoked'}, actor)
-    get_license_server().revoke(license_id, actor)
+def admin_revoke_license(license_id: str, actor: str | None = None, reason: str = '') -> dict:
+    text = str(reason or '').strip() or 'Admin revoked'
+    pushed = push_license_command(license_id, 'revoke_license', {'reason': text}, actor)
+    get_license_server().revoke(license_id, actor, reason=text)
+    rows = service_select('licenses', f'id=eq.{quote(license_id, safe="")}&select=*')
+    if rows:
+        pushed['license'] = rows[0]
     return pushed
 
 
-def admin_renew_license(license_id: str, days: int = 30, actor: str | None = None) -> dict:
-    ok = get_license_server().renew(license_id, days=days, actor=actor)
+def admin_renew_license(license_id: str, days: int = 30, actor: str | None = None,
+                         idempotency_key: str | None = None) -> dict:
+    ok, message = get_license_server().renew(
+        license_id, days=days, actor=actor, idempotency_key=idempotency_key,
+    )
     if not ok:
-        raise SupabaseError('Renew failed', 400)
+        raise SupabaseError(message or 'Renew failed', 400)
+    if message == 'Already applied':
+        rows = service_select('licenses', f'id=eq.{quote(license_id, safe="")}&select=*')
+        return {'ok': True, 'duplicate': True, 'license': rows[0] if rows else {}, 'commands_issued': 0}
     rows = service_select('licenses', f'id=eq.{quote(license_id, safe="")}&select=*')
     lic = rows[0] if rows else {}
     return push_license_command(

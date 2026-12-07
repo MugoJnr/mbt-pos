@@ -14,6 +14,7 @@ from desktop.utils.business_issues import (
     snooze_issue,
     summary,
 )
+from desktop.utils.issue_repairs import repair_fields, repair_issue
 
 
 def register_issue_routes(web) -> None:
@@ -99,6 +100,8 @@ def register_issue_routes(web) -> None:
                     scan(db, str(_user().get("username") or "web"))
                 include = request.args.get("shadow") == "1"
                 items = list_issues(db, _user(), status, include_shadow=include)
+                for item in items:
+                    item["repair"] = repair_fields(item.get("rule_code") or "")
                 return jsonify({"issues": items, "summary": summary(db, _user())})
             finally:
                 db.close()
@@ -133,6 +136,26 @@ def register_issue_routes(web) -> None:
                 if not any(item["id"] == issue_id for item in items):
                     return jsonify({"error": "You cannot view this issue."}), 403
                 return jsonify({"events": issue_events(db, issue_id)})
+            finally:
+                db.close()
+
+        return _inner()
+
+    @web.route("/api/issues/<int:issue_id>/repair", methods=["POST"])
+    def issue_repair(issue_id):
+        from backend.app import token_required
+
+        @token_required
+        def _inner():
+            body = request.get_json(silent=True) or {}
+            db = _get_db()
+            try:
+                result = repair_issue(db, _user(), issue_id, body)
+                try:
+                    http_status = int(result.get("status") or 200)
+                except (TypeError, ValueError):
+                    http_status = 200
+                return jsonify(result), http_status
             finally:
                 db.close()
 

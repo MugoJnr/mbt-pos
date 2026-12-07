@@ -1070,6 +1070,17 @@ def _migrate_columns(conn: sqlite3.Connection):
             conn.execute("ALTER TABLE stock_receipt_lines ADD COLUMN rejected_qty REAL DEFAULT 0")
         if line_cols and 'ordered_qty' not in line_cols:
             conn.execute("ALTER TABLE stock_receipt_lines ADD COLUMN ordered_qty REAL")
+        for name, decl in (
+            ('sell_price', 'REAL'),
+            ('batch_code', 'TEXT'),
+            ('manufactured_on', 'TEXT'),
+            ('expires_on', 'TEXT'),
+        ):
+            if line_cols and name not in line_cols:
+                conn.execute(f"ALTER TABLE stock_receipt_lines ADD COLUMN {name} {decl}")
+        receipt_now = {r[1] for r in conn.execute("PRAGMA table_info(stock_receipts)").fetchall()}
+        if receipt_now and 'actor_display_name' not in receipt_now:
+            conn.execute("ALTER TABLE stock_receipts ADD COLUMN actor_display_name TEXT")
     except Exception:
         pass
     # Cash rounding adjustment ledger (does not inflate product revenue)
@@ -1225,6 +1236,11 @@ def _ensure_categories_table(conn: sqlite3.Connection):
     except Exception:
         logger.exception('shop category sync')
     _protect_audit_log(conn)
+    try:
+        from desktop.utils.user_identity import ensure as _ensure_user_identity
+        _ensure_user_identity(conn)
+    except Exception:
+        logger.exception('user identity columns')
 
 
 def _protect_audit_log(conn: sqlite3.Connection):
@@ -1232,6 +1248,7 @@ def _protect_audit_log(conn: sqlite3.Connection):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
     for name, decl in (
         ("role_at_event", "TEXT"),
+        ("actor_display_name", "TEXT"),
         ("source", "TEXT"),
         ("outcome", "TEXT"),
     ):
@@ -1354,6 +1371,27 @@ def _audit(user_id, username, action, module='system', details='', conn=None, so
         if 'role_at_event' in cols:
             fields.append('role_at_event')
             values.append(role)
+        if 'actor_display_name' in cols:
+            shown = ''
+            if user_id:
+                try:
+                    from desktop.utils.user_identity import public_name
+                    person = db.execute(
+                        "SELECT username, display_name, identity_status, account_kind "
+                        "FROM users WHERE id=?",
+                        (user_id,),
+                    ).fetchone()
+                    if person:
+                        shown = public_name({
+                            'username': person[0],
+                            'display_name': person[1],
+                            'identity_status': person[2],
+                            'account_kind': person[3],
+                        })
+                except Exception:
+                    shown = ''
+            fields.append('actor_display_name')
+            values.append(shown or None)
         if 'source' in cols:
             fields.append('source')
             values.append(source or _audit_source.get() or 'till')
@@ -1657,13 +1695,17 @@ class APIClient:
             except Exception:
                 logger.exception('till session')
             self._till_session_id = till_session_id
+            from desktop.utils.user_identity import public_name
+            shown = public_name(dict(user))
             result = {
                 'token': token,
                 'till_session_id': till_session_id,
                 'user': {
                     'id':              user['id'],
                     'username':        user['username'],
-                    'full_name':       user['full_name'],
+                    'full_name':       shown,
+                    'display_name':    shown,
+                    'identity_status': user['identity_status'] if 'identity_status' in user.keys() else 'incomplete',
                     'role':            user['role'],
                     'tab_permissions': perms,
                 }
@@ -2130,29 +2172,56 @@ class APIClient:
 
     def get_users(self) -> list:
         from desktop.utils.security import client_actor, has_permission
+        from desktop.utils.user_identity import ensure, public_name
         role = (self._role or '').lower()
         full = (not role) or has_permission(client_actor(self), 'users.view')
         db = _db()
         try:
+            ensure(db)
             if full:
                 sql = (
-                    "SELECT id,username,full_name,role,email,is_active,"
-                    "tab_permissions,permission_grants,permission_denials,permission_modes,created_at,last_login FROM users"
+                    "SELECT id,username,full_name,first_name,middle_name,surname,display_name,"
+                    "name_format,phone,identity_status,account_kind,role,email,is_active,"
+                    "tab_permissions,permission_grants,permission_denials,permission_modes,"
+                    "capability_customized,created_at,last_login FROM users"
                 )
             else:
-                sql = "SELECT id,username,full_name,is_active FROM users WHERE is_active=1"
-            return _rows(db.execute(sql))
+                sql = (
+                    "SELECT id,username,full_name,display_name,identity_status,account_kind,is_active "
+                    "FROM users WHERE is_active=1"
+                )
+            rows = _rows(db.execute(sql))
+            for row in rows:
+                row['public_name'] = public_name(row)
+            return rows
         finally:
             db.close()
 
     def create_user(self, data: dict) -> dict:
-        from roles import default_tab_permissions, can_assign_role, sanitize_tab_permissions
+        from roles import can_assign_role, sanitize_tab_permissions
+        from desktop.utils.user_identity import (
+            email_taken, ensure, needs_reauth, prepare_create, username_taken,
+        )
         actor_role = (self._role or 'cashier')
         new_role = data.get('role', 'cashier')
         if not can_assign_role(actor_role, new_role):
             return {'error': 'Only the shop owner (Super Admin) can assign the Super Admin role.'}
+        identity = prepare_create(data)
+        if identity.get('error'):
+            return identity
         db = _db()
         try:
+            ensure(db)
+            if needs_reauth({}, {'role': new_role}) or new_role == 'superadmin':
+                if not self._password_matches(db, data.get('current_password') or ''):
+                    return {
+                        'error': 'Re-enter your password to create a Super Admin.',
+                        'status': 401,
+                    }
+            if username_taken(db, data.get('username')):
+                return {'error': 'Username already exists'}
+            if email_taken(db, identity.get('email')):
+                return {'error': 'That email address is already used by another account.'}
             pw_hash = _hash_pw(data['password'])
             from desktop.utils.capability_modes import initial_user_access
             access = initial_user_access(new_role)
@@ -2163,29 +2232,48 @@ class APIClient:
                 perms = sanitize_tab_permissions(new_role, raw_perms)
             db.execute(
                 "INSERT INTO users (username,password_hash,role,full_name,email,tab_permissions,"
-                "permission_grants,permission_denials,permission_modes,capability_customized)"
-                " VALUES (?,?,?,?,?,?,?,?,?,0)",
+                "permission_grants,permission_denials,permission_modes,capability_customized,"
+                "first_name,middle_name,surname,display_name,name_format,phone,"
+                "identity_status,account_kind)"
+                " VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)",
                 (data['username'], pw_hash, new_role,
-                 data.get('full_name'), data.get('email'), json.dumps(perms),
+                 identity.get('full_name'), identity.get('email'), json.dumps(perms),
                  json.dumps(access['permission_grants'] if raw_perms is None else []),
                  json.dumps(access['permission_denials'] if raw_perms is None else []),
-                 json.dumps(access['permission_modes'] if raw_perms is None else {}))
+                 json.dumps(access['permission_modes'] if raw_perms is None else {}),
+                 identity.get('first_name'), identity.get('middle_name'), identity.get('surname'),
+                 identity.get('display_name'), identity.get('name_format'), identity.get('phone'),
+                 identity.get('identity_status'), identity.get('account_kind'))
             )
             db.commit()
             _audit(self._user_id, self._username, 'CREATE_USER', 'admin',
-                   f"user={data['username']}")
-            return {'success': True}
+                   f"user={data['username']} identity={identity.get('identity_status')}",
+                   source='till')
+            return {'success': True, 'identity_status': identity.get('identity_status'),
+                    'display_name': identity.get('display_name') or ''}
         except sqlite3.IntegrityError:
             return {'error': 'Username already exists'}
         finally:
             db.close()
 
+    def _password_matches(self, db, password: str) -> bool:
+        if not self._user_id or not password:
+            return False
+        row = db.execute(
+            "SELECT password_hash FROM users WHERE id=?", (int(self._user_id),)
+        ).fetchone()
+        if not row:
+            return False
+        return _check_pw(password, row['password_hash'] if hasattr(row, 'keys') else row[0])
+
     def update_user(self, uid: int, data: dict) -> dict:
         from roles import can_assign_role, sanitize_tab_permissions, is_superadmin_role
+        from desktop.utils.user_identity import ensure
         db = _db()
         try:
+            ensure(db)
             target = db.execute(
-                "SELECT id, username, role, full_name, is_active FROM users WHERE id=?",
+                "SELECT * FROM users WHERE id=?",
                 (uid,),
             ).fetchone()
             if not target:
@@ -2196,6 +2284,19 @@ class APIClient:
                 return {'error': 'Only the shop owner (Super Admin) can assign the Super Admin role.'}
             if not is_superadmin_role(actor_role) and is_superadmin_role(target['role']):
                 return {'error': 'Only the shop owner can change a Super Admin account.'}
+            demoting = 'role' in data and not is_superadmin_role(data.get('role'))
+            disabling = data.get('is_active') in (0, '0', False)
+            if is_superadmin_role(target['role']) and (demoting or disabling):
+                others = db.execute(
+                    "SELECT COUNT(*) AS c FROM users "
+                    "WHERE role='superadmin' AND is_active=1 AND id!=?",
+                    (uid,),
+                ).fetchone()['c']
+                if int(others or 0) == 0:
+                    return {
+                        'error': 'The shop must keep one active Super Admin.',
+                        'status': 400,
+                    }
             if (
                 'role' in data
                 and (data.get('role') or '') != (target['role'] or '')
@@ -2217,23 +2318,36 @@ class APIClient:
                     }
                 if data.get('is_active') in (0, '0', False) and int(uid) == int(self._user_id or 0):
                     return {'error': 'You cannot deactivate your own account.', 'status': 400}
-            demoting = 'role' in data and not is_superadmin_role(data.get('role'))
-            disabling = data.get('is_active') in (0, '0', False)
-            if is_superadmin_role(target['role']) and (demoting or disabling):
-                others = db.execute(
-                    "SELECT COUNT(*) AS c FROM users "
-                    "WHERE role='superadmin' AND is_active=1 AND id!=?",
-                    (uid,),
-                ).fetchone()['c']
-                if int(others or 0) == 0:
+            from desktop.utils.user_identity import (
+                email_taken, identity_change_note, needs_reauth, prepare_update, username_taken,
+            )
+            if needs_reauth(dict(target), data):
+                if not self._password_matches(db, data.get('current_password') or ''):
                     return {
-                        'error': 'The shop must keep one active Super Admin.',
-                        'status': 400,
+                        'error': 'Re-enter your password to change a Super Admin.',
+                        'status': 401,
                     }
+            if 'username' in data and not str(data.get('username') or '').strip():
+                return {'error': 'Username is required.'}
+            if 'username' in data and username_taken(db, data.get('username'), uid):
+                return {'error': 'Username already exists'}
+            identity = prepare_update(dict(target), data)
+            if identity.get('error'):
+                return identity
+            if 'email' in (identity.get('changes') or {}) and email_taken(
+                db, identity['changes'].get('email'), uid,
+            ):
+                return {'error': 'That email address is already used by another account.'}
             fields, values = [], []
-            for field in ('role','full_name','email','is_active'):
+            for field in ('role', 'is_active'):
                 if field in data:
                     fields.append(f"{field}=?"); values.append(data[field])
+            if 'username' in data:
+                fields.append("username=?")
+                values.append(str(data.get('username') or '').strip())
+            for key, value in (identity.get('changes') or {}).items():
+                fields.append(f"{key}=?")
+                values.append(value)
             if 'tab_permissions' in data:
                 fields.append("tab_permissions=?")
                 values.append(json.dumps(
@@ -2245,7 +2359,36 @@ class APIClient:
                 from roles import default_tab_permissions
                 fields.append("tab_permissions=?")
                 values.append(json.dumps(default_tab_permissions(new_role)))
-            if 'permission_modes' in data:
+            if 'permission_override' in data:
+                from desktop.utils.security import apply_permission_override
+                if int(uid) == int(self._user_id or 0):
+                    return {'error': 'You cannot change your own permissions.', 'status': 400}
+                if is_superadmin_role(target['role']):
+                    return {'error': 'Super Admin access follows that role.', 'status': 400}
+                incoming = data.get('permission_override') or {}
+                items = incoming if isinstance(incoming, list) else [incoming]
+                try:
+                    grants = json.loads(target['permission_grants'] or '[]')
+                    denials = json.loads(target['permission_denials'] or '[]')
+                except Exception:
+                    grants, denials = [], []
+                for item in items:
+                    if not isinstance(item, dict):
+                        return {'error': 'Choose one permission.', 'status': 400}
+                    cleaned = apply_permission_override(
+                        {'id': self._user_id, 'role': self._role, 'username': self._username},
+                        new_role, grants, denials, item.get('action'), item.get('state'),
+                    )
+                    if cleaned.get('error'):
+                        return cleaned
+                    grants, denials = cleaned['permission_grants'], cleaned['permission_denials']
+                fields.append("permission_grants=?")
+                values.append(json.dumps(grants))
+                fields.append("permission_denials=?")
+                values.append(json.dumps(denials))
+                fields.append("capability_customized=?")
+                values.append(1)
+            elif 'permission_modes' in data:
                 from desktop.utils.capability_modes import apply_mode_change, _parse_map
                 if int(uid) == int(self._user_id or 0):
                     return {'error': 'You cannot change your own permissions.', 'status': 400}
@@ -2306,6 +2449,19 @@ class APIClient:
             if fields:
                 values.append(uid)
                 db.execute(f"UPDATE users SET {','.join(fields)} WHERE id=?", values)
+                critical = (
+                    ('role' in data and str(data.get('role') or '') != str(target['role'] or ''))
+                    or 'is_active' in data
+                    or 'password' in data
+                    or 'permission_grants' in data
+                    or 'permission_denials' in data
+                    or 'permission_modes' in data
+                    or 'permission_override' in data
+                    or 'tab_permissions' in data
+                )
+                if critical:
+                    from desktop.utils.account_sessions import invalidate_user_sessions
+                    invalidate_user_sessions(db, int(uid))
                 db.commit()
             def _cell(key):
                 try:
@@ -2325,7 +2481,14 @@ class APIClient:
             _audit(
                 self._user_id, self._username, 'UPDATE_USER', 'admin',
                 f"id={uid} user={_cell('username')} " + ('; '.join(changed) or 'saved'),
+                source='till',
             )
+            if identity.get('before'):
+                _audit(
+                    self._user_id, self._username, 'IDENTITY_CHANGE', 'users',
+                    identity_change_note(_cell('username'), identity['before'], identity['after'], 'till'),
+                    source='till',
+                )
             return {'success': True}
         finally:
             db.close()
@@ -3455,6 +3618,99 @@ class APIClient:
             'receipt_id': result.get('receipt_id'),
         }
 
+    def _create_delivery_products(self, db, cleaned) -> dict:
+        """Register products that arrived on this delivery, inside the same transaction.
+
+        Stock stays at zero here. The delivery line adds the received quantity once.
+        A matching SKU or barcode is refused. A similar name is not merged.
+        """
+        from desktop.utils.security import client_actor, has_permission
+        actor = client_actor(self)
+        for line in cleaned:
+            spec = line.get('new_product')
+            if not spec:
+                continue
+            if not has_permission(actor, 'inventory.create'):
+                return {
+                    'error': 'You can receive stock, but you cannot register a new product.',
+                    'status': 403,
+                }
+            name = spec['name']
+            sku = spec.get('sku') or None
+            barcode = spec.get('barcode') or None
+            unit = spec.get('unit') or 'pcs'
+            if sku:
+                taken = db.execute(
+                    "SELECT id, name FROM products WHERE LOWER(COALESCE(sku,''))=LOWER(?)",
+                    (sku,),
+                ).fetchone()
+                if taken:
+                    return {
+                        'error': (
+                            f"SKU {sku} already belongs to {taken['name']}. "
+                            "Select that product instead of creating another."
+                        ),
+                        'status': 409,
+                        'match_id': taken['id'],
+                    }
+            if barcode:
+                taken = db.execute(
+                    "SELECT id, name FROM products WHERE barcode=?",
+                    (barcode,),
+                ).fetchone()
+                if taken:
+                    return {
+                        'error': (
+                            f"Barcode {barcode} already belongs to {taken['name']}. "
+                            "Select that product instead of creating another."
+                        ),
+                        'status': 409,
+                        'match_id': taken['id'],
+                    }
+            sell = line.get('sell_price')
+            if sell in (None, ''):
+                try:
+                    sell = round(float(spec.get('price') or 0), 4)
+                except (TypeError, ValueError):
+                    return {'error': f'Enter a selling price for {name}.', 'status': 400}
+            if sell is None or float(sell) <= 0:
+                return {'error': f'Enter a selling price for {name}.', 'status': 400}
+            line['sell_price'] = round(float(sell), 4)
+            category = spec.get('category') or ''
+            stored_category = ''
+            if category:
+                try:
+                    existing = db.execute(
+                        "SELECT name FROM categories WHERE LOWER(name)=LOWER(?)",
+                        (category,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    existing = None
+                if not existing:
+                    return {
+                        'error': (
+                            f"Category '{category}' is not in the shop. "
+                            "Choose an existing category or leave it blank."
+                        ),
+                        'status': 400,
+                    }
+                stored_category = existing['name']
+            buy = 0.0 if line.get('explicit_zero') else line.get('unit_cost')
+            if buy is None:
+                return {'error': f'Enter a buying price for {name}.', 'status': 400}
+            db.execute(
+                "INSERT INTO products (name,sku,category,price,cost_price,stock,min_stock,unit,barcode)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (name, sku, stored_category, float(line['sell_price']), float(buy),
+                 0, 5, unit, barcode),
+            )
+            line['product_id'] = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            line['new_product'] = None
+        ids = [line['product_id'] for line in cleaned]
+        if len(ids) != len(set(ids)):
+            return {'error': 'Each product can appear once on a delivery.', 'status': 400}
+        return {'success': True}
+
     def receive_delivery(self, supplier_id, lines, *,
                          reference: str = '', notes: str = '',
                          client_token: str = '', payment_amount=0,
@@ -3505,11 +3761,18 @@ class APIClient:
             return {'error': 'Select a supplier.'}
         cleaned = []
         seen = set()
+        seen_new = set()
         for raw in lines or []:
             from desktop.utils.quantities import QuantityError, parse_quantity
+            draft = raw.get('new_product') if isinstance(raw.get('new_product'), dict) else None
             try:
-                pid = int(raw.get('product_id'))
-                qty = parse_quantity(raw.get('quantity'), allow_zero=True)
+                if draft:
+                    pid = None
+                    draft_unit = str(draft.get('unit') or 'pcs').strip() or 'pcs'
+                    qty = parse_quantity(raw.get('quantity'), draft_unit, allow_zero=True)
+                else:
+                    pid = int(raw.get('product_id'))
+                    qty = parse_quantity(raw.get('quantity'), allow_zero=True)
             except QuantityError as exc:
                 return {'error': str(exc), 'status': 400}
             except (TypeError, ValueError, AttributeError):
@@ -3533,9 +3796,25 @@ class APIClient:
                     return {'error': str(exc), 'status': 400}
                 if ordered < 0:
                     return {'error': 'Ordered quantity cannot be negative.'}
-            if pid in seen:
-                return {'error': 'Each product can appear once on a delivery.'}
-            seen.add(pid)
+            if draft:
+                if role and not has_permission(actor, 'inventory.create'):
+                    return {
+                        'error': 'You can receive stock, but you cannot register a new product.',
+                        'status': 403,
+                    }
+                new_name = str(draft.get('name') or '').strip()
+                new_sku = str(draft.get('sku') or '').strip()
+                new_barcode = str(draft.get('barcode') or '').strip()
+                if not new_name:
+                    return {'error': 'Enter a name for the new product.', 'status': 400}
+                identity = (new_name.lower(), new_sku.lower(), new_barcode.lower())
+                if identity in seen_new:
+                    return {'error': f'{new_name} is already on this delivery.', 'status': 400}
+                seen_new.add(identity)
+            else:
+                if pid in seen:
+                    return {'error': 'Each product can appear once on a delivery.'}
+                seen.add(pid)
             cost = raw.get('unit_cost')
             try:
                 cost = round(float(cost), 4) if cost not in (None, '') else None
@@ -3563,6 +3842,12 @@ class APIClient:
                     return {'error': 'Enter a valid batch selling price, or leave it blank.'}
                 if sell_price < 0:
                     return {'error': 'Batch selling price cannot be negative.'}
+            batch_code = str(raw.get('batch_code') or '').strip()[:40]
+            made = str(raw.get('manufactured_on') or '').strip()[:10]
+            expires = str(raw.get('expires_on') or '').strip()[:10]
+            for label, day in (('manufacturing date', made), ('expiry date', expires)):
+                if day and (len(day) != 10 or day[4] != '-' or day[7] != '-'):
+                    return {'error': f'Enter the {label} as YYYY-MM-DD, or leave it blank.', 'status': 400}
             cleaned.append({
                 'product_id': pid, 'quantity': qty,
                 'unit_cost': cost, 'extra_unit_cost': extra,
@@ -3571,6 +3856,17 @@ class APIClient:
                 'explicit_zero': bool(raw.get('explicit_zero')) and cost == 0,
                 'allow_excess': bool(raw.get('allow_excess')),
                 'sell_price': sell_price,
+                'batch_code': batch_code,
+                'manufactured_on': made,
+                'expires_on': expires,
+                'new_product': {
+                    'name': str(draft.get('name') or '').strip(),
+                    'sku': str(draft.get('sku') or '').strip(),
+                    'barcode': str(draft.get('barcode') or '').strip(),
+                    'category': str(draft.get('category') or '').strip(),
+                    'unit': str(draft.get('unit') or 'pcs').strip() or 'pcs',
+                    'price': draft.get('price'),
+                } if draft else None,
             })
         if not cleaned:
             return {'error': 'Add at least one product.'}
@@ -3586,6 +3882,8 @@ class APIClient:
             supplier_name = sup['name'] or ''
             from desktop.utils.quantities import QuantityError, parse_quantity
             for line in cleaned:
+                if line.get('new_product'):
+                    continue
                 prod = db.execute(
                     "SELECT name, unit, allow_decimal_qty FROM products WHERE id=?",
                     (line['product_id'],),
@@ -3712,6 +4010,10 @@ class APIClient:
                 reason = f'{reason} — {extra}'
             saved = []
             grand = 0.0
+            created_products = self._create_delivery_products(db, cleaned)
+            if created_products.get('error'):
+                db.rollback()
+                return created_products
             from desktop.utils.stock_layers import add_layer, allocate_delivery_extra
             if delivery_extra is not None:
                 preview = []
@@ -3818,6 +4120,9 @@ class APIClient:
                             product_name=row['name'],
                             username=self._username or self._role or '',
                             sell_price=line.get('sell_price'),
+                            batch_code=line.get('batch_code') or None,
+                            manufactured_on=line.get('manufactured_on') or None,
+                            expires_on=line.get('expires_on') or None,
                         )
                         if layer.get('error'):
                             db.rollback()
@@ -3836,18 +4141,33 @@ class APIClient:
                     'line_total': line_total, 'old_stock': old_stock,
                     'new_stock': new_stock if received_qty > 0 else old_stock,
                     'movement_id': mov_id,
+                    'sell_price': line.get('sell_price'),
+                    'batch_code': line.get('batch_code') or '',
+                    'manufactured_on': line.get('manufactured_on') or '',
+                    'expires_on': line.get('expires_on') or '',
                 })
             from desktop.utils.supplier_payables import ensure_schema as _supplier_schema
             _supplier_schema(db)
             due = str(due_date or '').strip()[:10] or None
             effective = str(effective_date or '').strip()[:10] or now[:10]
+            shown = self._username or self._role or ''
+            try:
+                from desktop.utils.user_identity import public_name
+                if self._user_id:
+                    person = db.execute(
+                        "SELECT * FROM users WHERE id=?", (self._user_id,),
+                    ).fetchone()
+                    if person:
+                        shown = public_name(dict(person))
+            except Exception:
+                pass
             db.execute(
                 "INSERT INTO stock_receipts "
                 "(receipt_number,supplier_id,reference_note,notes,grand_total,"
-                "user_id,username,client_token,created_at,status,due_date,effective_date) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "user_id,username,actor_display_name,client_token,created_at,status,due_date,effective_date) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (receipt_number, supplier_id, ref_note, note_txt, grand,
-                 self._user_id, self._username or self._role, token or None, now, 'posted',
+                 self._user_id, self._username or self._role, shown, token or None, now, 'posted',
                  due, effective),
             )
             receipt_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -3855,12 +4175,14 @@ class APIClient:
                 db.execute(
                     "INSERT INTO stock_receipt_lines "
                     "(receipt_id,product_id,product_name,quantity,unit_cost,line_total,movement_id,"
-                    "rejected_qty,ordered_qty) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    "rejected_qty,ordered_qty,sell_price,batch_code,manufactured_on,expires_on) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (receipt_id, line['product_id'], line['product_name'],
                      line['quantity'], line['unit_cost'], line['line_total'],
                      line['movement_id'], line.get('rejected_qty') or 0,
-                     line.get('ordered_qty')),
+                     line.get('ordered_qty'), line.get('sell_price'),
+                     line.get('batch_code') or '', line.get('manufactured_on') or '',
+                     line.get('expires_on') or ''),
                 )
             paid_now = 0.0
             try:
@@ -3898,6 +4220,7 @@ class APIClient:
             _audit(self._user_id, self._username, 'RECEIVE_STOCK', 'inventory',
                    f"receipt={receipt_number} supplier={supplier_id} lines={len(saved)} total={grand}")
             outstanding = round(grand - min(paid_now, grand), 2)
+            from desktop.utils.supplier_payables import payment_status as _pay_status
             result = {
                 'success': True, 'receipt_id': receipt_id,
                 'receipt_number': receipt_number, 'supplier_id': supplier_id,
@@ -3906,7 +4229,20 @@ class APIClient:
                 'amount_paid': round(min(paid_now, grand), 2),
                 'outstanding': outstanding,
                 'payment': payment,
+                'status': 'posted',
+                'created_at': now,
+                'username': self._username or self._role or '',
+                'actor_display_name': shown,
+                'payment_status': _pay_status(grand, min(paid_now, grand), due, 'posted'),
             }
+            try:
+                from printing.sale_documents import _business_name, load_settings
+                cfg = load_settings(db)
+                result['shop_name'] = _business_name(cfg)
+                result['shop_address'] = cfg.get('shop_address') or ''
+                result['shop_phone'] = cfg.get('shop_phone') or ''
+            except Exception:
+                pass
             from desktop.utils.security import client_actor, redact_cost_fields, sees_product_cost
             if (self._role or '') and not sees_product_cost(client_actor(self)):
                 redact_cost_fields(result)
@@ -3951,6 +4287,7 @@ class APIClient:
                 "SELECT l.product_id, l.product_name, l.quantity, l.unit_cost, l.line_total, "
                 "COALESCE(l.returned_qty,0) AS returned_qty, "
                 "COALESCE(l.rejected_qty,0) AS rejected_qty, l.ordered_qty, "
+                "l.sell_price, l.batch_code, l.manufactured_on, l.expires_on, "
                 "p.sku, p.unit, m.qty_before AS old_stock, m.qty_after AS new_stock "
                 "FROM stock_receipt_lines l "
                 "LEFT JOIN products p ON p.id=l.product_id "
@@ -3961,6 +4298,14 @@ class APIClient:
             data = dict(header)
             data['status'] = data.get('status') or 'posted'
             data['lines'] = [dict(line) for line in lines]
+            try:
+                from printing.sale_documents import _business_name, load_settings
+                cfg = load_settings(db)
+                data['shop_name'] = _business_name(cfg)
+                data['shop_address'] = cfg.get('shop_address') or ''
+                data['shop_phone'] = cfg.get('shop_phone') or ''
+            except Exception:
+                pass
             from desktop.utils.security import client_actor, redact_cost_fields, sees_product_cost
             if not sees_product_cost(client_actor(self)):
                 redact_cost_fields(data)

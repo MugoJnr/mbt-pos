@@ -266,6 +266,8 @@ def get_db():
         configure_sqlite_connection(g.db)
         from desktop.utils.api_client import _ensure_permission_columns
         _ensure_permission_columns(g.db)
+        from desktop.utils.user_identity import ensure as _ensure_identity
+        _ensure_identity(g.db)
     return g.db
 
 
@@ -918,7 +920,11 @@ def token_required(f):
                 current_shop = shop_instance_id(db)
                 if claimed and current_shop and claimed != current_shop:
                     return jsonify({'error': 'This sign-in belongs to another shop.'}), 401
-                g.current_user = dict(user)
+                person = dict(user)
+                from desktop.utils.user_identity import public_name
+                person['public_name'] = public_name(person)
+                person['full_name'] = person['public_name']
+                g.current_user = person
                 g.session_id = sid
                 g.auth_provider = 'local'
         except Exception:
@@ -1153,12 +1159,16 @@ def login():
 
     perms = json.loads(user['tab_permissions'] or '[]')
     from desktop.utils.security import effective_actions
+    from desktop.utils.user_identity import public_name
+    shown = public_name(dict(user))
     return jsonify({
         'token': token,
         'user': {
             'id': user['id'],
             'username': user['username'],
-            'full_name': user['full_name'],
+            'full_name': shown,
+            'display_name': shown,
+            'identity_status': user['identity_status'] if 'identity_status' in user.keys() else 'incomplete',
             'role': user['role'],
             'tab_permissions': perms,
             'permission_grants': user['permission_grants'] if 'permission_grants' in user.keys() else '[]',
@@ -1193,7 +1203,9 @@ def me():
     return jsonify({
         'id': user.get('id'),
         'username': user.get('username'),
-        'full_name': user.get('full_name'),
+        'full_name': user.get('public_name') or user.get('full_name'),
+        'display_name': user.get('public_name') or user.get('full_name'),
+        'identity_status': user.get('identity_status') or 'incomplete',
         'email': user.get('email') or '',
         'role': user.get('role'),
         'permission_grants': user.get('permission_grants') or '[]',
@@ -1332,6 +1344,26 @@ def permission_catalogue_http():
     return jsonify(permission_catalogue(role))
 
 
+@app.route('/api/users/<int:uid>/permission-overrides', methods=['GET'])
+@token_required
+def user_permission_overrides_http(uid):
+    if not _shop_can('users.view'):
+        return jsonify({'error': 'Forbidden'}), 403
+    from desktop.utils.security import user_permission_rows
+    db = get_db()
+    user = _load_user(db, uid)
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+    return jsonify({
+        'user_id': uid,
+        'role': user.get('role'),
+        'capability_customized': int(user.get('capability_customized') or 0),
+        'permissions': user_permission_rows(
+            user.get('role'), user.get('permission_grants'), user.get('permission_denials'),
+        ),
+    })
+
+
 @app.route('/api/users/<int:uid>/capabilities', methods=['GET'])
 @token_required
 def user_capabilities_http(uid):
@@ -1397,11 +1429,19 @@ def capability_policy_http():
 def list_users():
     if not _shop_can('users.view'):
         return jsonify({'error': 'Forbidden'}), 403
+    from desktop.utils.user_identity import public_name
     db = get_db()
-    users = db.execute("""SELECT id, username, full_name, role, email, is_active,
+    users = db.execute("""SELECT id, username, full_name, first_name, middle_name, surname,
+                          display_name, name_format, phone, identity_status, account_kind,
+                          role, email, is_active,
                           tab_permissions, permission_grants, permission_denials, permission_modes,
-                          created_at, last_login FROM users""").fetchall()
-    return jsonify([dict(u) for u in users])
+                          capability_customized, created_at, last_login FROM users""").fetchall()
+    rows = []
+    for user in users:
+        item = dict(user)
+        item['public_name'] = public_name(item)
+        rows.append(item)
+    return jsonify(rows)
 
 
 @app.route('/api/users', methods=['POST'])
@@ -1415,29 +1455,50 @@ def create_user():
     err = _user_role_guard(new_role)
     if err:
         return err
+    from desktop.utils.user_identity import email_taken, needs_reauth, prepare_create, username_taken
     username = (data.get('username') or '').strip()
     password = '' if data.get('password') is None else str(data.get('password'))
     if not username or len(password.strip()) < 6 or password != password.strip():
         return jsonify({'error': 'Username and a password of at least 6 characters are required.'}), 400
+    identity = prepare_create(data)
+    if identity.get('error'):
+        return jsonify(identity), 400
     pw_hash = hash_pw(password)
     db = get_db()
+    if new_role == 'superadmin' or needs_reauth({}, {'role': new_role}):
+        actor = _load_user(db, g.current_user.get('id'))
+        if not actor or not check_pw(str(data.get('current_password') or ''), actor.get('password_hash') or ''):
+            return jsonify({'error': 'Re-enter your password to create a Super Admin.'}), 401
+    if username_taken(db, username):
+        return jsonify({'error': 'That username already exists.'}), 400
+    if email_taken(db, identity.get('email')):
+        return jsonify({'error': 'That email address is already used by another account.'}), 400
     raw_perms = data.get('tab_permissions')
     if raw_perms is None:
         perms = default_tab_permissions(new_role)
     else:
         perms = sanitize_tab_permissions(new_role, raw_perms)
     try:
-        db.execute("""INSERT INTO users (username, password_hash, role, full_name, email, tab_permissions)
-                      VALUES (?, ?, ?, ?, ?, ?)""",
-                   (username, pw_hash, new_role,
-                    data.get('full_name'), data.get('email'), json.dumps(perms)))
+        db.execute(
+            """INSERT INTO users (username, password_hash, role, full_name, email, tab_permissions,
+               first_name, middle_name, surname, display_name, name_format, phone,
+               identity_status, account_kind)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (username, pw_hash, new_role, identity.get('full_name'), identity.get('email'),
+             json.dumps(perms), identity.get('first_name'), identity.get('middle_name'),
+             identity.get('surname'), identity.get('display_name'), identity.get('name_format'),
+             identity.get('phone'), identity.get('identity_status'), identity.get('account_kind')),
+        )
         db.commit()
         uid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
     except sqlite3.IntegrityError:
         return jsonify({'error': 'That username already exists.'}), 400
     except (KeyError, TypeError):
         return jsonify({'error': 'Username and password are required.'}), 400
-    log_action('CREATE_USER', 'admin', f"Created user: {username} role={new_role}")
+    log_action(
+        'CREATE_USER', 'admin',
+        f"Created user: {username} role={new_role} identity={identity.get('identity_status')}",
+    )
     # Flag suspicious privilege creation
     if new_role in ('superadmin', 'admin'):
         try:
@@ -1451,7 +1512,12 @@ def create_user():
             )
         except Exception:
             pass
-    return jsonify({'success': True, 'id': uid})
+    return jsonify({
+        'success': True,
+        'id': uid,
+        'display_name': identity.get('display_name') or '',
+        'identity_status': identity.get('identity_status'),
+    })
 
 
 @app.route('/api/users/<int:uid>', methods=['PUT'])
@@ -1472,6 +1538,8 @@ def update_user(uid):
     actor = _actor_role()
     if not is_superadmin_role(actor) and is_superadmin_role(target['role']):
         return jsonify({'error': 'Only the shop owner can change a Super Admin account.'}), 403
+    if _keep_last_superadmin(db, uid, target, data):
+        return jsonify({'error': 'The shop must keep one active Super Admin.'}), 400
     if (
         'role' in data
         and (data.get('role') or '') != (target.get('role') or '')
@@ -1488,14 +1556,34 @@ def update_user(uid):
         return jsonify({'error': 'Only an administrator can remove a staff account.'}), 403
     if data.get('is_active') in (0, '0', False) and target.get('id') == g.current_user.get('id'):
         return jsonify({'error': 'You cannot deactivate your own account.'}), 400
-    if _keep_last_superadmin(db, uid, target, data):
-        return jsonify({'error': 'The shop must keep one active Super Admin.'}), 400
+    from desktop.utils.user_identity import (
+        email_taken, identity_change_note, needs_reauth, prepare_update, username_taken,
+    )
+    if needs_reauth(target, data):
+        actor_row = _load_user(db, g.current_user.get('id'))
+        if not actor_row or not check_pw(str(data.get('current_password') or ''), actor_row.get('password_hash') or ''):
+            return jsonify({'error': 'Re-enter your password to change a Super Admin.'}), 401
+    if 'username' in data and not str(data.get('username') or '').strip():
+        return jsonify({'error': 'Username is required.'}), 400
+    if 'username' in data and username_taken(db, data.get('username'), uid):
+        return jsonify({'error': 'That username already exists.'}), 400
+    identity = prepare_update(target, data)
+    if identity.get('error'):
+        return jsonify(identity), 400
+    if 'email' in (identity.get('changes') or {}) and email_taken(db, identity['changes'].get('email'), uid):
+        return jsonify({'error': 'That email address is already used by another account.'}), 400
     fields = []
     values = []
-    for field in ('role', 'full_name', 'email', 'is_active'):
+    for field in ('role', 'is_active'):
         if field in data:
             fields.append(f"{field}=?")
             values.append(data[field])
+    if 'username' in data:
+        fields.append("username=?")
+        values.append(str(data.get('username') or '').strip())
+    for key, value in (identity.get('changes') or {}).items():
+        fields.append(f"{key}=?")
+        values.append(value)
     if 'tab_permissions' in data:
         fields.append("tab_permissions=?")
         values.append(json.dumps(
@@ -1507,7 +1595,36 @@ def update_user(uid):
         from roles import default_tab_permissions
         fields.append("tab_permissions=?")
         values.append(json.dumps(default_tab_permissions(new_role)))
-    if 'permission_modes' in data:
+    if 'permission_override' in data:
+        from desktop.utils.security import apply_permission_override
+        if int(uid) == int((g.current_user or {}).get('id') or 0):
+            return jsonify({'error': 'You cannot change your own permissions.'}), 400
+        if is_superadmin_role(target['role']):
+            return jsonify({'error': 'Super Admin access follows that role.'}), 400
+        incoming = data.get('permission_override') or {}
+        items = incoming if isinstance(incoming, list) else [incoming]
+        try:
+            grants = json.loads(target.get('permission_grants') or '[]')
+            denials = json.loads(target.get('permission_denials') or '[]')
+        except (TypeError, ValueError):
+            grants, denials = [], []
+        for item in items:
+            if not isinstance(item, dict):
+                return jsonify({'error': 'Choose one permission.'}), 400
+            cleaned = apply_permission_override(
+                g.current_user or {}, new_role, grants, denials,
+                item.get('action'), item.get('state'),
+            )
+            if cleaned.get('error'):
+                return jsonify(cleaned), int(cleaned.get('status') or 400)
+            grants, denials = cleaned['permission_grants'], cleaned['permission_denials']
+        fields.append("permission_grants=?")
+        values.append(json.dumps(grants))
+        fields.append("permission_denials=?")
+        values.append(json.dumps(denials))
+        fields.append("capability_customized=?")
+        values.append(1)
+    elif 'permission_modes' in data:
         from desktop.utils.capability_modes import apply_mode_change, _parse_map
         if int(uid) == int((g.current_user or {}).get('id') or 0):
             return jsonify({'error': 'You cannot change your own permissions.'}), 400
@@ -1560,6 +1677,19 @@ def update_user(uid):
     if fields:
         values.append(uid)
         db.execute(f"UPDATE users SET {', '.join(fields)} WHERE id=?", values)
+        critical = (
+            ('role' in data and str(data.get('role') or '') != str(target.get('role') or ''))
+            or 'is_active' in data
+            or 'password' in data
+            or 'permission_grants' in data
+            or 'permission_denials' in data
+            or 'permission_modes' in data
+            or 'permission_override' in data
+            or 'tab_permissions' in data
+        )
+        if critical:
+            from desktop.utils.account_sessions import invalidate_user_sessions
+            invalidate_user_sessions(db, int(uid))
         db.commit()
     role_changed = 'role' in data and data['role'] != target['role']
     elevated = role_changed and data.get('role') in ('admin', 'superadmin')
@@ -1570,7 +1700,15 @@ def update_user(uid):
         bits.append('deactivated')
     elif 'is_active' in data and int(target.get('is_active') or 0) == 0:
         bits.append('reactivated')
+    override = data.get('permission_override')
+    if isinstance(override, dict):
+        bits.append(f"override {override.get('action')} {override.get('state')}")
     log_action('UPDATE_USER', 'admin', ' '.join(bits))
+    if identity.get('before'):
+        log_action(
+            'IDENTITY_CHANGE', 'users',
+            identity_change_note(target.get('username') or '', identity['before'], identity['after'], 'web'),
+        )
     if elevated or data.get('is_active') == 0:
         try:
             from backend.cloud.platform_service import publish_security_event
@@ -1613,9 +1751,87 @@ def delete_user(uid):
     if target and _keep_last_superadmin(db, uid, target):
         return jsonify({'error': 'The shop must keep one active Super Admin.'}), 400
     db.execute("UPDATE users SET is_active=0 WHERE id=?", (uid,))
+    from desktop.utils.account_sessions import invalidate_user_sessions
+    invalidate_user_sessions(db, int(uid))
     db.commit()
     log_action('DELETE_USER', 'admin', f"Deactivated user id={uid}")
     return jsonify({'success': True})
+
+
+@app.route('/api/users/<int:uid>/history', methods=['GET'])
+@token_required
+def user_history(uid):
+    if not _shop_can('users.view') and not _shop_can('audit.view'):
+        return jsonify({'error': 'Forbidden'}), 403
+    db = get_db()
+    person = _load_user(db, uid)
+    if not person:
+        return jsonify({'error': 'User not found'}), 404
+    from desktop.utils.user_identity import public_name
+    rows = db.execute(
+        "SELECT id, user_id, username, actor_display_name, role_at_event, action, module, "
+        "details, source, outcome, created_at FROM audit_log "
+        "WHERE user_id=? OR details LIKE ? OR details LIKE ? OR details LIKE ? "
+        "ORDER BY id DESC LIMIT 100",
+        (
+            uid,
+            f'%id={uid}%',
+            f'%{person.get("username") or ""}%',
+            f'%"account": "{person.get("username") or ""}"%',
+        ),
+    ).fetchall()
+    return jsonify({
+        'account': {
+            'id': person.get('id'),
+            'username': person.get('username'),
+            'public_name': public_name(person),
+            'identity_status': person.get('identity_status') or 'incomplete',
+            'role': person.get('role'),
+            'is_active': person.get('is_active'),
+        },
+        'events': [dict(row) for row in rows],
+    })
+
+
+@app.route('/api/auth/recover-superadmin', methods=['POST'])
+def recover_superadmin():
+    """Local recovery when every Super Admin is inaccessible. Not available off this computer."""
+    if request.remote_addr not in ('127.0.0.1', '::1'):
+        return jsonify({'error': 'Recovery is only available on this computer.'}), 403
+    from desktop.utils.user_identity import prepare_create, username_taken
+    data = request.json or {}
+    db = get_db()
+    active = db.execute(
+        "SELECT COUNT(*) AS c FROM users WHERE role='superadmin' AND is_active=1"
+    ).fetchone()
+    if int(active['c'] or 0) > 0:
+        return jsonify({'error': 'A Super Admin can still sign in. Recovery is closed.'}), 400
+    identity = prepare_create(data)
+    if identity.get('error'):
+        return jsonify(identity), 400
+    if identity.get('identity_status') != 'complete':
+        return jsonify({'error': 'First name and surname are required.'}), 400
+    username = (data.get('username') or '').strip()
+    password = '' if data.get('password') is None else str(data.get('password'))
+    if not username or len(password.strip()) < 6:
+        return jsonify({'error': 'Username and a password of at least 6 characters are required.'}), 400
+    if username_taken(db, username):
+        return jsonify({'error': 'That username already exists.'}), 400
+    db.execute(
+        """INSERT INTO users (username, password_hash, role, full_name, email, tab_permissions,
+           first_name, middle_name, surname, display_name, name_format, phone,
+           identity_status, account_kind)
+           VALUES (?, ?, 'superadmin', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'complete', 'human')""",
+        (username, hash_pw(password), identity.get('full_name'), identity.get('email'),
+         json.dumps(['dashboard', 'sales', 'inventory', 'customers', 'reports', 'admin', 'security', 'license']),
+         identity.get('first_name'), identity.get('middle_name'), identity.get('surname'),
+         identity.get('display_name'), identity.get('name_format'), identity.get('phone')),
+    )
+    db.commit()
+    from desktop.utils.api_client import _audit
+    _audit(None, 'recovery', 'RECOVER_SUPERADMIN', 'security',
+           f"user={username} name={identity.get('display_name')}", source='local-recovery')
+    return jsonify({'success': True, 'display_name': identity.get('display_name')})
 
 
 # ── PRODUCTS ──────────────────────────────────────────────────────────────────
@@ -3128,9 +3344,48 @@ def apply_cost_reconciliation():
 
 # ── HEALTH ────────────────────────────────────────────────────────────────────
 
+def _qa_build_identity() -> dict:
+    if not os.environ.get('MBT_LICENSE_QA_DB'):
+        return {}
+    import hashlib
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    hashes = {}
+    for name in (
+        'licensing/license_engine.py',
+        'backend/cloud/license_server.py',
+        'backend/cloud/qa_license_store.py',
+    ):
+        path = root / name
+        try:
+            hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        except Exception:
+            hashes[path.name] = ''
+    version = ''
+    commit = ''
+    try:
+        import re
+        match = re.search(
+            r'APP_VERSION\s*=\s*["\']([^"\']+)["\']',
+            (root / 'desktop' / 'main.py').read_text(encoding='utf-8'),
+        )
+        version = match.group(1) if match else ''
+    except Exception:
+        version = ''
+    try:
+        import subprocess
+        commit = subprocess.check_output(
+            ['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'],
+            text=True, timeout=5,
+        ).strip()
+    except Exception:
+        commit = ''
+    return {'qa_portal': True, 'version': version, 'commit': commit, 'sources': hashes}
+
+
 @app.route('/api/health', methods=['GET'])
 def health():
-    return jsonify({'status': 'ok', 'time': datetime.now().isoformat(), 'system': 'MBT POS'})
+    return jsonify({'status': 'ok', 'time': datetime.now().isoformat(), 'system': 'MBT POS', **_qa_build_identity()})
 
 
 from backend.mpesa_routes import register as register_mpesa_routes

@@ -25,11 +25,19 @@ function Users() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [pwMsg, setPwMsg] = useState("");
-  const [newName, setNewName] = useState("");
+  const [firstName, setFirstName] = useState("");
+  const [middleName, setMiddleName] = useState("");
+  const [surname, setSurname] = useState("");
+  const [nameFormat, setNameFormat] = useState("given_surname");
   const [newUsername, setNewUsername] = useState("");
+  const [newEmail, setNewEmail] = useState("");
+  const [newPhone, setNewPhone] = useState("");
   const [newUserPassword, setNewUserPassword] = useState("");
+  const [ownerPassword, setOwnerPassword] = useState("");
   const [newRole, setNewRole] = useState("cashier");
   const [userMsg, setUserMsg] = useState("");
+  const [editing, setEditing] = useState<any>(null);
+  const [history, setHistory] = useState<any>(null);
   const [capabilities, setCapabilities] = useState<any>(null);
   const { user } = useAuth();
   const role = String(user?.role || "").toLowerCase();
@@ -126,31 +134,55 @@ function Users() {
       <>
       <Card className="mb-4">
         <div className="p-4 space-y-3">
-          <div className="text-sm font-semibold text-text">Add a staff account</div>
+          <div className="text-sm font-semibold text-text">Add a person</div>
           <div className="grid gap-2 sm:grid-cols-2">
-            <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Full name" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            <input value={firstName} onChange={(e) => setFirstName(e.target.value)} placeholder="First name" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            <input value={middleName} onChange={(e) => setMiddleName(e.target.value)} placeholder="Middle name (optional)" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            <input value={surname} onChange={(e) => setSurname(e.target.value)} placeholder="Surname" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            <select value={nameFormat} onChange={(e) => setNameFormat(e.target.value)} className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text">
+              <option value="given_surname">Display: First Surname</option>
+              <option value="surname_given">Display: Surname First</option>
+              <option value="given_middle_surname">Display: First Middle Surname</option>
+            </select>
             <input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="Username" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            <input value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="Email (optional)" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            <input value={newPhone} onChange={(e) => setNewPhone(e.target.value)} placeholder="Phone (optional)" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
             <input type="password" value={newUserPassword} onChange={(e) => setNewUserPassword(e.target.value)} placeholder="Password" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
             <select value={newRole} onChange={(e) => setNewRole(e.target.value)} className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text">
               <option value="cashier">Cashier</option>
               <option value="manager">Manager</option>
               <option value="admin">Admin</option>
+              {role === "superadmin" ? <option value="superadmin">Super Admin</option> : null}
             </select>
+            {newRole === "superadmin" ? (
+              <input type="password" value={ownerPassword} onChange={(e) => setOwnerPassword(e.target.value)} placeholder="Your password" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+            ) : null}
           </div>
           <Button
             onClick={async () => {
               setUserMsg("");
               const res = await POST<any>("/users", {
-                full_name: newName,
+                first_name: firstName,
+                middle_name: middleName,
+                surname,
+                name_format: nameFormat,
                 username: newUsername,
+                email: newEmail,
+                phone: newPhone,
                 password: newUserPassword,
                 role: newRole,
+                current_password: ownerPassword,
               });
               if (res?.success) {
-                setUserMsg("Account created.");
-                setNewName("");
+                setUserMsg(res.display_name ? `${res.display_name} was created.` : "Account created.");
+                setFirstName("");
+                setMiddleName("");
+                setSurname("");
                 setNewUsername("");
+                setNewEmail("");
+                setNewPhone("");
                 setNewUserPassword("");
+                setOwnerPassword("");
                 qc.invalidateQueries({ queryKey: ["users"] });
               } else {
                 setUserMsg(res?.error || "Could not create that account.");
@@ -275,7 +307,10 @@ function Users() {
               return (
                 <tr key={u.id}>
                   <td className="px-4 py-2.5 text-text font-medium">
-                    {u.full_name || u.username}
+                    {u.public_name || u.username}
+                    {u.identity_status && u.identity_status !== "complete" ? (
+                      <div className="text-xs text-text2">{u.account_kind === "service" ? "Service account" : "Identity incomplete"}</div>
+                    ) : null}
                   </td>
                   <td className="px-4 py-2.5 font-mono text-xs text-text2">{u.username}</td>
                   <td className="px-4 py-2.5">
@@ -284,6 +319,9 @@ function Users() {
                     </Badge>
                     {tabs > 0 ? (
                       <span className="ml-2 text-xs text-text2">{tabs} tabs</span>
+                    ) : null}
+                    {Number(u.capability_customized || 0) === 1 ? (
+                      <span className="ml-2 text-xs text-gold">Individual overrides</span>
                     ) : null}
                   </td>
                   <td className="px-4 py-2.5">
@@ -297,32 +335,45 @@ function Users() {
                   <td className="px-4 py-2.5">
                     {canManageUsers ? (
                       <div className="flex flex-wrap items-center gap-2">
-                        {String(u.role) !== "superadmin" ? (
+                        {String(u.role) !== "superadmin" || role === "superadmin" ? (
                           <select
                             aria-label={`Role for ${u.username}`}
                             value={String(u.role || "cashier")}
                             className="h-9 rounded-lg border border-border bg-input px-2 text-xs text-text"
                             onChange={async (e) => {
-                              const saved = await PUT<any>(`/users/${u.id}`, { role: e.target.value });
+                              const next = e.target.value;
+                              const saved = await PUT<any>(`/users/${u.id}`, {
+                                role: next,
+                                current_password: ownerPassword,
+                              });
                               if (!saved?.success) {
                                 setUserMsg(saved?.error || "The role was not changed.");
                                 return;
                               }
-                              setUserMsg(`${u.username} is now ${e.target.value}.`);
+                              setUserMsg(`${u.public_name || u.username} is now ${next}.`);
                               await qc.invalidateQueries({ queryKey: ["users"] });
                             }}
                           >
                             <option value="cashier">Cashier</option>
                             <option value="manager">Manager</option>
                             <option value="admin">Admin</option>
+                            {role === "superadmin" ? <option value="superadmin">Super Admin</option> : null}
                           </select>
                         ) : null}
+                        <Button variant="ghost" onClick={() => setEditing(u)}>Edit</Button>
+                        <Button variant="ghost" onClick={async () => {
+                          const res = await GET<any>(`/users/${u.id}/history`);
+                          setHistory(res?.error ? { error: res.error } : res);
+                        }}>History</Button>
                         <Button variant="ghost" onClick={() => setCapabilities(u)}>Capabilities</Button>
                         <Button
                           variant="ghost"
                           onClick={async () => {
                             const turningOff = Boolean(u.is_active);
-                            const saved = await PUT<any>(`/users/${u.id}`, { is_active: turningOff ? 0 : 1 });
+                            const saved = await PUT<any>(`/users/${u.id}`, {
+                              is_active: turningOff ? 0 : 1,
+                              current_password: u.role === "superadmin" ? ownerPassword : "",
+                            });
                             if (!saved?.success) {
                               setUserMsg(saved?.error || "This account was not changed.");
                               return;
@@ -340,10 +391,66 @@ function Users() {
               );
             })}
           </Table>
+          <div className="border-t border-border p-4">
+            <input type="password" value={ownerPassword} onChange={(e) => setOwnerPassword(e.target.value)} placeholder="Your password, for Super Admin changes" className="h-11 w-full max-w-md rounded-lg border border-border bg-input px-3 text-sm text-text" />
+          </div>
+          {editing ? (
+            <div key={editing.id} className="border-t border-border p-4 space-y-2">
+              <div className="text-sm font-semibold text-text">Edit {editing.public_name || editing.username}</div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <input defaultValue={editing.first_name || ""} onChange={(e) => setEditing({ ...editing, first_name: e.target.value })} placeholder="First name" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+                <input defaultValue={editing.middle_name || ""} onChange={(e) => setEditing({ ...editing, middle_name: e.target.value })} placeholder="Middle name" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+                <input defaultValue={editing.surname || ""} onChange={(e) => setEditing({ ...editing, surname: e.target.value })} placeholder="Surname" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+                <select defaultValue={editing.name_format || "given_surname"} onChange={(e) => setEditing({ ...editing, name_format: e.target.value })} className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text">
+                  <option value="given_surname">Display: First Surname</option>
+                  <option value="surname_given">Display: Surname First</option>
+                  <option value="given_middle_surname">Display: First Middle Surname</option>
+                </select>
+                <input defaultValue={editing.username || ""} onChange={(e) => setEditing({ ...editing, username: e.target.value })} placeholder="Username" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+                <input defaultValue={editing.email || ""} onChange={(e) => setEditing({ ...editing, email: e.target.value })} placeholder="Email" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+                <input defaultValue={editing.phone || ""} onChange={(e) => setEditing({ ...editing, phone: e.target.value })} placeholder="Phone" className="h-11 rounded-lg border border-border bg-input px-3 text-sm text-text" />
+              </div>
+              <div className="flex gap-2">
+                <Button onClick={async () => {
+                  const saved = await PUT<any>(`/users/${editing.id}`, {
+                    first_name: editing.first_name,
+                    middle_name: editing.middle_name,
+                    surname: editing.surname,
+                    username: editing.username,
+                    email: editing.email,
+                    phone: editing.phone,
+                    name_format: editing.name_format || "given_surname",
+                  });
+                  if (!saved?.success) {
+                    setUserMsg(saved?.error || "The account was not saved.");
+                    return;
+                  }
+                  setUserMsg("Account details saved.");
+                  setEditing(null);
+                  await qc.invalidateQueries({ queryKey: ["users"] });
+                }}>Save details</Button>
+                <Button variant="secondary" onClick={() => setEditing(null)}>Close</Button>
+              </div>
+            </div>
+          ) : null}
+          {history ? (
+            <div className="border-t border-border p-4 space-y-2">
+              <div className="text-sm font-semibold text-text">
+                History · {history.account?.public_name || "Account"}
+              </div>
+              {history.error ? <div className="text-sm text-err">{history.error}</div> : null}
+              {(history.events || []).slice(0, 12).map((event: any) => (
+                <div key={event.id} className="text-xs text-text2">
+                  {(event.created_at || "").slice(0, 19)} · {event.actor_display_name || event.username || "Unknown"} · {event.role_at_event || ""} · {event.action}
+                </div>
+              ))}
+              <Button variant="secondary" onClick={() => setHistory(null)}>Close</Button>
+            </div>
+          ) : null}
           {capabilities ? (
             <div className="border-t border-border p-4">
               <div className="mb-2 text-sm font-semibold text-text">
-                Capabilities · {capabilities.full_name || capabilities.username}
+                Capabilities · {capabilities.public_name || capabilities.username}
               </div>
               <UserCapabilities account={capabilities} onClose={() => setCapabilities(null)} />
             </div>

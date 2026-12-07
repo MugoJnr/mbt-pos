@@ -64,6 +64,11 @@ def set_opening_float(conn, session_id: int, amount: float) -> dict:
     return {"success": True, "opening_float": value, "session_id": int(session_id)}
 
 
+def _session_name(user: dict) -> str:
+    from desktop.utils.user_identity import public_name
+    return public_name(user or {})
+
+
 def open_till_session(conn, user: dict) -> int:
     ensure(conn)
     now = datetime.now().isoformat(timespec='seconds')
@@ -73,7 +78,7 @@ def open_till_session(conn, user: dict) -> int:
         (
             user.get('id'),
             user.get('username') or '',
-            user.get('full_name') or '',
+            _session_name(user),
             user.get('role') or '',
             now,
         ),
@@ -93,7 +98,7 @@ def list_till_sessions(conn) -> list[dict]:
         if int(item.get('end_requested') or 0) and item.get('state') != 'signed_out':
             item['state'] = 'pending'
         out.append(item)
-    return out
+    return _current_names(conn, out)
 
 
 def request_till_end(conn, session_id: int) -> dict:
@@ -142,7 +147,7 @@ def open_web_session(conn, user: dict, ip: str = '') -> str:
             sid,
             user.get('id'),
             user.get('username') or '',
-            user.get('full_name') or '',
+            _session_name(user),
             user.get('role') or '',
             ip or '',
             datetime.now().isoformat(timespec='seconds'),
@@ -182,13 +187,28 @@ def web_session_active(conn, sid: str, user_id=None) -> bool:
     return True
 
 
+def _current_names(conn, rows: list[dict]) -> list[dict]:
+    """A live sign-in shows the person's current identity, not an old label."""
+    from desktop.utils.user_identity import ensure as ensure_identity, public_name
+    ensure_identity(conn)
+    for item in rows:
+        person = conn.execute(
+            "SELECT username, display_name, identity_status, account_kind, full_name "
+            "FROM users WHERE id=?",
+            (item.get('user_id'),),
+        ).fetchone()
+        if person:
+            item['full_name'] = public_name(dict(person))
+    return rows
+
+
 def list_web_sessions(conn) -> list[dict]:
     ensure(conn)
     rows = conn.execute(
         "SELECT id, user_id, username, full_name, role, ip, created_at "
         "FROM web_sessions WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 100"
     ).fetchall()
-    return [dict(row) for row in rows]
+    return _current_names(conn, [dict(row) for row in rows])
 
 
 def revoke_web_session(conn, sid: str) -> dict:

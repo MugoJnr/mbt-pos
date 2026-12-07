@@ -206,6 +206,14 @@ def _platform_demo_orgs(user=None):
 def _platform_live_orgs(user=None):
     """Prefer live Supabase organizations; fall back to local shop identity."""
     try:
+        from backend.cloud.qa_license_store import qa_db_path, qa_organizations
+        qa_path = qa_db_path()
+        if qa_path:
+            return qa_organizations(qa_path)
+    except Exception:
+        if os.environ.get('MBT_LICENSE_QA_DB'):
+            return []
+    try:
         from backend.cloud_backup.paths import is_cloud_configured, load_identity
         from backend.cloud.platform_service import list_organizations_for_user
         if is_cloud_configured():
@@ -519,6 +527,64 @@ def cloud_config_public():
         return jsonify(cloud_public_config())
     except Exception as e:
         return jsonify({'configured': False, 'error': str(e)})
+
+
+def _qa_portal_role(role) -> str:
+    try:
+        from backend.cloud.qa_license_store import qa_db_path
+        if qa_db_path() and str(role or '').lower() in ('superadmin', 'platform_admin'):
+            return 'platform_admin'
+    except Exception:
+        pass
+    return str(role or 'member')
+
+
+def _qa_portal_login(email: str, password: str):
+    """Shop-admin login for the isolated licence portal. Never calls production."""
+    import time
+    from backend.app import SECRET_KEY, check_pw, get_db, jwt, shop_instance_id
+    from backend.cloud.qa_license_store import qa_db_path, qa_organizations
+    from desktop.utils.account_sessions import open_web_session
+    try:
+        path = qa_db_path()
+    except Exception:
+        current_app.logger.warning('QA portal login refused: licence store is not isolated')
+        return jsonify({'error': 'Isolated licence portal is not available'}), 503
+    if not path:
+        return jsonify({'error': 'Isolated licence portal is not available'}), 503
+    username = email.split('@', 1)[0].strip()
+    db = get_db()
+    user = db.execute(
+        "SELECT * FROM users WHERE LOWER(username)=LOWER(?) AND is_active=1",
+        (username,),
+    ).fetchone()
+    if user is None or not check_pw(password, user['password_hash']):
+        return jsonify({'error': 'Invalid email or password.'}), 401
+    sid = open_web_session(db, dict(user), request.remote_addr or '')
+    db.commit()
+    token = jwt.encode({
+        'user_id': user['id'],
+        'username': user['username'],
+        'role': user['role'],
+        'sid': sid,
+        'shop': shop_instance_id(db),
+        'iat': int(time.time()),
+        'exp': int(time.time()) + int(os.environ.get('MBT_JWT_TTL_SECONDS', '28800')),
+    }, SECRET_KEY, algorithm='HS256')
+    if isinstance(token, bytes):
+        token = token.decode('ascii')
+    return jsonify({
+        'token': token,
+        'provider': 'local',
+        'user': {
+            'id': user['id'],
+            'username': user['username'],
+            'full_name': user['full_name'],
+            'email': email,
+            'role': _qa_portal_role(user['role']),
+        },
+        'organizations': qa_organizations(path),
+    })
 
 
 @web.route('/api/cloud/auth/login', methods=['POST'])
@@ -876,7 +942,7 @@ def cloud_auth_me():
                 'username': user.get('username'),
                 'full_name': user.get('full_name'),
                 'email': user.get('email'),
-                'role': user.get('role') or 'member',
+                'role': _qa_portal_role(user.get('role')) if os.environ.get('MBT_LICENSE_QA_DB') else (user.get('role') or 'member'),
                 'tab_permissions': [],
             }
         })
@@ -2018,7 +2084,8 @@ def cloud_license_revoke(license_id):
             from backend.cloud.platform_service import admin_revoke_license
             _authorize_license(license_id, admin=True)
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
-            return jsonify(admin_revoke_license(license_id, actor))
+            reason = str((request.json or {}).get('reason') or '').strip()
+            return jsonify(admin_revoke_license(license_id, actor, reason=reason))
         except Exception as e:
             return _cloud_exception(e)
     return _inner()
@@ -2083,7 +2150,12 @@ def cloud_license_renew(license_id):
             from backend.cloud.platform_service import admin_renew_license
             _authorize_license(license_id, admin=True)
             actor = str((getattr(g, 'current_user', {}) or {}).get('id') or '')
-            return jsonify(admin_renew_license(license_id, days=days, actor=actor))
+            return jsonify(admin_renew_license(
+                license_id,
+                days=days,
+                actor=actor,
+                idempotency_key=str(data.get('idempotency_key') or '').strip(),
+            ))
         except Exception as e:
             return _cloud_exception(e)
     return _inner()
@@ -2329,6 +2401,11 @@ def cloud_reports_upload():
         report = data.get('report') or {}
         if not isinstance(report, dict):
             return jsonify({'error': 'report must be an object'}), 400
+        device_id = str(data.get('device_id') or '').strip()
+        from backend.cloud.entitlement_gate import entitlement_block
+        blocked = entitlement_block(org_id, device_id, data.get('plan'))
+        if blocked:
+            return jsonify({'error': blocked['error']}), int(blocked['status'])
 
         rtype = str(report.get('type') or report.get('report_type') or 'daily').strip() or 'daily'
         pstart = report.get('period_start') or None

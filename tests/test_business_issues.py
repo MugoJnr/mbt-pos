@@ -18,6 +18,7 @@ from desktop.utils.business_issues import (  # noqa: E402
     snooze_issue,
     summary,
 )
+from desktop.utils.issue_repairs import repair_issue  # noqa: E402
 
 
 def _db():
@@ -240,6 +241,188 @@ class IssueRuleTests(unittest.TestCase):
         self.assertEqual(self._codes(), set())
         shown = list_issues(self.db, SUPER, include_shadow=True)
         self.assertEqual({item["rule_code"] for item in shown}, {"INV-LOW-MARGIN"})
+
+    def test_missing_batch_cost_is_repaired_without_touching_other_batches(self):
+        self.db.execute("INSERT INTO products VALUES (10,'Feed','F',200,50,230,'kg',1)")
+        self.db.execute("INSERT INTO cost_layers VALUES (1,10,50,100)")
+        self.db.execute("INSERT INTO cost_layers VALUES (2,10,100,NULL)")
+        self.db.execute("INSERT INTO cost_layers VALUES (3,10,80,120)")
+        self.db.commit()
+        scan(self.db)
+        issues = [item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "BATCH-NO-COST"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["entity_id"], "2")
+        refused = repair_issue(self.db, CASHIER, issues[0]["id"], {"unit_cost": 110})
+        self.assertEqual(refused["status"], 403)
+        missing = repair_issue(self.db, ADMIN, issues[0]["id"], {})
+        self.assertEqual(missing["status"], 400)
+        self.assertIsNone(self.db.execute("SELECT unit_cost FROM cost_layers WHERE id=2").fetchone()[0])
+        saved = repair_issue(self.db, ADMIN, issues[0]["id"], {"unit_cost": 110})
+        self.assertTrue(saved["resolved"])
+        self.assertEqual(self.db.execute("SELECT unit_cost FROM cost_layers WHERE id=1").fetchone()[0], 100)
+        self.assertEqual(self.db.execute("SELECT unit_cost FROM cost_layers WHERE id=2").fetchone()[0], 110)
+        self.assertEqual(self.db.execute("SELECT unit_cost FROM cost_layers WHERE id=3").fetchone()[0], 120)
+        self.assertEqual(self.db.execute("SELECT cost_price FROM products WHERE id=10").fetchone()[0], 50)
+        again = repair_issue(self.db, ADMIN, issues[0]["id"], {"unit_cost": 999})
+        self.assertEqual(again["status"], 409)
+        self.assertEqual(self.db.execute("SELECT unit_cost FROM cost_layers WHERE id=2").fetchone()[0], 110)
+        self.assertEqual(self._codes(ADMIN), set())
+
+    def test_debt_balance_uses_the_invoice_figures(self):
+        self.db.execute(
+            "INSERT INTO debt_invoices VALUES (7,'INV-7',1,'Asha',1000,400,1000,'open')"
+        )
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "DEBT-BALANCE")
+        saved = repair_issue(self.db, ADMIN, issue["id"], {})
+        self.assertTrue(saved["resolved"])
+        row = self.db.execute("SELECT total_amount, amount_paid, balance FROM debt_invoices WHERE id=7").fetchone()
+        self.assertEqual((row[0], row[1], row[2]), (1000, 400, 600))
+
+    def test_negative_stock_requires_a_counted_quantity_and_reason(self):
+        self.db.execute("INSERT INTO products VALUES (4,'Empty','E',10,5,-2,'pcs',1)")
+        self.db.execute("INSERT INTO products VALUES (5,'Fine','OK',10,5,3,'pcs',1)")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "INV-NEGATIVE-STOCK")
+        self.assertEqual(repair_issue(self.db, ADMIN, issue["id"], {"counted_qty": 0})["status"], 400)
+        self.assertEqual(self.db.execute("SELECT stock FROM products WHERE id=4").fetchone()[0], -2)
+        saved = repair_issue(self.db, ADMIN, issue["id"], {"counted_qty": 0, "reason": "Shelf count was zero"})
+        self.assertTrue(saved["resolved"])
+        self.assertEqual(self.db.execute("SELECT stock FROM products WHERE id=4").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT stock FROM products WHERE id=5").fetchone()[0], 3)
+
+    def test_uncosted_sale_uses_the_entered_cost_not_the_product_card(self):
+        self.db.execute("INSERT INTO products VALUES (1,'Sugar','QA',150,40,10,'kg',1)")
+        self.db.execute(
+            "INSERT INTO sales VALUES (1,'RCP-1',150,150,'cash','completed',date('now'),datetime('now'),'')"
+        )
+        self.db.execute("INSERT INTO sale_items VALUES (1,1,1,'Sugar',2,150)")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "SALE-UNCOSTED")
+        self.assertEqual(repair_issue(self.db, ADMIN, issue["id"], {})["status"], 400)
+        saved = repair_issue(self.db, ADMIN, issue["id"], {"unit_cost": 90})
+        self.assertTrue(saved["resolved"])
+        use = self.db.execute("SELECT quantity, unit_cost FROM cost_layer_uses").fetchone()
+        self.assertEqual((use[0], use[1]), (2, 90))
+        self.assertEqual(self.db.execute("SELECT total FROM sales WHERE id=1").fetchone()[0], 150)
+        self.assertEqual(self.db.execute("SELECT cost_price FROM products WHERE id=1").fetchone()[0], 40)
+
+    def test_expiry_write_off_touches_only_the_expired_batch(self):
+        self.db.execute("ALTER TABLE cost_layers ADD COLUMN expiry_date TEXT")
+        self.db.execute("INSERT INTO products VALUES (1,'Feed','F',80,40,62,'kg',1)")
+        self.db.execute("INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (1,1,12,100,'2020-01-01')")
+        self.db.execute("INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (2,1,20,110,'2026-12-01')")
+        self.db.execute("INSERT INTO cost_layers (id, product_id, remaining_qty, unit_cost, expiry_date) VALUES (3,1,30,120,'2027-06-01')")
+        self.db.commit()
+        scan(self.db)
+        codes = {(item["rule_code"], item["entity_id"]) for item in list_issues(self.db, ADMIN)}
+        self.assertIn(("BATCH-EXPIRED", "1"), codes)
+        self.assertIn(("BATCH-NEAR-EXPIRY", "2"), codes)
+        self.assertNotIn(("BATCH-EXPIRED", "3"), codes)
+        expired = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "BATCH-EXPIRED")
+        self.assertEqual(repair_issue(self.db, ADMIN, expired["id"], {})["status"], 400)
+        saved = repair_issue(self.db, ADMIN, expired["id"], {"action": "write_off", "reason": "Expired on the shelf"})
+        self.assertTrue(saved["resolved"])
+        rows = self.db.execute("SELECT id, remaining_qty FROM cost_layers ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(1, 0), (2, 20), (3, 30)])
+        self.assertEqual(self.db.execute("SELECT stock FROM products WHERE id=1").fetchone()[0], 50)
+        near = [item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "BATCH-NEAR-EXPIRY"]
+        self.assertEqual(len(near), 1)
+
+    def test_fifo_move_uses_the_older_batch_cost(self):
+        self.db.execute("ALTER TABLE cost_layer_uses ADD COLUMN layer_id INTEGER")
+        self.db.execute("INSERT INTO products VALUES (1,'Feed','F',80,40,130,'kg',1)")
+        self.db.execute("INSERT INTO cost_layers VALUES (1,1,50,100)")
+        self.db.execute("INSERT INTO cost_layers VALUES (2,1,100,110)")
+        self.db.execute(
+            "INSERT INTO sales VALUES (1,'RCP-1',1200,1200,'cash','completed',date('now'),datetime('now'),'')"
+        )
+        self.db.execute("INSERT INTO cost_layer_uses (id, sale_id, product_id, quantity, unit_cost, reversed, layer_id) VALUES (1,1,1,20,110,0,2)")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "FIFO-SKIPPED")
+        self.assertEqual(repair_issue(self.db, ADMIN, issue["id"], {})["status"], 400)
+        saved = repair_issue(self.db, ADMIN, issue["id"], {"confirm": True})
+        self.assertTrue(saved["resolved"])
+        use = self.db.execute("SELECT layer_id, unit_cost FROM cost_layer_uses WHERE id=1").fetchone()
+        self.assertEqual((use[0], use[1]), (1, 100))
+        self.assertEqual(self.db.execute("SELECT remaining_qty FROM cost_layers WHERE id=1").fetchone()[0], 30)
+        self.assertEqual(self.db.execute("SELECT remaining_qty FROM cost_layers WHERE id=2").fetchone()[0], 120)
+        self.assertEqual(self.db.execute("SELECT total FROM sales WHERE id=1").fetchone()[0], 1200)
+        self.assertEqual(self.db.execute("SELECT cost_price FROM products WHERE id=1").fetchone()[0], 40)
+        self.assertEqual(repair_issue(self.db, ADMIN, issue["id"], {"confirm": True})["status"], 409)
+
+    def test_over_return_is_capped_without_a_new_sale(self):
+        self.db.execute("ALTER TABLE sale_items ADD COLUMN returned_qty REAL DEFAULT 0")
+        self.db.execute("INSERT INTO products VALUES (1,'Sugar','QA',150,40,10,'kg',1)")
+        self.db.execute(
+            "INSERT INTO sales VALUES (1,'RCP-1',150,150,'cash','completed',date('now'),datetime('now'),'')"
+        )
+        self.db.execute("INSERT INTO sale_items (id, sale_id, product_id, product_name, quantity, total, returned_qty) VALUES (1,1,1,'Sugar',2,150,5)")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "RETURN-OVER")
+        self.assertEqual(repair_issue(self.db, ADMIN, issue["id"], {"returned_qty": 9})["status"], 400)
+        saved = repair_issue(self.db, ADMIN, issue["id"], {"returned_qty": 2})
+        self.assertTrue(saved["resolved"])
+        self.assertEqual(self.db.execute("SELECT returned_qty FROM sale_items WHERE id=1").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT stock FROM products WHERE id=1").fetchone()[0], 10)
+
+    def test_cashier_void_grant_is_removed_for_that_user_only(self):
+        self.db.execute(
+            """CREATE TABLE users (
+                id INTEGER PRIMARY KEY, username TEXT, role TEXT, is_active INTEGER,
+                permission_grants TEXT)"""
+        )
+        self.db.execute("INSERT INTO users VALUES (2,'mercy','cashier',1,?)", ('["inventory.adjust_stock","sales.refund"]',))
+        self.db.execute("INSERT INTO users VALUES (3,'anne','cashier',1,'[]')")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "PERM-DRIFT")
+        self.assertEqual(issue["entity_id"], "2:inventory.adjust_stock")
+        self.assertEqual(repair_issue(self.db, CASHIER, issue["id"], {"confirm": True})["status"], 403)
+        saved = repair_issue(self.db, ADMIN, issue["id"], {"confirm": True})
+        self.assertTrue(saved["resolved"])
+        import json
+        grants = json.loads(self.db.execute("SELECT permission_grants FROM users WHERE id=2").fetchone()[0])
+        self.assertEqual(grants, ["sales.refund"])
+        self.assertEqual(self.db.execute("SELECT permission_grants FROM users WHERE id=3").fetchone()[0], "[]")
+
+    def test_missing_backup_is_marked_failed_without_a_restore(self):
+        self.db.execute(
+            """CREATE TABLE cc_backup_history (
+                id INTEGER PRIMARY KEY, status TEXT, path TEXT, size_bytes INTEGER, detail TEXT)"""
+        )
+        self.db.execute("INSERT INTO cc_backup_history VALUES (1,'ok','C:/missing/backup.mbtenc',100,'')")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "BACKUP-UNVERIFIED")
+        saved = repair_issue(self.db, ADMIN, issue["id"], {"confirm": True})
+        self.assertTrue(saved["resolved"])
+        row = self.db.execute("SELECT status, detail FROM cc_backup_history WHERE id=1").fetchone()
+        self.assertEqual(row[0], "failed")
+        self.assertIn("Not restored", row[1])
+
+    def test_unbalanced_journal_gets_an_adjustment_and_stays_posted(self):
+        self.db.execute("ALTER TABLE journal_entries ADD COLUMN source_id TEXT")
+        self.db.execute("ALTER TABLE journal_entries ADD COLUMN description TEXT")
+        self.db.execute("ALTER TABLE journal_entries ADD COLUMN total_debit REAL")
+        self.db.execute("ALTER TABLE journal_entries ADD COLUMN total_credit REAL")
+        self.db.execute("INSERT INTO journal_entries (id, entry_number, status, deleted_at) VALUES (1,'JE-BAD','posted',NULL)")
+        self.db.execute("INSERT INTO journal_lines VALUES (1,1,9,0)")
+        self.db.commit()
+        scan(self.db)
+        issue = next(item for item in list_issues(self.db, SUPER) if item["rule_code"] == "ACCT-UNBALANCED")
+        saved = repair_issue(self.db, SUPER, issue["id"], {"debit_account": "Suspense", "credit_account": "Sales"})
+        self.assertFalse(saved["resolved"])
+        original = self.db.execute("SELECT debit, credit FROM journal_lines WHERE journal_id=1").fetchone()
+        self.assertEqual((original[0], original[1]), (9, 0))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM journal_entries").fetchone()[0], 2)
+        again = repair_issue(self.db, SUPER, issue["id"], {"debit_account": "Suspense", "credit_account": "Sales"})
+        self.assertEqual(again["status"], 409)
 
     def test_scan_of_three_hundred_products_stays_quick(self):
         for i in range(300):
