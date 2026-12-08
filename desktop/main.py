@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-08-v3.1.105"
-APP_VERSION   = "3.1.105"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-08-v3.1.106"
+APP_VERSION   = "3.1.106"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -1474,6 +1474,9 @@ class MainWindow(QMainWindow):
         self.signals.force_update.emit(version, reason or '')
 
     def _on_install_failed(self, version, reason):
+        info = getattr(getattr(self, '_updater', None), 'last_install_failure', None) or {}
+        line = str(info.get('line') or '')
+
         def _show():
             # Non-modal: status + Update button. Avoid surprise OK dialogs on POS open.
             title = 'Update Could Not Install'
@@ -1489,6 +1492,12 @@ class MainWindow(QMainWindow):
             if not self._update_is_newer(version):
                 return
             self._update_fail_key = key
+            # Say why on the update strip, in plain words.
+            if line:
+                try:
+                    self._show_update_session('failed', version, detail=line[:120])
+                except Exception:
+                    pass
             btn = getattr(self, '_update_btn', None)
             if btn:
                 btn.setText(f'  Update v{version}  ')
@@ -1705,9 +1714,14 @@ class MainWindow(QMainWindow):
     def _on_download_progress(self, version, percent, message):
         from desktop.utils.qt_dispatch import run_on_ui_thread
 
+        # Read the updater's state now, on its thread: a failure message is
+        # plain words (for example "Windows permission was declined...") and
+        # does not have to contain the word "fail".
+        failed = str(getattr(getattr(self, '_updater', None), '_progress_state', '') or '') == 'failed'
+
         def _show():
             text = (message or '').lower()
-            if 'fail' in text:
+            if failed or 'fail' in text:
                 self._show_update_session('failed', version, detail=message or 'Try again.')
                 return
             if 'close and reopen' in text:
@@ -1819,8 +1833,12 @@ class MainWindow(QMainWindow):
             self._show_update_session('failed', version, detail='Try again.')
             return
         if not ok:
-            line = (err or 'Try again.').split('\n', 1)[0][:120]
-            self._show_update_session('failed', version, detail=line)
+            info = getattr(updater, 'last_install_failure', None) or {}
+            if info.get('soft'):
+                self._show_update_session('complete', version, percent=100)
+                return
+            line = info.get('line') or (err or 'Try again.').split('\n', 1)[0]
+            self._show_update_session('failed', version, detail=line[:120])
             return
         self._pending_installer_path = getattr(updater, '_installer_path', path) or path
         self._stop_services()
