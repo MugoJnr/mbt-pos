@@ -262,12 +262,130 @@ def diagnose_download_error(exc: Exception, is_online: bool) -> dict:
     }
 
 
+# One short line per install failure, shown on the till's update strip and
+# the dashboard notice instead of a generic "Install failed".
+INSTALL_FAILURE_LINES = {
+    'uac_denied': 'Windows permission was declined. Click Try again and choose Yes.',
+    'damaged': 'Download was damaged. Trying a fresh download.',
+    'missing_file': (
+        'The update file is missing, maybe removed by antivirus. '
+        'Downloading it again.'),
+    'blocked_folder': (
+        'The update file was in a folder MBT POS does not trust. '
+        'Downloading it again.'),
+    'installer_exit': 'The installer stopped with error code {code}. Click Try again.',
+    'helper_timeout': 'The update helper did not finish in time. Click Try again.',
+    'helper_failed': (
+        'The update helper could not install the update. '
+        'Click Try again and choose Yes if Windows asks.'),
+    'low_disk': 'Not enough free disk space. Free about 200 MB, then click Try again.',
+    'smartscreen': (
+        'Windows blocked the installer. Click Try again. If Windows warns you, '
+        'choose More info, then Run anyway.'),
+    'access_denied': (
+        'Windows did not let the update change Program Files. '
+        'Click Try again and choose Yes.'),
+    'checksum_missing': (
+        'This release has no security checksum yet. '
+        'Wait a few minutes, then click Try again.'),
+    'not_signed': (
+        'This release cannot install on its own. '
+        'Click Install now and choose Yes when Windows asks.'),
+    'helper_missing': (
+        'Automatic install needs one approval first. '
+        'Click Install now and choose Yes when Windows asks.'),
+    'deferred': 'Automatic install was put off. Click Install now to install it.',
+    'busy': 'An update install is already running. Wait for it to finish.',
+    'launch_failed': 'The installer could not be started. Click Try again.',
+    'install_unknown': 'The update did not install. Click Try again.',
+}
+
+# Not real failures: the update is still ready and the cashier can install it.
+SOFT_INSTALL_CATEGORIES = frozenset({'deferred', 'not_signed', 'helper_missing', 'busy'})
+
+# The cached installer cannot be trusted or is gone, so download it again.
+REDOWNLOAD_INSTALL_CATEGORIES = frozenset({'damaged', 'missing_file', 'blocked_folder'})
+
+
+def install_failure_line(category: str, code=None) -> str:
+    """Plain words for one install failure category."""
+    line = INSTALL_FAILURE_LINES.get(category or '') or INSTALL_FAILURE_LINES['install_unknown']
+    if '{code}' in line:
+        line = line.replace('{code}', str(code) if code not in (None, '') else 'unknown')
+    return line
+
+
+def _flatten_error(text: str) -> str:
+    """One log line for a multi-line error message."""
+    return ' | '.join(part.strip() for part in str(text or '').splitlines() if part.strip())
+
+
+def _last_attempt_lines(tail: list) -> list:
+    """Log lines that belong to the most recent install attempt only."""
+    markers = ('update launcher started', 'helper install start', 'install failed v')
+    start = 0
+    for i in range(len(tail) - 1, -1, -1):
+        low = tail[i].lower()
+        if 'update launcher started' in low or 'helper install start' in low:
+            start = i
+            break
+    else:
+        # No launcher marker: fall back to the last failure line and what led to it.
+        for i in range(len(tail) - 1, -1, -1):
+            if any(m in tail[i].lower() for m in markers):
+                start = max(0, i - 20)
+                break
+    return tail[start:]
+
+
+def _installer_exit_code(lines: list):
+    """Last non-zero installer exit code in the attempt, or None."""
+    code = None
+    for line in lines:
+        m = re.search(r'installer exit code:\s*(-?\d+)', line, re.I)
+        if m and m.group(1) != '0':
+            code = m.group(1)
+    if code is None:
+        for line in lines:
+            if 'install failed v' in line.lower():
+                m = re.search(r'err=(-?\d+)', line, re.I)
+                if m and m.group(1) not in ('0', '1223', '5'):
+                    code = m.group(1)
+    return code
+
+
+def _with_line(diag: dict, code=None) -> dict:
+    diag.setdefault('line', install_failure_line(diag.get('category', ''), code))
+    return diag
+
+
 def diagnose_install_failure(version: str = '') -> dict:
-    """Read mbt_update.log and explain the last failed install in plain language."""
-    tail = _read_update_log_tail()
+    """Read mbt_update.log and explain the last failed install in plain language.
+
+    Every answer carries a short 'line' for the update strip.
+    """
+    return _with_line(_diagnose_install_failure(version))
+
+
+def _diagnose_install_failure(version: str = '') -> dict:
+    tail = _last_attempt_lines(_read_update_log_tail())
     blob = '\n'.join(tail).lower()
     err_line = read_last_install_error()
     ver = version or '?'
+
+    m = re.search(r'category=([a-z_]+)', err_line or '')
+    if m and m.group(1) in INSTALL_FAILURE_LINES:
+        category = m.group(1)
+        after = err_line.split('category=', 1)[1]
+        detail = after.split(':', 1)[1].strip() if ':' in after else ''
+        return {
+            'category': category,
+            'title': 'Update could not install',
+            'message': (
+                f'Update v{ver}: {install_failure_line(category)}'
+                + (f'\n\nTechnical detail: {detail}' if detail else '')),
+            'retry': True,
+        }
 
     if 'err=1223' in blob or 'canceled' in blob or 'cancelled' in blob:
         return {
@@ -282,6 +400,48 @@ def diagnose_install_failure(version: str = '') -> dict:
                 'the administrator password.'),
             'retry': True,
         }
+
+    if 'err=timeout' in blob:
+        return {
+            'category': 'helper_timeout',
+            'title': 'Update helper timed out',
+            'message': (
+                f'Update v{ver}: the update helper did not report back within '
+                'about 10 minutes.\n\nClick Try again.'),
+            'retry': True,
+        }
+
+    if 'err=helper_result' in blob or 'err=helper_run' in blob:
+        if 'checksum' in blob or 'signature' in blob:
+            return {
+                'category': 'damaged',
+                'title': 'Update file failed verification',
+                'message': (
+                    f'Update v{ver}: the update helper refused a damaged download.\n\n'
+                    'MBT POS will download it again.'),
+                'retry': True,
+            }
+        return {
+            'category': 'helper_failed',
+            'title': 'Update helper could not install',
+            'message': (
+                f'Update v{ver}: the update helper did not install the update.\n\n'
+                'Click Try again and choose Yes if Windows asks.'),
+            'retry': True,
+        }
+
+    exit_code = _installer_exit_code(tail)
+    if exit_code is not None and 'smartscreen' not in blob and 'protected your pc' not in blob \
+            and 'access is denied' not in blob:
+        return _with_line({
+            'category': 'installer_exit',
+            'title': 'Installer stopped',
+            'message': (
+                f'Update v{ver}: the installer stopped with error code {exit_code}.\n\n'
+                'Click Try again. If it keeps failing, run the installer once by hand.'),
+            'code': exit_code,
+            'retry': True,
+        }, exit_code)
 
     if 'silent install failed' in blob:
         return {
@@ -351,6 +511,7 @@ def preflight_install(installer_path: str) -> dict:
     if not installer_path or not os.path.isfile(installer_path):
         return {
             'ok': False,
+            'category': 'missing_file',
             'title': 'Update file not ready',
             'message': (
                 'The update installer is missing — antivirus may have removed it.\n\n'
@@ -366,6 +527,7 @@ def preflight_install(installer_path: str) -> dict:
             pass
         return {
             'ok': False,
+            'category': 'damaged',
             'title': 'Update file corrupted',
             'message': (
                 'The downloaded update file was incomplete.\n\n'
@@ -377,6 +539,7 @@ def preflight_install(installer_path: str) -> dict:
     if _free_disk_bytes(folder) < 200 * 1024 * 1024:
         return {
             'ok': False,
+            'category': 'low_disk',
             'title': 'Not enough disk space',
             'message': (
                 'This PC does not have enough free disk space for the update '
@@ -1038,6 +1201,8 @@ class UpdateChecker:
         self._download_warned_version = ''
         self._has_updater_lock = False
         self._install_lock = threading.Lock()
+        # Last install failure: category, line (plain words), detail, soft, redownload.
+        self.last_install_failure = {}
         self._checking = False
 
         # Callbacks — set by caller (MainWindow)
@@ -1215,6 +1380,13 @@ class UpdateChecker:
                 return
             diag = diagnose_install_failure(ver)
             mark_install_finished(ver or '?', False, diag.get('category', 'failed'))
+            self.last_install_failure = {
+                'category': diag.get('category', 'install_unknown'),
+                'line': diag.get('line') or install_failure_line(diag.get('category', '')),
+                'detail': diag.get('message', ''),
+                'soft': False,
+                'redownload': diag.get('category') in REDOWNLOAD_INSTALL_CATEGORIES,
+            }
             self.on_install_failed(ver or '?', diag['title'] + '\n\n' + diag['message'])
         except Exception:
             pass
@@ -1913,15 +2085,32 @@ class UpdateChecker:
         import subprocess
 
         if not self._install_lock.acquire(blocking=False):
-            return False, (
+            # Another install owns the progress strip; leave it alone.
+            return self._install_failed(
+                'busy',
                 'An update install is already in progress.\n\n'
                 'Wait for it to finish before trying again.')
 
+        self.last_install_failure = {}
         self._report_download_progress(0, state='installing', message='Installing')
         try:
-            ok, err = self._install_and_restart_locked(installer_path, unattended)
+            try:
+                ok, err = self._install_and_restart_locked(installer_path, unattended)
+            except Exception as e:
+                ok, err = self._install_failed('launch_failed', f'Install error: {e}')
             if not ok:
-                self._report_download_progress(0, state='failed', message='Install failed')
+                info = self.last_install_failure or {}
+                if not info:
+                    self._install_failed('install_unknown', err)
+                    info = self.last_install_failure
+                if info.get('soft'):
+                    # Still ready to install by hand: keep the Install now strip.
+                    self._report_download_progress(
+                        0, complete=True, state='complete', message='Ready to install.')
+                else:
+                    self._report_download_progress(0, state='failed', message=info['line'])
+                if info.get('redownload'):
+                    self._redownload_after_bad_installer(installer_path)
             return ok, err
         finally:
             try:
@@ -1929,19 +2118,72 @@ class UpdateChecker:
             except Exception:
                 pass
 
+    def _install_failed(self, category: str, message: str, code=None):
+        """Record one install failure in plain words and in mbt_update.log.
+
+        Returns (False, message) so callers can `return self._install_failed(...)`.
+        """
+        line = install_failure_line(category, code)
+        soft = category in SOFT_INSTALL_CATEGORIES
+        info = {
+            'category': category,
+            'line': line,
+            'detail': str(message or ''),
+            'soft': soft,
+            'redownload': category in REDOWNLOAD_INSTALL_CATEGORIES,
+        }
+        if category != 'busy':
+            self.last_install_failure = info
+        ver = self._pending_version or '?'
+        word = 'BLOCKED' if soft else 'FAILED'
+        _log_update(
+            f'Install {word} v{ver} category={category}: {_flatten_error(message)}')
+        logger.warning('Install %s v%s (%s): %s', word.lower(), ver, category,
+                       _flatten_error(message))
+        return False, message
+
+    def _redownload_after_bad_installer(self, installer_path: str = ''):
+        """Delete an installer we cannot trust and fetch a fresh copy."""
+        version = self._pending_version or ''
+        url = self._pending_asset_url or ''
+        paths = {p for p in (installer_path, self._installer_path) if p}
+        if version:
+            paths.add(os.path.join(tempfile.gettempdir(), f'MBT_POS_Setup_v{version}.exe'))
+            try:
+                paths.add(os.path.join(_brand_data_root(), 'updates',
+                                       f'MBT_POS_Setup_v{version}.exe'))
+            except Exception:
+                pass
+        for path in paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                    logger.info('Removed untrusted installer %s', path)
+            except Exception as e:
+                logger.warning('Could not remove installer %s: %s', path, e)
+        self._installer_path = None
+        if url and version and not self._stop.is_set():
+            _log_update(f'Fresh download requested v{version} after a bad installer')
+            try:
+                self._start_download(url, version)
+            except Exception:
+                logger.debug('Fresh download did not start', exc_info=True)
+
     def _install_and_restart_locked(self, installer_path: str, unattended: bool):
         import subprocess
 
         version = self._pending_version or ''
         ok_attempt, reason = can_attempt_auto_install(version) if unattended else (True, '')
         if unattended and not ok_attempt:
-            return False, (
+            return self._install_failed('deferred', (
                 f'Automatic update deferred ({reason}).\n\n'
-                'Use the Update button if you need to install manually.')
+                'Use the Update button if you need to install manually.'))
 
         pre = preflight_install(installer_path)
         if not pre.get('ok'):
-            return False, pre.get('title', '') + '\n\n' + pre.get('message', '')
+            return self._install_failed(
+                pre.get('category') or 'missing_file',
+                pre.get('title', '') + '\n\n' + pre.get('message', ''))
 
         installer_path = pre.get('path') or installer_path
         self._installer_path = installer_path
@@ -1951,53 +2193,55 @@ class UpdateChecker:
             installer_path = _stage_installer(installer_path)
             self._installer_path = installer_path
         if not is_safe_installer_path(installer_path):
-            return False, (
+            return self._install_failed('blocked_folder', (
                 'Update installer is not in an allowed folder.\n\n'
-                'Download was blocked for safety.')
+                'Download was blocked for safety.'))
 
         if not installer_path or not os.path.exists(installer_path):
-            diag = diagnose_install_failure(version)
-            return False, diag['title'] + '\n\n' + diag['message']
+            return self._install_failed('missing_file', (
+                'Update file missing.\n\n'
+                f'The installer was not found at {installer_path or "(no path)"}. '
+                'MBT POS will download it again.'))
 
         checksum = normalize_checksum(self._pending_checksum)
         if checksum:
             ok_hash, detail = verify_installer_checksum(installer_path, checksum)
             if not ok_hash:
-                return False, (
+                return self._install_failed('damaged', (
                     'Update file failed security verification.\n\n'
                     f'Detail: {detail}\n\n'
-                    'The installer will not run. MBT POS will re-download it.')
+                    'The installer will not run. MBT POS will re-download it.'))
         else:
-            return False, (
+            return self._install_failed('checksum_missing', (
                 'Update install blocked: release checksum is missing.\n\n'
                 'Publish SHA-256 with the GitHub release (notes tag or '
-                '.sha256 sidecar), then check for updates again.')
+                '.sha256 sidecar), then check for updates again.'))
 
         ok_sig, sig_detail = self.release_signature_status(checksum)
         if not ok_sig and sig_detail == 'bad_signature':
             # A signature is there but does not match: treat as tampered.
-            return False, (
+            return self._install_failed('damaged', (
                 'Update file failed signature verification.\n\n'
-                'The installer will not run. MBT POS will re-download it.')
+                'The installer will not run. MBT POS will re-download it.'))
 
         use_helper = is_update_helper_registered()
         if use_helper and not ok_sig:
             if unattended:
-                return False, (
+                return self._install_failed('not_signed', (
                     'Automatic install blocked: this release is not signed '
                     f'with the MBT POS release key ({sig_detail}).\n\n'
                     'Click Update and approve the Windows permission prompt '
-                    'to install it.')
+                    'to install it.'))
             # Manual Update: the elevated helper only runs signed releases,
             # so fall back to the Windows UAC prompt the user approves.
             use_helper = False
         if unattended and not use_helper:
-            return False, (
+            return self._install_failed('helper_missing', (
                 'Automatic install blocked: elevated update helper is not '
                 'installed on this PC.\n\n'
                 'Click Update once and approve the Windows permission prompt. '
                 'That one-time approval stages the helper so future updates '
-                'can install silently. See docs/UNATTENDED_UPDATES.md.')
+                'can install silently. See docs/UNATTENDED_UPDATES.md.'))
 
         logger.info(
             f"Installing update: {installer_path} "
@@ -2020,14 +2264,15 @@ class UpdateChecker:
                 try:
                     if not checksum:
                         # Manual + helper still needs checksum for privileged path
-                        return False, (
+                        return self._install_failed('checksum_missing', (
                             'Elevated helper requires a SHA-256 checksum.\n\n'
                             'Re-download the update after the release publishes '
-                            'checksum metadata, or install manually from USB.')
+                            'checksum metadata, or install manually from USB.'))
                     write_update_job(installer_path, checksum, install_ver,
                                      signature=self._pending_signature)
                 except Exception as e:
-                    return False, f'Could not prepare update job: {e}'
+                    return self._install_failed(
+                        'launch_failed', f'Could not prepare update job: {e}')
 
                 result_file = update_job_result_path()
                 lines = [
@@ -2060,6 +2305,9 @@ class UpdateChecker:
                     ':gotresult',
                     f'findstr /C:"\\"ok\\": true" /C:"\\"ok\\":true" "{result_file}" >nul',
                     'if errorlevel 1 (',
+                    f'  echo [%date% %time%] Helper result: >> "{update_log}"',
+                    f'  type "{result_file}" >> "{update_log}" 2>nul',
+                    f'  echo. >> "{update_log}"',
                     f'  echo [%date% %time%] Install FAILED v{install_ver} err=helper_result >> "{update_log}"',
                     '  goto end',
                     ')',
@@ -2173,8 +2421,9 @@ class UpdateChecker:
         except Exception as e:
             logger.error(f"install_and_restart: {e}")
             mark_install_finished(version, False, str(e))
-            diag = diagnose_install_failure(version)
-            return False, diag['title'] + '\n\n' + diag['message']
+            return self._install_failed('launch_failed', (
+                'The installer could not be started.\n\n'
+                f'Detail: {e}'))
 
     # ── Public helpers ─────────────────────────────────────────────────────────
 

@@ -1,8 +1,8 @@
 {
-    "version": "3.1.105",
-    "build": "RC-2026-12-08-v3.1.105",
+    "version": "3.1.106",
+    "build": "RC-2026-12-08-v3.1.106",
     "released": "2026-12-08",
-    "release_notes": "Receipts show the real subtotal, label returns and voids correctly, wrap long footers, and fit the barcode and the web PDF on the paper. Windows driver printing no longer adds a page number. A till registers with the Portal even when the devices table has no unique key, and Cloud Backup says when queued changes are waiting because the till is not linked. Expired batches show on the Issues page. Decimal quantities follow the product's setting. The till hides the update strip once it is already on the latest release. The Issues page groups problems by product. A product with no SKU can be edited again. A selling-price change on the web dashboard reaches the open till.",
+    "release_notes": "When an update does not install, the till now says why in plain words, for example that Windows permission was declined, instead of just 'Install failed'. A damaged or missing update download is thrown away and downloaded again, and the full error goes into the update log. Receipts show the real subtotal, label returns and voids correctly, wrap long footers, and fit the barcode and the web PDF on the paper. Windows driver printing no longer adds a page number. A till registers with the Portal even when the devices table has no unique key, and Cloud Backup says when queued changes are waiting because the till is not linked. Expired batches show on the Issues page. Decimal quantities follow the product's setting. The till hides the update strip once it is already on the latest release. The Issues page groups problems by product. A product with no SKU can be edited again. A selling-price change on the web dashboard reaches the open till.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.105/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.106/MBT_POS_Setup.exe"
 }
