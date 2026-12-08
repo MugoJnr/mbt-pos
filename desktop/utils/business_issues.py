@@ -769,6 +769,18 @@ def _detect(db) -> tuple[list, set]:
     return found, ran
 
 
+def _expiry_sql(cols, alias: str = "") -> str:
+    """SQL for a batch's expiry date, or "" when the table has no expiry column.
+
+    expires_on is what receiving writes. expiry_date is the older name.
+    """
+    prefix = f"{alias}." if alias else ""
+    parts = [f"NULLIF(trim(COALESCE({prefix}{name},'')),'')" for name in ("expires_on", "expiry_date") if name in cols]
+    if not parts:
+        return ""
+    return f"COALESCE({', '.join(parts)}, '')"
+
+
 def _detect_scoped(db, accept, ran) -> None:
     """Batch, return, permission and backup checks. Missing tables are skipped."""
     from datetime import date, timedelta
@@ -778,19 +790,22 @@ def _detect_scoped(db, accept, ran) -> None:
     tables = _tables(db)
     if "cost_layers" in tables:
         cols = _columns(db, "cost_layers")
-        if "expiry_date" not in cols and {"id", "product_id", "remaining_qty"} <= cols:
+        if "expires_on" not in cols and "expiry_date" not in cols and {"id", "product_id", "remaining_qty"} <= cols:
             db.execute("ALTER TABLE cost_layers ADD COLUMN expiry_date TEXT")
             cols.add("expiry_date")
-        if "expiry_date" in cols:
+        # Receiving stores a batch's expiry in expires_on. expiry_date is the
+        # older name some databases and tests still use. Read both.
+        expiry_sql = _expiry_sql(cols, "l")
+        if expiry_sql:
             today = shop_today()
             soon = today + timedelta(days=7)
             rows = db.execute(
-                """SELECT l.id, l.product_id, p.name, l.remaining_qty, l.expiry_date
+                f"""SELECT l.id, l.product_id, p.name, l.remaining_qty, {expiry_sql} AS expiry_date
                    FROM cost_layers l
                    JOIN products p ON p.id = l.product_id
                    WHERE COALESCE(p.is_active,1)=1
                      AND l.remaining_qty > 0.0001
-                     AND trim(COALESCE(l.expiry_date,'')) != ''"""
+                     AND trim({expiry_sql}) != ''"""
             ).fetchall()
             for row in rows:
                 raw = str(row["expiry_date"] or "")[:10]
@@ -829,7 +844,8 @@ def _detect_scoped(db, accept, ran) -> None:
         use_cols = _columns(db, "cost_layer_uses") if "cost_layer_uses" in tables else set()
         if {"id", "layer_id", "product_id", "sale_id", "quantity", "unit_cost"} <= use_cols and "id" in cols:
             layers = db.execute(
-                """SELECT id, product_id, remaining_qty, unit_cost, expiry_date
+                f"""SELECT id, product_id, remaining_qty, unit_cost,
+                           {_expiry_sql(cols) or "''"} AS expiry_date
                    FROM cost_layers ORDER BY id"""
             ).fetchall()
             by_product = {}

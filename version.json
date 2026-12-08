@@ -1,8 +1,8 @@
 {
-    "version": "3.1.103",
-    "build": "RC-2026-12-08-v3.1.103",
+    "version": "3.1.104",
+    "build": "RC-2026-12-08-v3.1.104",
     "released": "2026-12-08",
-    "release_notes": "The till no longer keeps the 'new update available' strip after it is already on the latest release. The Issues page groups problems by product, lists the affected receipts and batches, and one fix covers that whole product. Decimal quantities work in stock adjust, counts, receiving, restock and returns. A product with no SKU can be edited again. When a selling price is changed on the web dashboard, the open till screen shows the new price, and items already in the cart move to the new price unless the cashier typed a price by hand.",
+    "release_notes": "Expired batches now show on the Issues page, because the scan reads the expiry date that receiving stores. Decimal quantities follow the product's setting on deliveries, returns and backdated sales. The till no longer keeps the 'new update available' strip after it is already on the latest release. The Issues page groups problems by product, lists the affected receipts and batches, and one fix covers that whole product. Decimal quantities work in stock adjust, counts, receiving, restock and returns. A product with no SKU can be edited again. When a selling price is changed on the web dashboard, the open till screen shows the new price, and items already in the cart move to the new price unless the cashier typed a price by hand.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.103/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.104/MBT_POS_Setup.exe"
 }

@@ -138,8 +138,14 @@ class TillStripTests(unittest.TestCase):
         ):
             setattr(Stub, name, getattr(dm.MainWindow, name))
         win = Stub()
-        win._update_banner = UpdateSessionBanner()
-        win._update_btn = QPushButton('Update')
+        # Parent the strip like MainWindow does. Other tests in the suite install
+        # the orphan flash filter (desktop/utils/quiet_ui.py), which hides any
+        # parentless widget that is shown, so an unparented strip went hidden
+        # depending on test order.
+        from PyQt5.QtWidgets import QWidget
+        win._host = QWidget()
+        win._update_banner = UpdateSessionBanner(win._host)
+        win._update_btn = QPushButton('Update', win._host)
         win._update_btn.hide()
         win._pending_update_version = ''
         win._pending_update_notes = ''
@@ -150,11 +156,16 @@ class TillStripTests(unittest.TestCase):
     def _state(self, win):
         return win._update_banner.view().get('state')
 
+    def _shown(self, widget):
+        """The widget's own show state, without needing the host window on screen."""
+        self.app.processEvents()
+        return not widget.isHidden()
+
     def test_strip_refuses_the_running_version(self):
         win = self._window()
         win._show_update_session('available', win._running)
         self.assertEqual(self._state(win), 'idle')
-        self.assertFalse(win._update_banner.isVisible())
+        self.assertFalse(self._shown(win._update_banner))
 
     def test_strip_refuses_ready_for_the_running_version(self):
         win = self._window()
@@ -175,11 +186,11 @@ class TillStripTests(unittest.TestCase):
         # Force the stale state in directly, as an older code path might.
         win._update_banner.show_state('available', win._running)
         win._pending_update_version = win._running
-        self.assertTrue(win._update_banner.isVisible())
+        self.assertTrue(self._shown(win._update_banner))
         win._on_update_up_to_date(win._running)
         self.app.processEvents()
         self.assertEqual(self._state(win), 'idle')
-        self.assertFalse(win._update_banner.isVisible())
+        self.assertFalse(self._shown(win._update_banner))
         self.assertEqual(win._pending_update_version, '')
 
     def test_startup_restore_clears_strip_when_nothing_newer_is_cached(self):
@@ -189,14 +200,14 @@ class TillStripTests(unittest.TestCase):
         with patch('tempfile.gettempdir', return_value=tempfile.mkdtemp()):
             win._restore_pending_update()
         self.assertEqual(self._state(win), 'idle')
-        self.assertFalse(win._update_banner.isVisible())
+        self.assertFalse(self._shown(win._update_banner))
 
     def test_later_does_not_leave_a_stale_update_button(self):
         win = self._window()
         win._pending_update_version = win._running
         win._update_btn.show()
         win._on_update_later()
-        self.assertFalse(win._update_btn.isVisible())
+        self.assertFalse(self._shown(win._update_btn))
 
 
 if __name__ == '__main__':

@@ -309,6 +309,38 @@ def _upgrade_pw_hash_if_legacy(db, user_id, password: str, stored) -> bool:
 _SCHEMA_READY = False
 
 
+def _product_qty_rule(product_id):
+    """(unit, allow_decimal_qty) for one product, or ('', None) when unknown.
+
+    Quantity checks use this so an allow-decimal product takes fractions and a
+    whole-unit product refuses them, the same everywhere.
+    """
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return '', None
+    db = _db()
+    try:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(products)").fetchall()}
+        flag_sql = ", allow_decimal_qty" if "allow_decimal_qty" in cols else ""
+        row = db.execute(f"SELECT unit{flag_sql} FROM products WHERE id=?", (pid,)).fetchone()
+    except sqlite3.Error:
+        return '', None
+    finally:
+        db.close()
+    if not row:
+        return '', None
+    flag = row['allow_decimal_qty'] if 'allow_decimal_qty' in row.keys() else None
+    return (row['unit'] or ''), flag
+
+
+def _draft_decimal_flag(draft):
+    """A new product's decimal choice from the form: 1, 0, or None to follow the unit."""
+    from desktop.utils.quantities import decimal_choice
+    choice = decimal_choice((draft or {}).get('allow_decimal_qty'))
+    return None if choice is None else (1 if choice else 0)
+
+
 def _product_code(value):
     """A product SKU or barcode as stored. Blank means no code, saved as NULL."""
     if value is None:
@@ -3735,6 +3767,15 @@ class APIClient:
                  0, 5, unit, barcode),
             )
             line['product_id'] = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            draft_flag = _draft_decimal_flag(spec)
+            if draft_flag is not None:
+                try:
+                    db.execute(
+                        "UPDATE products SET allow_decimal_qty=? WHERE id=?",
+                        (draft_flag, line['product_id']),
+                    )
+                except sqlite3.OperationalError:
+                    pass
             line['new_product'] = None
         ids = [line['product_id'] for line in cleaned]
         if len(ids) != len(set(ids)):
@@ -3798,11 +3839,12 @@ class APIClient:
             try:
                 if draft:
                     pid = None
-                    draft_unit = str(draft.get('unit') or 'pcs').strip() or 'pcs'
-                    qty = parse_quantity(raw.get('quantity'), draft_unit, allow_zero=True)
+                    line_unit = str(draft.get('unit') or 'pcs').strip() or 'pcs'
+                    line_flag = _draft_decimal_flag(draft)
                 else:
                     pid = int(raw.get('product_id'))
-                    qty = parse_quantity(raw.get('quantity'), allow_zero=True)
+                    line_unit, line_flag = _product_qty_rule(pid)
+                qty = parse_quantity(raw.get('quantity'), line_unit, allow_zero=True, decimal_qty=line_flag)
             except QuantityError as exc:
                 return {'error': str(exc), 'status': 400}
             except (TypeError, ValueError, AttributeError):
@@ -3810,7 +3852,8 @@ class APIClient:
             if qty < 0 or qty > 999999:
                 return {'error': 'Quantity to receive must be greater than zero.'}
             try:
-                rejected = parse_quantity(raw.get('rejected_qty') or 0, allow_zero=True)
+                rejected = parse_quantity(raw.get('rejected_qty') or 0, line_unit, allow_zero=True,
+                                          decimal_qty=line_flag)
             except QuantityError as exc:
                 return {'error': str(exc), 'status': 400}
             if rejected < 0:
@@ -3821,7 +3864,8 @@ class APIClient:
             ordered = None
             if ordered_raw not in (None, ''):
                 try:
-                    ordered = parse_quantity(ordered_raw, allow_zero=True)
+                    ordered = parse_quantity(ordered_raw, line_unit, allow_zero=True,
+                                             decimal_qty=line_flag)
                 except QuantityError as exc:
                     return {'error': str(exc), 'status': 400}
                 if ordered < 0:
@@ -3896,6 +3940,7 @@ class APIClient:
                     'category': str(draft.get('category') or '').strip(),
                     'unit': str(draft.get('unit') or 'pcs').strip() or 'pcs',
                     'price': draft.get('price'),
+                    'allow_decimal_qty': _draft_decimal_flag(draft),
                 } if draft else None,
             })
         if not cleaned:
@@ -4441,8 +4486,9 @@ class APIClient:
                             backdate_reason: str = '') -> dict:
         from desktop.utils.quantities import QuantityError, parse_quantity
         from desktop.utils.shop_time import shop_today
+        unit, flag = _product_qty_rule(product_id)
         try:
-            quantity = parse_quantity(quantity, allow_zero=False)
+            quantity = parse_quantity(quantity, unit, allow_zero=False, decimal_qty=flag)
         except QuantityError as exc:
             return {'error': str(exc), 'status': 400}
         day = (business_date or shop_today().isoformat())[:10]
@@ -7933,6 +7979,33 @@ class APIClient:
         finally:
             db.close()
 
+    @staticmethod
+    def _sale_item_qty_rule(sale_item_id):
+        """(unit, allow_decimal_qty) of the product on one sale line."""
+        if not sale_item_id:
+            return '', None
+        db = _db()
+        try:
+            row = db.execute(
+                "SELECT product_id, quantity FROM sale_items WHERE id=?", (int(sale_item_id),)
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        finally:
+            db.close()
+        if not row or row['product_id'] is None:
+            return '', None
+        unit, flag = _product_qty_rule(row['product_id'])
+        try:
+            sold = float(row['quantity'] or 0)
+        except (TypeError, ValueError):
+            sold = 0.0
+        if abs(sold - round(sold)) > 1e-9:
+            # An older build sold a fraction of a whole-unit product. That
+            # fraction can still come back, or the sale could never be returned.
+            flag = 1
+        return unit, flag
+
     def return_sale(self, sale_id: int, items: list, reason: str,
                     *, refund_method: str = 'cash', client_token: str = '',
                     business_date: str = '', offline: bool = False,
@@ -7976,7 +8049,8 @@ class APIClient:
             try:
                 si_id = int(spec.get('sale_item_id') or 0)
                 from desktop.utils.quantities import QuantityError, parse_quantity
-                qty = parse_quantity(spec.get('quantity'), allow_zero=False)
+                unit, flag = self._sale_item_qty_rule(si_id)
+                qty = parse_quantity(spec.get('quantity'), unit, allow_zero=False, decimal_qty=flag)
             except QuantityError as exc:
                 return {'error': str(exc), 'status': 400}
             except (TypeError, ValueError):

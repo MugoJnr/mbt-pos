@@ -273,13 +273,14 @@ function Inventory() {
   const [recvBusy, setRecvBusy] = useState(false);
   const recvTokenRef = useRef("");
   const [recvLines, setRecvLines] = useState<
-    { product_id: number | string; name: string; sku?: string; unit?: string; allow_decimal_qty?: number | null; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean; batch_code?: string; manufactured_on?: string; expires_on?: string; new_product?: { name: string; sku?: string; barcode?: string; unit?: string; category?: string } | null }[]
+    { product_id: number | string; name: string; sku?: string; unit?: string; allow_decimal_qty?: number | null; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean; batch_code?: string; manufactured_on?: string; expires_on?: string; new_product?: { name: string; sku?: string; barcode?: string; unit?: string; category?: string; allow_decimal_qty?: number | null } | null }[]
   >([]);
   const [showNewProduct, setShowNewProduct] = useState(false);
   const [npName, setNpName] = useState("");
   const [npSku, setNpSku] = useState("");
   const [npBarcode, setNpBarcode] = useState("");
   const [npUnit, setNpUnit] = useState("pcs");
+  const [npDecimal, setNpDecimal] = useState("");
   const [npMatches, setNpMatches] = useState<{ id: number; name: string; sku?: string; reason: string }[]>([]);
   const [npConfirm, setNpConfirm] = useState(false);
   const [batchSearch, setBatchSearch] = useState("");
@@ -1033,6 +1034,14 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         Unit
                         <Input aria-label="New delivery product unit" value={npUnit} onChange={(e) => setNpUnit(e.target.value)} className="mt-1 h-11" />
                       </label>
+                      <label className="text-xs font-semibold text-text2">
+                        Decimal quantities
+                        <select aria-label="New delivery product decimal quantities" className="mt-1 h-11 w-full rounded-xl border border-border bg-input px-3 text-sm text-text" value={npDecimal} onChange={(e) => setNpDecimal(e.target.value)}>
+                          <option value="">Follow the unit</option>
+                          <option value="1">Allow decimal quantities</option>
+                          <option value="0">Whole quantities only</option>
+                        </select>
+                      </label>
                       <p className="md:col-span-2 text-xs text-text2">Use the quantity, buying price and selling price on this form. The product is created only when this delivery is saved.</p>
                       {npMatches.length ? (
                         <div className="md:col-span-2 rounded-lg bg-card p-3 text-sm text-text">
@@ -1079,7 +1088,8 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                             setRecvMsg("Similar products exist. Choose one, or add the new product again to keep it separate.");
                             return;
                           }
-                          const parsedQty = parseQuantity(recvQty || "0", unit, { allowZero: false });
+                          const npDecimalQty = npDecimal === "" ? null : Number(npDecimal);
+                          const parsedQty = parseQuantity(recvQty || "0", unit, { allowZero: false, decimalQty: npDecimalQty });
                           if ("error" in parsedQty || parsedQty.quantity <= 0) {
                             setRecvMsg("error" in parsedQty ? parsedQty.error : "Enter a quantity greater than zero.");
                             return;
@@ -1103,6 +1113,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                             name,
                             sku,
                             unit,
+                            allow_decimal_qty: npDecimalQty,
                             quantity: parsedQty.quantity,
                             unit_cost: recvFree ? 0 : cost,
                             explicit_zero: Boolean(recvFree && cost === 0),
@@ -1110,9 +1121,10 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                             batch_code: recvBatchCode.trim(),
                             manufactured_on: recvMade.trim(),
                             expires_on: recvExpires.trim(),
-                            new_product: { name, sku, barcode, unit },
+                            new_product: { name, sku, barcode, unit, allow_decimal_qty: npDecimalQty },
                           }]);
                           setNpName("");
+                          setNpDecimal("");
                           setNpSku("");
                           setNpBarcode("");
                           setNpConfirm(false);
@@ -1579,7 +1591,8 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                       });
                     }
                   } else {
-                    const parsed = parseQuantity(String(recvQty));
+                    const recvProduct = products.find((p) => p.id === Number(recvId));
+                    const parsed = parseQuantity(String(recvQty), recvProduct?.unit, { decimalQty: recvProduct?.allow_decimal_qty });
                     if ("error" in parsed) {
                       setRecvMsg(parsed.error);
                       return;
