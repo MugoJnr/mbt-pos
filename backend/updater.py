@@ -71,6 +71,7 @@ from backend.update_session import (  # noqa: E402
     RECHECK_INTERVAL,
     RETRY_INTERVAL,
     cached_installer_action,
+    is_newer_release,
 )
 DOWNLOAD_TIMEOUT  = 3600        # 1 hour — tolerate very slow shop networks (~12 KB/s)
 REQUEST_TIMEOUT   = 8           # API call timeout (fail-open when GitHub/Portal down)
@@ -1047,6 +1048,7 @@ class UpdateChecker:
         self.on_install_failed   = None   # (version, reason)
         self.on_download_failed  = None   # (version, title, reason)
         self.on_download_progress = None  # (version, percent or None, message)
+        self.on_up_to_date = None        # (running_version) after a check with nothing newer
         self._progress_state = ''
         self._progress_pct = None
         self._progress_at = 0.0
@@ -1106,6 +1108,12 @@ class UpdateChecker:
             logger.warning('Another updater engine is active — skipping start')
             return
         self._check_previous_install()
+        # Cached setup files for this build or older must not be restored as a
+        # pending update when the till opens.
+        try:
+            self._purge_stale_installers()
+        except Exception:
+            pass
         logger.info(
             f"UpdateChecker started (v{self.current_version}); "
             f"first check in {FIRST_CHECK_DELAY}s")
@@ -1211,6 +1219,40 @@ class UpdateChecker:
         except Exception:
             pass
 
+    def _forget_stale_update(self, remote_version: str = ''):
+        """A check found nothing newer than the running build.
+
+        Drop downloaded installers that are not newer, reset a saved download
+        status that only describes this build or an older one, and tell the
+        till so it can hide the update strip.
+        """
+        try:
+            self._purge_stale_installers()
+        except Exception:
+            pass
+        pending = self._pending_version or ''
+        if pending and not is_newer_release(pending, self.current_version):
+            self._installer_path = None
+            self._pending_version = None
+        try:
+            from backend.update_progress import (
+                read_update_progress, write_update_progress,
+            )
+            progress = read_update_progress()
+            state = str(progress.get('state') or 'idle')
+            pver = str(progress.get('version') or '')
+            if state != 'idle' and (
+                not pver or not is_newer_release(pver, self.current_version)
+            ):
+                write_update_progress(state='idle')
+        except Exception:
+            logger.debug('Could not reset saved update status', exc_info=True)
+        if self.on_up_to_date:
+            try:
+                self.on_up_to_date(self.current_version)
+            except Exception:
+                logger.debug('on_up_to_date callback failed', exc_info=True)
+
     def _purge_stale_installers(self):
         """Delete cached setup EXEs that are not newer than the running app."""
         import glob
@@ -1308,6 +1350,21 @@ class UpdateChecker:
                 f"Update check: current={self.current_version} "
                 f"remote={remote_version} min={min_version}")
 
+            # The strip may only offer a release that is strictly newer than the
+            # running build. A minimum-version rule on its own (for example a
+            # stale min_version on the portal feed) used to announce
+            # "Update vX found" for the version already installed.
+            if not is_newer_release(remote_version, self.current_version):
+                logger.info("No newer release — app is up to date")
+                self._forget_stale_update(remote_version)
+                return True
+
+            if remote_version in BLOCKED_VERSIONS:
+                logger.warning(
+                    f"Skipping blocked release v{remote_version}")
+                self._forget_stale_update(remote_version)
+                return True
+
             # Force update if current version is below minimum
             if _version_lt(self.current_version, min_version):
                 logger.warning(
@@ -1318,28 +1375,21 @@ class UpdateChecker:
                         f"Version {self.current_version} is no longer supported. "
                         f"Please update to v{remote_version} to continue.")
                 # Still download the update
-                if asset_url and _version_gt(remote_version, self.current_version):
+                if asset_url:
                     self._start_download(asset_url, remote_version)
                 return True
 
             # Normal update available
-            if _version_gt(remote_version, self.current_version):
-                if remote_version in BLOCKED_VERSIONS:
-                    logger.warning(
-                        f"Skipping blocked release v{remote_version}")
-                    return True
-                logger.info(f"Update available: v{remote_version}")
-                self._pending_checksum = info.get('checksum_sha256') or ''
-                self._pending_notes = notes
-                if self.on_update_available:
-                    self.on_update_available(remote_version, notes, asset_url)
-                if asset_url:
-                    self._start_download(asset_url, remote_version)
-                else:
-                    logger.warning(
-                        f"Release v{remote_version} has no {ASSET_NAME} asset")
+            logger.info(f"Update available: v{remote_version}")
+            self._pending_checksum = info.get('checksum_sha256') or ''
+            self._pending_notes = notes
+            if self.on_update_available:
+                self.on_update_available(remote_version, notes, asset_url)
+            if asset_url:
+                self._start_download(asset_url, remote_version)
             else:
-                logger.info("No newer release — app is up to date")
+                logger.warning(
+                    f"Release v{remote_version} has no {ASSET_NAME} asset")
             return True
 
         except Exception as e:

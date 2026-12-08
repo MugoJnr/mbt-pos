@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-07-v3.1.102"
-APP_VERSION   = "3.1.102"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-08-v3.1.103"
+APP_VERSION   = "3.1.103"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -1313,6 +1313,7 @@ class MainWindow(QMainWindow):
             self._updater.on_install_failed   = self._on_install_failed
             self._updater.on_download_failed  = self._on_download_failed
             self._updater.on_download_progress = self._on_download_progress
+            self._updater.on_up_to_date       = self._on_update_up_to_date
             self._updater.start()
         except Exception as e:
             log.warning(f"UpdateChecker: {e}")
@@ -1485,6 +1486,8 @@ class MainWindow(QMainWindow):
             key = f'install:{version}:{title}'
             if key == getattr(self, '_update_fail_key', None):
                 return
+            if not self._update_is_newer(version):
+                return
             self._update_fail_key = key
             btn = getattr(self, '_update_btn', None)
             if btn:
@@ -1646,20 +1649,26 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        # Start each session with the strip hidden. It only comes back if a
+        # downloaded installer newer than this build is found below.
+        self._hide_update_strip_if_stale()
+
         pending = getattr(self, '_pending_installer_path', None)
         if pending and os.path.isfile(pending):
             ver = getattr(self, '_pending_update_version', None) or '?'
             try:
                 if ver not in BLOCKED_VERSIONS and _version_gt(ver, APP_VERSION):
                     self._ui_update_ready(pending, ver)
-                else:
-                    try:
-                        os.remove(pending)
-                    except Exception:
-                        pass
+                    return
+                try:
+                    os.remove(pending)
+                except Exception:
+                    pass
             except Exception:
                 pass
-            return
+            # The pending file was for this build or older. Keep looking in the
+            # cache folders instead of stopping here.
+            self._pending_installer_path = None
 
         from backend.update_session import cached_installer_action
         best = None
@@ -1689,6 +1698,8 @@ class MainWindow(QMainWindow):
         if best:
             log.info(f"Restored pending update: v{best_ver} at {best}")
             self._ui_update_ready(best, best_ver)
+        else:
+            self._hide_update_strip_if_stale()
 
 
     def _on_download_progress(self, version, percent, message):
@@ -1715,6 +1726,14 @@ class MainWindow(QMainWindow):
     def _show_update_session(self, state, version='', percent=None, detail=''):
         banner = getattr(self, '_update_banner', None)
         ver = version or getattr(self, '_pending_update_version', '') or ''
+        # Last line of defence: never tell the cashier about an update that is
+        # not newer than the build they are running.
+        if state not in ('idle',) and not self._update_is_newer(ver):
+            log.info(
+                'Update strip hidden: v%s is not newer than running v%s',
+                ver or '?', APP_VERSION)
+            state = 'idle'
+            self._clear_pending_update()
         if banner is not None:
             banner.show_state(state, ver, percent, detail)
         btn = getattr(self, '_update_btn', None)
@@ -1727,9 +1746,49 @@ class MainWindow(QMainWindow):
             banner.show_state('idle')
         ver = getattr(self, '_pending_update_version', '') or ''
         btn = getattr(self, '_update_btn', None)
-        if btn is not None and ver:
+        if btn is not None and ver and not self._update_is_newer(ver):
+            btn.hide()
+        elif btn is not None and ver:
             btn.setText(f'  Update v{ver}  ')
             btn.show()
+
+    def _hide_update_strip_if_stale(self):
+        pending = getattr(self, '_pending_update_version', '') or ''
+        if pending and self._update_is_newer(pending):
+            return
+        self._hide_update_strip()
+
+    def _update_is_newer(self, version) -> bool:
+        from backend.update_session import is_newer_release
+        return is_newer_release(version, APP_VERSION)
+
+    def _clear_pending_update(self):
+        self._pending_update_version = ''
+        self._pending_update_notes = ''
+        self._pending_installer_path = None
+        btn = getattr(self, '_update_btn', None)
+        if btn is not None:
+            btn.hide()
+
+    def _hide_update_strip(self):
+        """Hide the update strip and the small Update button."""
+        banner = getattr(self, '_update_banner', None)
+        if banner is not None:
+            banner.show_state('idle')
+        self._clear_pending_update()
+
+    def _on_update_up_to_date(self, running_version=''):
+        """The update check found nothing newer than this build."""
+        from desktop.utils.qt_dispatch import run_on_ui_thread
+
+        def _hide():
+            pending = getattr(self, '_pending_update_version', '') or ''
+            if pending and self._update_is_newer(pending):
+                # A newer installer is already downloaded and waiting.
+                return
+            self._hide_update_strip()
+
+        run_on_ui_thread(_hide)
 
     def _on_update_retry(self):
         ver = getattr(self, '_pending_update_version', '') or ''

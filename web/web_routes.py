@@ -5947,8 +5947,11 @@ def updates_status():
         progress = read_update_progress()
         installed_v = parse_version(installed.get('version'))
         progress_v = parse_version(progress.get('version'))
+        # Any saved download status (including failed, downloading, verifying)
+        # for this build or an older one is left over from before the update
+        # and must not keep the dashboard notice on screen.
         if (
-            progress.get('state') in ('complete', 'available', 'installing')
+            (progress.get('state') or 'idle') != 'idle'
             and installed_v and progress_v and progress_v <= installed_v
         ):
             progress = {
