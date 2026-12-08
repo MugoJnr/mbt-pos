@@ -128,7 +128,7 @@ function BackdatingPage() {
   });
   const productsQ = useQuery({
     queryKey: ["products"],
-    queryFn: () => GET<{ id: number; name: string; price: number }[]>("/products"),
+    queryFn: () => GET<{ id: number; name: string; price: number; unit?: string; allow_decimal_qty?: number | null }[]>("/products"),
   });
   const customersQ = useQuery({
     queryKey: ["customers"],
@@ -425,7 +425,8 @@ function BackdatingPage() {
     for (const sale of draftSales) {
       const lines = [];
       for (const line of sale.lines) {
-        const parsed = parseQuantity(String(line.quantity ?? ""));
+        const lineProduct = products.find((item) => item.id === Number(line.product_id));
+        const parsed = parseQuantity(String(line.quantity ?? ""), lineProduct?.unit, { decimalQty: lineProduct?.allow_decimal_qty });
         if ("error" in parsed) {
           setMessage(parsed.error);
           return;

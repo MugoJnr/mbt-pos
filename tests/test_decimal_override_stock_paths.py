@@ -177,9 +177,10 @@ class DashboardQuantityCallSiteTests(unittest.TestCase):
 
     FILES = ("web/dashboard-ui/src/routes/inventory.tsx",
              "web/dashboard-ui/src/routes/consumption.tsx",
-             "web/dashboard-ui/src/routes/pos.tsx")
-    # New products typed on the delivery form have no saved choice yet.
-    ALLOWED_WITHOUT_CHOICE = ('parseQuantity(recvQty || "0", unit, { allowZero: false })',)
+             "web/dashboard-ui/src/routes/pos.tsx",
+             "web/dashboard-ui/src/routes/backdating.tsx")
+    # Every call names a unit and a decimal choice now, new delivery products included.
+    ALLOWED_WITHOUT_CHOICE = ()
 
     @staticmethod
     def _calls(text):
@@ -210,7 +211,7 @@ class DashboardQuantityCallSiteTests(unittest.TestCase):
                         depth -= 1
                     elif ch == "," and depth == 0:
                         args += 1
-                if args < 2 or "decimalQty" in call or call in self.ALLOWED_WITHOUT_CHOICE:
+                if "decimalQty" in call or call in self.ALLOWED_WITHOUT_CHOICE:
                     continue
                 missing.append(f"{rel}: {call}")
         self.assertEqual(missing, [], "\n".join(missing))
