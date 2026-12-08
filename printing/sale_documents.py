@@ -361,6 +361,8 @@ def _render_lines(doc: dict, width: int) -> list:
         lines.append(_fit("Sale:", doc["receipt_number"], width))
     if doc.get("invoice_number") and doc.get("invoice_number") not in (doc.get("number"), doc.get("receipt_number")):
         lines.append(_fit("Invoice:", doc["invoice_number"], width))
+    if doc.get("original_receipt"):
+        lines.append(_fit("Original sale:", doc["original_receipt"], width))
     lines.append(_fit("Date:", str(doc.get("when") or "")[:19], width))
     if doc.get("cashier"):
         lines.append(_fit("Cashier:", doc["cashier"], width))
@@ -390,7 +392,13 @@ def _render_lines(doc: dict, width: int) -> list:
             continue
         shown = f"-{_money(abs(amount)):,.2f}" if label == "Discount" else f"{_money(amount):,.2f}"
         lines.append(_fit(f"{label}:", shown, width))
-    lines.append(_fit("Amount paid:", f"{_money(doc.get('amount_paid')):,.2f}", width))
+    if doc.get("is_return"):
+        lines.append(_fit("Refunded:", f"{abs(_money(doc.get('amount_paid'))):,.2f}", width))
+        method = str(doc.get("payment_method") or "").strip()
+        if method:
+            lines.append(_fit("Refund method:", method[:1].upper() + method[1:], width))
+    else:
+        lines.append(_fit("Amount paid:", f"{_money(doc.get('amount_paid')):,.2f}", width))
     for row in doc.get("breakdown") or []:
         label = str(row.get("method") or "Payment")
         if row.get("reference"):
@@ -410,7 +418,8 @@ def _render_lines(doc: dict, width: int) -> list:
     if doc.get("reference"):
         lines.append(_fit("Reference:", str(doc["reference"]), width))
     lines.append("-" * width)
-    lines.append(center(doc.get("footer") or "Thank you!", width))
+    # A long footer wraps onto more lines instead of being cut at the paper edge.
+    lines.extend(_wrapped_center(doc.get("footer") or "Thank you!", width))
     return lines
 
 
@@ -542,7 +551,7 @@ table{{width:100%;border-collapse:collapse;font-size:12px}} td{{padding:2px 0;ve
 <p>{html.escape(doc.get('number') or '')}<br>{html.escape(str(doc.get('when') or '')[:19])}</p>
 <p>{html.escape(contact)}</p>
 <table>{''.join(rows)}</table>
-{discount}{tax}
+{discount}<p>Subtotal {_money(doc.get('subtotal')):,.2f}</p>{tax}
 <p><strong>Total {_money(doc.get('total')):,.2f}</strong></p>
 <p>Paid {_money(doc.get('amount_paid')):,.2f}</p>
 {''.join(pays)}{change}
@@ -586,6 +595,13 @@ def build_sale_document(db, sale_id: int, kind: str = "", *, reprint: bool = Fal
     elif use == "receipt":
         number = sale.get("receipt_number") or number
     title = "INVOICE" if use == "invoice" else "RECEIPT"
+    is_return = (sale.get("status") or "") == "return"
+    original_receipt = ""
+    if is_return:
+        title = "RETURN / REFUND"
+        if sale.get("original_sale_id"):
+            original = _row(db, "SELECT receipt_number FROM sales WHERE id=?", (int(sale["original_sale_id"]),))
+            original_receipt = (original or {}).get("receipt_number") or ""
     doc = {
         "success": True,
         "kind": use,
@@ -617,6 +633,7 @@ def build_sale_document(db, sale_id: int, kind: str = "", *, reprint: bool = Fal
             "discount": _money(item.get("discount")),
             "total": _money(item.get("total")),
         } for item in items],
+        "subtotal": _money(sale.get("subtotal")),
         "discount": _money(sale.get("discount")),
         "tax": _money(sale.get("tax")) if show_tax else 0,
         "show_tax": show_tax,
@@ -631,7 +648,16 @@ def build_sale_document(db, sale_id: int, kind: str = "", *, reprint: bool = Fal
         "footer": cfg.get("receipt_footer") or "Thank you for shopping with us!",
         "paper_size": cfg.get("paper_size") or "80",
         "policy": cfg.get("document_policy") or "C",
+        "is_return": is_return,
+        "original_receipt": original_receipt,
     }
+    if is_return:
+        doc["payment_status"] = "Refunded"
+        doc["outstanding"] = 0.0
+    if doc["voided"]:
+        # A voided sale is not money held. The reprint must not read "Paid".
+        doc["payment_status"] = "Voided"
+        doc["outstanding"] = 0.0
     doc["lines"] = _render_lines(doc, paper_columns(cfg))
     doc["text"] = "\n".join(doc["lines"])
     doc["html"] = _html_doc(doc)
@@ -835,11 +861,15 @@ def print_existing_sale(db, sale_id: int, *, automatic: bool = False, reprint: b
 def lines_to_pdf(lines: list, paper_size: str = "80") -> bytes:
     """A small text PDF. No external PDF library."""
     width = 164 if str(paper_size) == "58" else 226
-    leading = 11
-    margin = 14
+    margin = 8
     safe = [str(line).encode("latin-1", "replace").decode("latin-1") for line in (lines or [""])]
+    # Courier is 0.6 em wide. Shrink the type so the longest line (48 columns
+    # on 80mm, 32 on 58mm) fits the page instead of running off the right edge.
+    longest = max([len(line) for line in safe] + [1])
+    size = min(9.0, int((width - 2 * margin) / (0.6 * longest) * 100) / 100)
+    leading = round(size * 1.25, 2)
     height = max(280, margin * 2 + leading * (len(safe) + 2))
-    commands = ["BT", "/F1 9 Tf"]
+    commands = ["BT", f"/F1 {size} Tf"]
     y = height - margin
     first = True
     for line in safe:

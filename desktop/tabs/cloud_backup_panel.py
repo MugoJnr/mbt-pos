@@ -231,6 +231,17 @@ class CloudBackupPanel(QWidget):
                 title = 'Ready to connect'
                 sub = 'Create a business or login to enable encrypted cloud backups.'
 
+            pending = int(st.get('outbox_pending') or 0)
+            if st.get('logged_in'):
+                if pending and not st.get('org_id'):
+                    sub += (f"\nPortal sync: {pending} change(s) waiting. This till is not linked "
+                            "to a Portal organisation. Sign in again to link it.")
+                elif pending:
+                    sub += f"\nPortal sync: {pending} change(s) waiting to send."
+                else:
+                    sub += "\nPortal sync: up to date."
+                if pending and st.get('outbox_last_error'):
+                    sub += f"\nPortal sync error: {st['outbox_last_error'][:160]}"
             if st.get('last_error'):
                 sub += f"\nLast error: {st['last_error']}"
 

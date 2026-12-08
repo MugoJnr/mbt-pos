@@ -2,7 +2,7 @@
 
 Trust model
 -----------
-The MugoByte Portal holds an Ed25519 private key and is the only party that
+The Portal holds an Ed25519 private key and is the only party that
 can mint a lease. A lease is a short-lived, device-bound grant:
 
     {v, typ, kid, license_id, org_id, device_id, device_ids, plan,

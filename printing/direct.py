@@ -176,7 +176,7 @@ def submit(db, kind: str, record_id, actor: dict, *, reprint: bool = False) -> d
     cfg = load_settings(db)
     outcome = print_document_bytes(
         cfg,
-        _bytes(rendered.get("text") or "", reference),
+        _bytes(rendered.get("text") or "", reference, str(cfg.get("paper_size") or "80")),
         label=reference,
         text=rendered.get("text") or "",
         unavailable="The receipt is saved. The printer is not available. Turn it on and print again.",
@@ -195,6 +195,6 @@ def submit(db, kind: str, record_id, actor: dict, *, reprint: bool = False) -> d
     return outcome
 
 
-def _bytes(text: str, reference: str) -> bytes:
+def _bytes(text: str, reference: str, paper: str = "80") -> bytes:
     from printing.printer_engine import text_to_escpos
-    return text_to_escpos(text, reference=reference)
+    return text_to_escpos(text, reference=reference, paper=paper)

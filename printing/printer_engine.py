@@ -590,12 +590,14 @@ class _MemoryPrinter:
         return None
 
 
-def text_to_escpos(text: str, reference: str = "") -> bytes:
+def text_to_escpos(text: str, reference: str = "", paper: str = "80") -> bytes:
     """Plain document text as one ESC/POS job. The text is already formatted.
 
     Characters the printer's code page cannot store are replaced. The rest of
     the receipt is still sent. A short CODE39 barcode is added when the
-    reference is plain ASCII.
+    reference is plain ASCII and the bars fit the paper. The bar width is set
+    for the paper, because the printer default (usually 3 dots) makes a
+    receipt number wider than 80mm paper and many printers then drop it.
     """
     import re
     out = bytearray()
@@ -606,10 +608,18 @@ def text_to_escpos(text: str, reference: str = "") -> bytes:
         out.extend(LF)
     code = str(reference or "").upper()
     if re.fullmatch(r"[A-Z0-9 $%+\-./]{1,20}", code):
-        out.extend(ALIGN_CENTER)
-        out.extend(GS + b"k" + bytes([4]) + code.encode("ascii") + b"\x00")
-        out.extend(LF)
-        out.extend(ALIGN_LEFT)
+        dots = 384 if str(paper or "80").strip().startswith("58") else 576
+        # Each CODE39 character is 16 narrow units with a 2:1 wide bar,
+        # plus the start and stop characters.
+        module = min(3, dots // ((len(code) + 2) * 16))
+        if module >= 1:
+            out.extend(ALIGN_CENTER)
+            out.extend(GS + b"w" + bytes([module]))
+            out.extend(GS + b"h" + bytes([60]))
+            out.extend(GS + b"H" + bytes([2]))
+            out.extend(GS + b"k" + bytes([4]) + code.encode("ascii") + b"\x00")
+            out.extend(LF)
+            out.extend(ALIGN_LEFT)
     out.extend(FEED_LINES(4))
     out.extend(PARTIAL_CUT)
     return bytes(out)
