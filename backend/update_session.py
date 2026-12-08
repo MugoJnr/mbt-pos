@@ -47,6 +47,20 @@ def cached_installer_action(size: int, version: str, current: str, blocked) -> s
     return 'keep'
 
 
+def is_newer_release(candidate: str, running: str) -> bool:
+    """True only when candidate is a readable version strictly above running.
+
+    A blank or unreadable candidate is never treated as an update, so a bad
+    feed value cannot put the "update found" strip on screen.
+    """
+    text = str(candidate or '').strip()
+    if text[:1] in ('v', 'V'):
+        text = text[1:]
+    if not text or any(not piece.isdigit() for piece in text.split('.')):
+        return False
+    return _parse_version(text) > _parse_version(running)
+
+
 def session_view(state: str, version: str = '', percent=None, detail: str = '') -> dict:
     """Short copy for one update step. No network and no waiting."""
     ver = f"v{version}" if version else "the update"
