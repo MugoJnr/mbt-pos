@@ -1,8 +1,8 @@
 {
-    "version": "3.1.104",
-    "build": "RC-2026-12-08-v3.1.104",
+    "version": "3.1.105",
+    "build": "RC-2026-12-08-v3.1.105",
     "released": "2026-12-08",
-    "release_notes": "Expired batches now show on the Issues page, because the scan reads the expiry date that receiving stores. Decimal quantities follow the product's setting on deliveries, returns and backdated sales. The till no longer keeps the 'new update available' strip after it is already on the latest release. The Issues page groups problems by product, lists the affected receipts and batches, and one fix covers that whole product. Decimal quantities work in stock adjust, counts, receiving, restock and returns. A product with no SKU can be edited again. When a selling price is changed on the web dashboard, the open till screen shows the new price, and items already in the cart move to the new price unless the cashier typed a price by hand.",
+    "release_notes": "Receipts show the real subtotal, label returns and voids correctly, wrap long footers, and fit the barcode and the web PDF on the paper. Windows driver printing no longer adds a page number. A till registers with the Portal even when the devices table has no unique key, and Cloud Backup says when queued changes are waiting because the till is not linked. Expired batches show on the Issues page. Decimal quantities follow the product's setting. The till hides the update strip once it is already on the latest release. The Issues page groups problems by product. A product with no SKU can be edited again. A selling-price change on the web dashboard reaches the open till.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.104/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.105/MBT_POS_Setup.exe"
 }

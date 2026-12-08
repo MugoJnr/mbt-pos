@@ -451,6 +451,8 @@ class SyncManager:
             'last_error': self._last_error or state.get('last_error') or '',
             'status': self._last_status,
             'queue_depth': len(load_json(offline_queue_path(), {'items': []}).get('items') or []),
+            'outbox_pending': _pending_outbox_count(),
+            'outbox_last_error': _outbox_last_error(),
             'mbt_version': _app_version(),
             'schema_version': SCHEMA_VERSION,
             'analytics_backfill_complete': bool(backfill.get('completed_at')),
@@ -882,6 +884,39 @@ def ensure_stock_receipt_sync(conn) -> None:
     """)
 
 
+def _pending_outbox_count() -> int:
+    """Rows still waiting in sync_outbox. 0 when the table is missing."""
+    try:
+        conn = sqlite3.connect(get_db_path(), timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM sync_outbox WHERE processed_at IS NULL "
+                "AND entity_type <> 'audit_log'"
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def _outbox_last_error() -> str:
+    """The most recent reason a queued change was not accepted, if any."""
+    try:
+        conn = sqlite3.connect(get_db_path(), timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT last_error FROM sync_outbox WHERE processed_at IS NULL "
+                "AND last_error IS NOT NULL AND last_error <> '' "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return str(row[0])[:300] if row else ''
+        finally:
+            conn.close()
+    except Exception:
+        return ''
+
+
 class _DoNotUse:
     """Methods defined here are copied onto SyncManager at import."""
 
@@ -892,6 +927,23 @@ class _DoNotUse:
         token = str(ident.get('access_token') or '')
         device_id = get_or_create_device_id()
         if not org_id or not token:
+            # Say why nothing is moving. Before this the outbox just stopped
+            # with no status, which looked like a healthy idle sync.
+            waiting = _pending_outbox_count()
+            if waiting:
+                if not token:
+                    self._last_status = (
+                        f'Cloud sync is waiting: {waiting} change(s) are queued and this till '
+                        'is not signed in to MugoByte Cloud.'
+                    )
+                else:
+                    self._last_status = (
+                        f'Cloud sync is waiting: {waiting} change(s) are queued and this till '
+                        'is not linked to a Portal organisation. Sign in to MugoByte Cloud on '
+                        'this till again to link it.'
+                    )
+                self._last_error = self._last_status
+                logger.warning('Entity outbox not sent: %s', self._last_status)
             return 0
 
         conn = sqlite3.connect(get_db_path(), timeout=10)
@@ -1009,6 +1061,9 @@ class _DoNotUse:
             )
             conn.commit()
             self._last_status = f'Synced {len(event_ids)} changes'
+            # A batch went through, so an older sync failure no longer applies.
+            if str(self._last_error or '').startswith(('Entity sync failed', 'Cloud sync is waiting')):
+                self._last_error = ''
             return len(event_ids)
         except Exception as error:
             if 'rows' in locals() and rows:

@@ -138,4 +138,10 @@ def print_driver_text(printer_name: str, text: str) -> None:
     document = QTextDocument()
     document.setDefaultFont(QFont("Consolas", 9))
     document.setPlainText(text or "")
+    # With a page size set, Qt does not add its own page number at the foot
+    # of the receipt.
+    from PyQt5.QtCore import QSizeF
+    page = printer.pageRect()
+    if page.width() > 0 and page.height() > 0:
+        document.setPageSize(QSizeF(page.width(), page.height()))
     document.print_(printer)

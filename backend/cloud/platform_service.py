@@ -939,6 +939,19 @@ def _find_org_device(org_id: str, device_identifier: str) -> dict | None:
     return None
 
 
+def _find_business_device(business_id: str | None, device_identifier: str) -> dict | None:
+    """The row a till registered for its business, with or without an org."""
+    if not business_id or not device_identifier:
+        return None
+    rows = service_select(
+        'devices',
+        f'business_id=eq.{_pg_eq(business_id)}'
+        f'&device_id=eq.{_pg_eq(device_identifier)}'
+        '&select=*&order=created_at.asc&limit=1',
+    )
+    return rows[0] if rows else None
+
+
 def _device_is_revoked(device: dict | None) -> bool:
     """True when an admin explicitly rejected or deactivated the device."""
     if not device:
@@ -1032,7 +1045,45 @@ def register_or_refresh_device(
         })
         return row
 
-    # New device: register and approve atomically in a single upsert.
+    # New device for this org. A till that first registered through the
+    # legacy backup path has a row for its business with no org_id. Link that
+    # row instead of inserting a second one. The live table has no unique key
+    # on (business_id, device_id), so an on_conflict upsert is refused (400).
+    legacy = _find_business_device(business_id, device_id) if business_id else None
+    if legacy and legacy.get('org_id') not in (None, '', org_id):
+        legacy = None
+    if legacy:
+        if _device_is_revoked(legacy):
+            service_update('devices', f'id=eq.{_pg_eq(legacy["id"])}', patch)
+            row = {**legacy, **patch}
+            _log_device_event(org_id, legacy['id'], 'registered', actor_user_id, {
+                'device_id': device_id,
+                'computer_name': name,
+                'approval_status': legacy.get('approval_status'),
+                'revoked': True,
+                'linked_legacy_row': True,
+            })
+            return row
+        link = {
+            **patch,
+            'approval_status': 'approved',
+            'approved_at': now,
+            'approved_by': actor_user_id,
+            'rejected_at': None,
+            'deactivated_at': None,
+            'is_active': True,
+        }
+        service_update('devices', f'id=eq.{_pg_eq(legacy["id"])}', link)
+        row = {**legacy, **link}
+        _log_device_event(org_id, legacy['id'], 'approved', actor_user_id, {
+            'device_id': device_id,
+            'computer_name': name,
+            'mbt_version': mbt_version,
+            'approval_status': 'approved',
+            'linked_legacy_row': True,
+        })
+        return row
+
     row = {
         **patch,
         'device_id': device_id,
@@ -1041,7 +1092,7 @@ def register_or_refresh_device(
         'approved_by': actor_user_id,
         'is_active': True,
     }
-    inserted = service_insert('devices', row, upsert=True, on_conflict='business_id,device_id')
+    inserted = service_insert('devices', row)
     if isinstance(inserted, list):
         inserted = inserted[0] if inserted else row
     if not isinstance(inserted, dict):

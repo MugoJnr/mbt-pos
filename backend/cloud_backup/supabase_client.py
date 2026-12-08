@@ -415,12 +415,30 @@ class SupabaseClient:
         # PostgREST 'now()' as string won't work — use ISO from client
         from datetime import datetime, timezone
         row['last_seen_at'] = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        return self.rest_insert(
-            'devices',
-            row,
-            upsert=True,
-            on_conflict='business_id,device_id',
-        )
+        # The live devices table has no unique key on (business_id, device_id),
+        # so an on_conflict upsert is refused with 400 (42P10). Update the
+        # existing row first and insert only when there is none. The update
+        # never sets is_active, so a revoked device stays revoked.
+        from backend.cloud.pgrest import eq_value
+        query = f'business_id=eq.{eq_value(business_id)}&device_id=eq.{eq_value(device_id)}'
+        touch = {key: row[key] for key in ('hostname', 'platform', 'mbt_version', 'last_seen_at')}
+
+        def _touch():
+            h = self._authed_headers(prefer='return=representation')
+            r = self._session.patch(
+                self._url(f'/rest/v1/devices?{query}'),
+                headers=h,
+                json=touch,
+                timeout=DEFAULT_TIMEOUT,
+            )
+            if r.status_code >= 400:
+                self._raise(r, 'Update devices')
+            return r.json() if r.content else []
+
+        updated = self.with_auth_retry(_touch)
+        if isinstance(updated, list) and updated:
+            return updated
+        return self.rest_insert('devices', row)
 
     def insert_backup_meta(self, meta: dict) -> dict:
         try:
