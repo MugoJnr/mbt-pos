@@ -5,6 +5,7 @@ MugoByte Technologies | mugobyte.com
 Admin-only panel showing license status, subscription details,
 activation controls, and device binding information.
 """
+import logging
 import os
 import sys
 from datetime import datetime
@@ -20,6 +21,14 @@ if PROJECT_ROOT not in sys.path:
 from desktop.utils.theme import C, RADIUS, qss_alpha
 from desktop.utils.widgets import (PrimaryBtn, SecondaryBtn, SuccessBtn, DangerBtn,
                                     page_layout, Card, H2, Badge, GhostBtn, PageChrome)
+
+
+_log = logging.getLogger('mbt.license_tab')
+
+
+class _ActivationBridge(QObject):
+    """Carries the activation result from the worker to the GUI thread."""
+    finished = pyqtSignal(object)
 
 
 # ── State styling map (Lovable semantic tokens — read C at render time) ────────
@@ -496,16 +505,53 @@ class LicenseTab(QWidget):
         if not self.license_service:
             self._set_result("Licence service not running.", error=True)
             return
+        # One activation at a time. The button is disabled while it runs, but
+        # Enter in the key box would still reach here (3.1.107).
+        if getattr(self, '_activating', False):
+            return
+        self._activating = True
 
         self.activate_btn.setEnabled(False)
         self.activate_btn.setText("Activating…")
-        QApplication.processEvents()
+        svc = self.license_service
+
+        # Same activate_key() call, same checks and messages as before. It used
+        # to run on the GUI thread, which froze the till for 45-90 s when the
+        # Portal could not be reached (3.1.107). The worker only calls it; the
+        # result comes back to the GUI thread through a queued Qt signal.
+        bridge = _ActivationBridge()
+        bridge.finished.connect(self._on_activation_finished)
+        self._activation_bridge = bridge
+
+        def work():
+            try:
+                ok, msg = svc.activate_key(key)
+                payload = {'ok': bool(ok), 'msg': msg}
+            except Exception as exc:  # old code let this escape to Qt's hook
+                _log.exception('Licence activation raised')
+                payload = {'ok': False, 'msg': None, 'error': str(exc)}
+            try:
+                bridge.finished.emit(payload)
+            except RuntimeError:
+                pass  # application shutting down
+
+        import threading
+        threading.Thread(target=work, name='LicenseActivate', daemon=True).start()
+
+    def _on_activation_finished(self, payload):
+        """GUI thread: show the result exactly as the synchronous code did."""
+        from desktop.utils.lifecycle import is_alive
+        self._activating = False
+        self._activation_bridge = None
+        if not is_alive(self) or not is_alive(getattr(self, 'activate_btn', None)):
+            return  # tab closed while the call ran; licence state is already saved
         try:
-            ok, msg = self.license_service.activate_key(key)
-            self._set_result(msg, error=not ok)
-            if ok:
-                self.key_input.clear()
-                self.refresh()
+            if payload.get('msg') is not None:
+                ok = bool(payload.get('ok'))
+                self._set_result(payload['msg'], error=not ok)
+                if ok:
+                    self.key_input.clear()
+                    self.refresh()
         finally:
             self.activate_btn.setEnabled(True)
             self.activate_btn.setText("ACTIVATE LICENSE")
