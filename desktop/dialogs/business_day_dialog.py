@@ -68,6 +68,8 @@ class BusinessDaySalesDialog(QDialog):
         lay.addWidget(hint)
 
         self._tbl = QTableWidget(0, 6)
+        from desktop.utils.widgets import install_batched_headers
+        install_batched_headers(self._tbl)
         self._tbl.setHorizontalHeaderLabels(
             ['Receipt', 'Time', 'Cashier', 'Total', 'Pay', 'Status'])
         self._tbl.setSelectionBehavior(QAbstractItemView.SelectRows)

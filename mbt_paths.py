@@ -46,7 +46,8 @@ def get_project_root() -> str:
     # and %LOCALAPPDATA%.
     appdata = _user_data_root()
     appdata_db = os.path.join(appdata, 'data', 'mbt_pos.db')
-    if _db_has_shop_data(appdata_db):
+    if appdata_db in _HAS_DATA or _db_has_shop_data(appdata_db):
+        _HAS_DATA.add(appdata_db)
         return ensure_data_dirs(appdata)
     return os.path.dirname(os.path.abspath(__file__))
 
@@ -84,11 +85,31 @@ def get_init_flag_path() -> str:
     return os.path.join(get_data_dir(), '.initialized')
 
 
+# get_project_root() runs on almost every database open and settings read.
+# The legacy-data check opened the shop database and counted three tables,
+# and the path marker was rewritten, on every one of those calls. On a slow
+# shop PC that disk work, repeated hundreds of times a minute, made the till
+# crawl (3.1.107). Both are needed once per process, so remember them.
+_MIGRATION_SETTLED = set()
+_MARKER_WRITTEN = set()
+_HAS_DATA = set()
+
+
+def _root_key(root: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(root))
+    except Exception:
+        return str(root)
+
+
 def ensure_data_dirs(root: str = None) -> str:
     root = root or get_project_root()
     for name in ('logs', 'data', 'config', 'exports', 'backups'):
         os.makedirs(os.path.join(root, name), exist_ok=True)
-    _write_path_marker(root)
+    key = _root_key(root)
+    if key not in _MARKER_WRITTEN:
+        _write_path_marker(root)
+        _MARKER_WRITTEN.add(key)
     return root
 
 
@@ -144,10 +165,23 @@ def _copy_tree_files(src_dir: str, dst_dir: str):
 
 
 def _migrate_legacy_data(canonical_root: str):
-    """If canonical store is empty, import data from old portable exe folders."""
+    """If canonical store is empty, import data from old portable exe folders.
+
+    Runs the real check once per process and data root. A copy that failed is
+    tried again on the next call.
+    """
+    key = _root_key(canonical_root)
+    if key in _MIGRATION_SETTLED:
+        return
+    if _migrate_legacy_data_once(canonical_root):
+        _MIGRATION_SETTLED.add(key)
+
+
+def _migrate_legacy_data_once(canonical_root: str) -> bool:
+    """Returns False only when a copy from an old folder failed."""
     canonical_db = os.path.join(canonical_root, 'data', 'mbt_pos.db')
     if _db_has_shop_data(canonical_db):
-        return
+        return True
 
     exe_dir = os.path.dirname(sys.executable)
     legacy_roots = []
@@ -160,6 +194,7 @@ def _migrate_legacy_data(canonical_root: str):
     if roaming not in legacy_roots and roaming != canonical_root:
         legacy_roots.append(roaming)
 
+    failed = False
     for leg_root in legacy_roots:
         if os.path.normcase(leg_root) == os.path.normcase(canonical_root):
             continue
@@ -173,6 +208,8 @@ def _migrate_legacy_data(canonical_root: str):
                     os.path.join(leg_root, sub),
                     os.path.join(canonical_root, sub),
                 )
-            return
+            return True
         except Exception as e:
             logger.warning('Data migration failed from %s: %s', leg_root, e)
+            failed = True
+    return not failed

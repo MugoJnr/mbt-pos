@@ -135,4 +135,11 @@ def clear_session_tokens() -> None:
     ident = load_identity()
     ident['access_token'] = ''
     ident['refresh_token'] = ''
+    # save_identity() keeps an existing *_protected copy when the plain value
+    # is empty (so a token this PC cannot decrypt is not thrown away).  That
+    # meant Log out left the encrypted session on disk and the next load
+    # decrypted it again: the till stayed signed in.  Blank the stored copies
+    # too so Log out really ends the session (3.1.107).
+    ident['access_token_protected'] = ''
+    ident['refresh_token_protected'] = ''
     save_identity(ident)

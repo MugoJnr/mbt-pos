@@ -27,7 +27,24 @@ def _try_psutil():
         return None
 
 
+# PRAGMA quick_check reads the whole database (0.7s on a 30k-sale shop here,
+# far more on a slow disk) and the Accounting tab runs it on the GUI thread on
+# every refresh.  The answer barely changes, so reuse it for a few minutes.
+_DB_CHECK_CACHE: Dict[str, Any] = {}
+_DB_CHECK_TTL_S = 300.0
+
+
 def _check_database(db_path: str) -> Dict[str, Any]:
+    hit = _DB_CHECK_CACHE.get(db_path)
+    if hit and (time.time() - hit[0]) < _DB_CHECK_TTL_S:
+        return dict(hit[1])
+    res = _check_database_uncached(db_path)
+    if res.get('ok'):
+        _DB_CHECK_CACHE[db_path] = (time.time(), dict(res))
+    return res
+
+
+def _check_database_uncached(db_path: str) -> Dict[str, Any]:
     t0 = time.time()
     try:
         if not os.path.isfile(db_path):
@@ -100,6 +117,13 @@ def _check_memory() -> Dict[str, Any]:
         return {'ok': True, 'score': 80, 'detail': str(e)[:100], 'stub': True}
 
 
+def _quiet_check_now(conn) -> None:
+    try:
+        conn.check_now()
+    except Exception:
+        pass
+
+
 def _check_ai() -> Dict[str, Any]:
     configured = is_ai_configured()
     if not configured:
@@ -111,11 +135,19 @@ def _check_ai() -> Dict[str, Any]:
     conn = get_connectivity()
     online = bool(conn.online)
     if not online:
-        # Soft recheck once
-        try:
-            online = conn.check_now()
-        except Exception:
-            online = False
+        # Soft recheck once.  check_now() can take ~7s offline (1s network
+        # probe + 6s HTTP); the Accounting tab calls this on the GUI thread, so
+        # there we only start the recheck in the background and report the
+        # current state (3.1.107 hang fix).  Worker callers still wait.
+        import threading
+        if threading.current_thread() is threading.main_thread():
+            threading.Thread(target=_quiet_check_now, args=(conn,),
+                             daemon=True, name='AI-HealthRecheck').start()
+        else:
+            try:
+                online = conn.check_now()
+            except Exception:
+                online = False
     return {
         'ok': True, 'score': 100 if online else 60,
         'detail': 'AI online' if online else 'AI configured but offline',

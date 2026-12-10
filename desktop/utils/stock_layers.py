@@ -57,6 +57,12 @@ def ensure_cost_layers(db) -> None:
             reversed INTEGER DEFAULT 0
         )"""
     )
+    # Every sale, return and report looks uses up by sale. Without this index
+    # each lookup read the whole table, which grows with every sale (3.1.107).
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cost_layer_uses_sale "
+        "ON cost_layer_uses(sale_id, product_id)"
+    )
 
 
 def add_layer(db, product_id: int, qty: float, unit_cost: float,
@@ -545,6 +551,19 @@ def stamp_sale_costs(db, sale_id) -> int:
         for row in uses
     }
     changed = 0
+    for item_id, unit, take, line_cost in _allocate_sale_lines(items, remaining):
+        if _write_sale_item_cost(db, item_id, unit, take, line_cost):
+            changed += 1
+    return changed
+
+
+def _allocate_sale_lines(items, remaining):
+    """Share each product's FIFO uses across its lines, in line order.
+
+    ``items`` rows are (id, product_id, quantity, returned_qty); ``remaining``
+    maps product_id to [qty, cost] and is used up. Yields
+    (item_id, unit_cost, costed_qty, line_cost) for every line.
+    """
     for item in items:
         item_id = int(_cost_value(item, 0, 'id'))
         product_id = _cost_value(item, 1, 'product_id')
@@ -553,8 +572,7 @@ def stamp_sale_costs(db, sale_id) -> int:
         net = round(quantity - returned, 4) if quantity > 0 else 0.0
         pool = remaining.get(int(product_id)) if product_id not in (None, '') else None
         if net <= 0.0001 or not pool or pool[0] <= 0.0001:
-            if _write_sale_item_cost(db, item_id, None, 0.0, None):
-                changed += 1
+            yield item_id, None, 0.0, None
             continue
         take = round(min(net, pool[0]), 4)
         if take + 0.0001 >= pool[0]:
@@ -566,9 +584,7 @@ def stamp_sale_costs(db, sale_id) -> int:
             pool[0] = round(pool[0] - take, 4)
             pool[1] = round(pool[1] - part_cost, 4)
         unit = round(part_cost / take, 4) if take else None
-        if _write_sale_item_cost(db, item_id, unit, take, round(part_cost, 4)):
-            changed += 1
-    return changed
+        yield item_id, unit, take, round(part_cost, 4)
 
 
 def backfill_sale_line_costs(db) -> dict:
@@ -581,15 +597,48 @@ def backfill_sale_line_costs(db) -> dict:
     if 'sale_items' not in tables or 'cost_layer_uses' not in tables:
         return {'sales': 0, 'updated': 0}
     ensure_sale_item_cost_columns(db)
-    sale_ids = [
-        row[0] for row in db.execute(
-            "SELECT DISTINCT sale_id FROM sale_items WHERE sale_id IS NOT NULL"
-        ).fetchall()
-    ]
+    ensure_cost_layers(db)
+    # This runs on every start (init_db). It used to stamp one sale at a time,
+    # five queries per sale with no index on cost_layer_uses.sale_id: 30,000
+    # sales took over a minute before the till opened (3.1.107). Same rules,
+    # now two reads for the whole shop and a write only where a line differs.
+    uses = {}
+    for sale_id, product_id, qty, cost in db.execute(
+        "SELECT sale_id, product_id, COALESCE(SUM(quantity), 0), "
+        "COALESCE(SUM(quantity * unit_cost), 0) "
+        "FROM cost_layer_uses "
+        "WHERE sale_id IS NOT NULL AND COALESCE(reversed, 0)=0 "
+        "GROUP BY sale_id, product_id"
+    ).fetchall():
+        try:
+            uses.setdefault(int(sale_id), {})[int(product_id)] = [
+                round(float(qty or 0), 4), round(float(cost or 0), 4)]
+        except (TypeError, ValueError):
+            continue
+    by_sale = {}
+    for row in db.execute(
+        "SELECT id, product_id, quantity, COALESCE(returned_qty, 0), "
+        "sale_id, unit_cost, costed_qty, line_cost "
+        "FROM sale_items WHERE sale_id IS NOT NULL ORDER BY sale_id, id"
+    ).fetchall():
+        by_sale.setdefault(row[4], []).append(row)
     updated = 0
-    for sale_id in sale_ids:
-        updated += stamp_sale_costs(db, sale_id)
-    return {'sales': len(sale_ids), 'updated': updated}
+    for sale_id, items in by_sale.items():
+        try:
+            remaining = uses.get(int(sale_id), {})
+        except (TypeError, ValueError):
+            remaining = {}
+        current = {int(r[0]): (r[5], r[6], r[7]) for r in items}
+        for item_id, unit, take, line_cost in _allocate_sale_lines(
+                [r[:4] for r in items], remaining):
+            if _costs_match(current[item_id], unit, take, line_cost):
+                continue
+            db.execute(
+                "UPDATE sale_items SET unit_cost=?, costed_qty=?, line_cost=? WHERE id=?",
+                (unit, take, line_cost, item_id),
+            )
+            updated += 1
+    return {'sales': len(by_sale), 'updated': updated}
 
 
 def period_profit(db, start: str, end: str) -> dict:

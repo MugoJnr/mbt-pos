@@ -371,6 +371,7 @@ class InventoryTab(QWidget):
             ['Name', 'SKU', 'Category', 'Price', 'Cost', 'Stock', 'Unit', 'Actions'],
             stretch_col=0, row_height=56)
         self._tbl.cellClicked.connect(self._on_cell_clicked)
+        self._tbl.verticalScrollBar().valueChanged.connect(self._schedule_visible_row_widgets)
         self._tbl.setAlternatingRowColors(False)  # zebra via BackgroundRole only
         hdr = self._tbl.horizontalHeader()
         hdr.setSectionsClickable(True)
@@ -436,6 +437,7 @@ class InventoryTab(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._fit_columns)
+        self._schedule_visible_row_widgets()
 
     def apply_theme(self, is_light=None):
         """Retint chrome + table after ThemeManager.apply (no DB reload).
@@ -478,6 +480,7 @@ class InventoryTab(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._fit_columns)
+        self._schedule_visible_row_widgets()
 
     def _lock_page_width(self):
         """Keep the inventory page inside the window.
@@ -743,11 +746,20 @@ class InventoryTab(QWidget):
 
     def _populate_rows(self, prods):
         self._tbl.setRowCount(0)
+        self._rows_with_widgets = set()
+        self._row_products = list(prods)
         cfg  = self.config_getter() or {}
         cur  = cfg.get('currency_symbol', 'KES')
         low  = 0
         can_edit   = has_permission(self.user, 'inventory.edit_info')
         can_delete = has_permission(self.user, 'inventory.delete')
+        self._row_perms = (can_edit, can_delete)
+        # has_permission reads the user's live permissions from the database.
+        # It was asked once per row (4,000 database opens for 4,000 products);
+        # one answer per fill is still fresh (3.1.107).
+        self._see_cost_now = has_permission(self.user, 'inventory.view_cost')
+        # One resize instead of one insertRow per product.
+        self._tbl.setRowCount(len(prods))
 
         for i, p in enumerate(prods):
             try:
@@ -757,7 +769,8 @@ class InventoryTab(QWidget):
                     low += 1
             except Exception as e:
                 _log.warning(f"Skipping product row {p.get('id')}: {e}")
-                self._tbl.insertRow(i)
+                if i >= self._tbl.rowCount():
+                    self._tbl.insertRow(i)
                 self._tbl.setItem(i, 0, tbl_item(p.get('name', '?') or '?'))
                 self._tbl.setItem(i, 5, tbl_center('\u2014', C['warn']))
 
@@ -781,9 +794,11 @@ class InventoryTab(QWidget):
         for i, p in enumerate(prods):
             if _safe_float(p.get('stock'), 0) <= 0:
                 self._apply_zero_stock_row(i)
+        self._schedule_visible_row_widgets()
 
     def _populate_row(self, i, p, cur, can_edit, can_delete):
-        self._tbl.insertRow(i)
+        if i >= self._tbl.rowCount():
+            self._tbl.insertRow(i)
         from desktop.utils.inventory_filters import stock_band
         stock = _safe_float(p.get('stock'), 0)
         band = stock_band(p)
@@ -808,6 +823,86 @@ class InventoryTab(QWidget):
         name_item = tbl_item(name, tone='text')
         name_item.setToolTip(raw_name if raw_name != name else name)
         self._tbl.setItem(i, 0, name_item)
+
+        sku_item = tbl_item(sku if sku else '—', tone='text2' if not sku else 'text')
+        sku_item.setToolTip(sku or 'No SKU')
+        self._tbl.setItem(i, 1, sku_item)
+
+        cat_tone = 'text2' if cat_label == 'Uncategorised' else 'text'
+        cat_item = tbl_item(cat_label, tone=cat_tone)
+        cat_item.setToolTip(cat_tip or cat_label)
+        self._tbl.setItem(i, 2, cat_item)
+
+        if _safe_float(p.get('price')) <= 0.009:
+            price_item = tbl_right('—', tone='muted')
+            price_item.setToolTip('No sell price set')
+        else:
+            price_item = tbl_right(price_s, tone='gold')
+            price_item.setToolTip(price_s)
+        self._tbl.setItem(i, 3, price_item)
+
+        see_cost = getattr(self, '_see_cost_now', None)
+        if see_cost is None:
+            see_cost = has_permission(self.user, 'inventory.view_cost')
+        if not see_cost:
+            cost_item = tbl_right('—', tone='muted')
+            cost_item.setToolTip('Cost is visible to a manager or administrator')
+        elif _safe_float(p.get('cost_price')) <= 0.009:
+            cost_item = tbl_right('—', tone='muted')
+            cost_item.setToolTip('No cost set')
+        else:
+            cost_item = tbl_right(cost_s, tone='text')
+            cost_item.setToolTip(cost_s)
+        self._tbl.setItem(i, 4, cost_item)
+
+        stk_s = _fmt_stock(stock, unit)
+        if is_zero:
+            tip = f'Out of stock · {stk_s} {unit}'
+            stk_item = _stock_item('OUT', 'err', tip)
+        elif is_low:
+            tip = f'{stk_s} {unit} · low stock'
+            stk_item = _stock_item(stk_s, 'warn', tip)
+        else:
+            tip = f'{stk_s} {unit}'
+            stk_item = _stock_item(stk_s, 'ok', tip)
+        self._tbl.setItem(i, 5, stk_item)
+
+        unit_item = tbl_center(unit, tone='text2')
+        unit_item.setToolTip(unit)
+        self._tbl.setItem(i, 6, unit_item)
+
+        action = tbl_center('', tone='text')
+        action.setData(Qt.UserRole, p.get('id'))
+        action.setData(Qt.UserRole + 1, bool(can_edit))
+        action.setData(Qt.UserRole + 2, bool(can_delete))
+        self._tbl.setItem(i, 7, action)
+        apply_table_row_backgrounds(self._tbl, row=i)
+        if i < self._EAGER_WIDGET_ROWS:
+            self._build_row_widgets(i, p, can_edit, can_delete)
+        if is_zero:
+            self._apply_zero_stock_row(i)
+
+    # Each row carries two small widgets (photo + name, Remove/More). Qt slows
+    # down sharply as index widgets pile up: 4,000 products took minutes to open
+    # on a fast PC. Rows get their widgets when they scroll into view; until then
+    # the Actions cell opens the same menu through _on_cell_clicked (3.1.107).
+    _EAGER_WIDGET_ROWS = 40
+    _WIDGET_ROW_MARGIN = 25
+
+    def _build_row_widgets(self, i, p, can_edit, can_delete):
+        built = getattr(self, '_rows_with_widgets', None)
+        if built is None:
+            built = self._rows_with_widgets = set()
+        if i in built:
+            return
+        built.add(i)
+        from desktop.utils.display_category import normalize_product_name
+        raw_name = p.get('name', '') or ''
+        name = normalize_product_name(raw_name)
+        name_item = self._tbl.item(i, 0)
+        if name_item is None:
+            name_item = tbl_item(name, tone='text')
+            self._tbl.setItem(i, 0, name_item)
         try:
             from desktop.utils.product_photo import ProductPhotoTile
             tile = ProductPhotoTile(p.get('image_path') or '', size=36)
@@ -847,57 +942,6 @@ class InventoryTab(QWidget):
             self._tbl.setCellWidget(i, 0, name_wrap)
         except Exception:
             _log.exception('Product photo tile failed')
-
-        sku_item = tbl_item(sku if sku else '—', tone='text2' if not sku else 'text')
-        sku_item.setToolTip(sku or 'No SKU')
-        self._tbl.setItem(i, 1, sku_item)
-
-        cat_tone = 'text2' if cat_label == 'Uncategorised' else 'text'
-        cat_item = tbl_item(cat_label, tone=cat_tone)
-        cat_item.setToolTip(cat_tip or cat_label)
-        self._tbl.setItem(i, 2, cat_item)
-
-        if _safe_float(p.get('price')) <= 0.009:
-            price_item = tbl_right('—', tone='muted')
-            price_item.setToolTip('No sell price set')
-        else:
-            price_item = tbl_right(price_s, tone='gold')
-            price_item.setToolTip(price_s)
-        self._tbl.setItem(i, 3, price_item)
-
-        see_cost = has_permission(self.user, 'inventory.view_cost')
-        if not see_cost:
-            cost_item = tbl_right('—', tone='muted')
-            cost_item.setToolTip('Cost is visible to a manager or administrator')
-        elif _safe_float(p.get('cost_price')) <= 0.009:
-            cost_item = tbl_right('—', tone='muted')
-            cost_item.setToolTip('No cost set')
-        else:
-            cost_item = tbl_right(cost_s, tone='text')
-            cost_item.setToolTip(cost_s)
-        self._tbl.setItem(i, 4, cost_item)
-
-        stk_s = _fmt_stock(stock, unit)
-        if is_zero:
-            tip = f'Out of stock · {stk_s} {unit}'
-            stk_item = _stock_item('OUT', 'err', tip)
-        elif is_low:
-            tip = f'{stk_s} {unit} · low stock'
-            stk_item = _stock_item(stk_s, 'warn', tip)
-        else:
-            tip = f'{stk_s} {unit}'
-            stk_item = _stock_item(stk_s, 'ok', tip)
-        self._tbl.setItem(i, 5, stk_item)
-
-        unit_item = tbl_center(unit, tone='text2')
-        unit_item.setToolTip(unit)
-        self._tbl.setItem(i, 6, unit_item)
-
-        action = tbl_center('', tone='text')
-        action.setData(Qt.UserRole, p.get('id'))
-        action.setData(Qt.UserRole + 1, bool(can_edit))
-        action.setData(Qt.UserRole + 2, bool(can_delete))
-        self._tbl.setItem(i, 7, action)
         actions = QWidget()
         actions.setStyleSheet('background:transparent;')
         actions.setMinimumWidth(0)
@@ -939,8 +983,38 @@ class InventoryTab(QWidget):
         actions_row.addWidget(more, 0, Qt.AlignCenter)
         self._tbl.setCellWidget(i, 7, actions)
         apply_table_row_backgrounds(self._tbl, row=i)
-        if is_zero:
-            self._apply_zero_stock_row(i)
+
+    def _schedule_visible_row_widgets(self, *_args):
+        t = getattr(self, '_row_widget_timer', None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(30)
+            t.timeout.connect(self._build_visible_row_widgets)
+            self._row_widget_timer = t
+        t.start()
+
+    def _build_visible_row_widgets(self):
+        prods = getattr(self, '_row_products', None) or []
+        if not prods:
+            return
+        tbl = self._tbl
+        first = tbl.rowAt(0)
+        last = tbl.rowAt(max(0, tbl.viewport().height() - 1))
+        if first < 0:
+            first = 0
+        if last < 0:
+            last = min(len(prods) - 1, first + 30)
+        lo = max(0, first - self._WIDGET_ROW_MARGIN)
+        hi = min(len(prods) - 1, tbl.rowCount() - 1, last + self._WIDGET_ROW_MARGIN)
+        can_edit, can_delete = getattr(self, '_row_perms', (False, False))
+        built = getattr(self, '_rows_with_widgets', set())
+        for r in range(lo, hi + 1):
+            if r not in built:
+                try:
+                    self._build_row_widgets(r, prods[r], can_edit, can_delete)
+                except Exception:
+                    _log.exception('Inventory row widgets failed')
 
     def _open_row_menu(self, pid, can_edit, can_delete, anchor):
         if not pid:

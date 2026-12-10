@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-08-v3.1.106"
-APP_VERSION   = "3.1.106"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-10-v3.1.107"
+APP_VERSION   = "3.1.107"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -1117,7 +1117,10 @@ class MainWindow(QMainWindow):
         if tid == 'sales':
             if hasattr(w, 'sale_completed'):
                 if 'dashboard' in self._tabs and hasattr(self._tabs['dashboard'], '_load'):
-                    w.sale_completed.connect(self._tabs['dashboard']._load)
+                    _dash = self._tabs['dashboard']
+                    # Only reload when the dashboard is on screen; it reloads
+                    # itself when opened (3.1.107: was a stall after every sale).
+                    w.sale_completed.connect(getattr(_dash, 'load_if_visible', _dash._load))
                 # reports may not exist yet ? reconnect in _ensure_tab('reports') if needed
             if hasattr(w, 'theme_changed'):
                 w.theme_changed.connect(self._apply_app_theme)
@@ -3013,16 +3016,28 @@ class MainWindow(QMainWindow):
         self._conn_lbl.setStyleSheet(
             f"color:{C['ok'] if ok else C['err']}; font-size:13px; font-weight:700;")
         if ok:
+            # needs_auto_cloudflare_setup() does a network probe (up to 1s per
+            # host) and, on Windows, runs tasklist.  It used to run here on the
+            # GUI thread every time the connection came back, so a flaky router
+            # froze the till each flip.  Decide on the worker (3.1.107).
+            def _cf_reconnect():
+                try:
+                    from backend.cloudflare_setup import (
+                        needs_auto_cloudflare_setup, run_auto_cloudflare_setup,
+                    )
+                    need, _ = needs_auto_cloudflare_setup()
+                    if need:
+                        run_auto_cloudflare_setup()
+                except Exception:
+                    pass
             try:
-                from backend.cloudflare_setup import (
-                    needs_auto_cloudflare_setup, run_auto_cloudflare_setup,
-                )
-                need, _ = needs_auto_cloudflare_setup()
-                if need:
-                    threading.Thread(
-                        target=run_auto_cloudflare_setup,
+                if not getattr(self, '_cf_reconnect_busy', None) or \
+                        not self._cf_reconnect_busy.is_alive():
+                    self._cf_reconnect_busy = threading.Thread(
+                        target=_cf_reconnect,
                         daemon=True, name='AutoCloudflareReconnect',
-                    ).start()
+                    )
+                    self._cf_reconnect_busy.start()
             except Exception:
                 pass
 

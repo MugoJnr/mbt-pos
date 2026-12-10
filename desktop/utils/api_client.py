@@ -373,7 +373,7 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
             repair_uncosted_stocktake_shortages(conn)
         except Exception:
             logger.exception('stocktake cost repair skipped')
-    _ensure_permission_columns(conn)
+    _ensure_permission_columns(conn, db_path)
     return conn
 
 
@@ -402,12 +402,38 @@ def _scroll_interval(value, strict: bool = False) -> int:
     return interval
 
 
-def _ensure_permission_columns(conn) -> None:
+# Database files whose users table already has every permission column.
+# The check ran a PRAGMA on every connection, thousands of times when a screen
+# fills a long list (3.1.107). Keyed by path and file identity, so a replaced
+# database file is checked again.
+_PERMISSION_COLUMNS_OK = set()
+
+
+def _db_file_key(path):
+    try:
+        if not path:
+            return None
+        st = os.stat(path)
+        return (path, getattr(st, 'st_ino', 0), getattr(st, 'st_dev', 0))
+    except Exception:
+        return None
+
+
+def _ensure_permission_columns(conn, db_path=None) -> None:
+    key = _db_file_key(db_path)
+    if key is not None and key in _PERMISSION_COLUMNS_OK:
+        return
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
     except Exception:
         return
     if not cols:
+        return
+    if key is not None and {
+        'permission_grants', 'permission_denials', 'permission_modes',
+        'capability_customized', 'wheel_scroll_interval',
+    } <= cols:
+        _PERMISSION_COLUMNS_OK.add(key)
         return
     if "permission_grants" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN permission_grants TEXT DEFAULT '[]'")

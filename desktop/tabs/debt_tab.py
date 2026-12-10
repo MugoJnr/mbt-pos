@@ -775,18 +775,83 @@ class _CustomersTab(QWidget):
                     or q in (c.get('phone') or '').lower()]
         self._populate(filtered)
 
+    # Each customer row carries a widget with 2-3 styled buttons.  Building
+    # them for every customer made the Customers list take over a second per
+    # fill (and per search keystroke) on a 2,000-customer shop.  Rows get their
+    # buttons when they scroll into view (3.1.107), same as Inventory.
+    _EAGER_WIDGET_ROWS = 40
+    _WIDGET_ROW_MARGIN = 25
+
     def _populate(self, custs):
         cur = self.p._currency
         self._tbl.setRowCount(0)
+        # Asked once per fill, not once per customer: has_permission opens the
+        # database each time (3.1.107 slow-PC fix).
+        can_collect = has_permission(self.p.user, 'debt.collect')
+        self._can_collect_now = can_collect
+        self._rows_custs = list(custs)
+        self._rows_built = set()
+        self._tbl.setRowCount(len(custs))
         for i, c in enumerate(custs):
-            self._tbl.insertRow(i)
             self._tbl.setItem(i, 0, tbl_item(c.get('name', '')))
             bal = float(c.get('total_outstanding', 0))
             self._tbl.setItem(i, 1, tbl_right(_fmt(bal, cur),
                                                C['err'] if bal > 0 else C['text']))
             self._tbl.setItem(i, 2, tbl_center(str(c.get('open_invoices', 0))))
             self._tbl.setItem(i, 3, tbl_item(c.get('phone', '') or ''))
+            if i < self._EAGER_WIDGET_ROWS:
+                self._build_row_widget(i, c, can_collect)
+        self._schedule_visible_row_widgets()
 
+    def _schedule_visible_row_widgets(self, *_args):
+        t = getattr(self, '_row_widget_timer', None)
+        if t is None:
+            from PyQt5.QtCore import QTimer
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(30)
+            t.timeout.connect(self._build_visible_row_widgets)
+            self._row_widget_timer = t
+            try:
+                self._tbl.verticalScrollBar().valueChanged.connect(
+                    self._schedule_visible_row_widgets)
+            except Exception:
+                pass
+        t.start()
+
+    def _build_visible_row_widgets(self):
+        custs = getattr(self, '_rows_custs', None) or []
+        n = min(len(custs), self._tbl.rowCount())
+        if not n:
+            return
+        vp = self._tbl.viewport()
+        first = self._tbl.rowAt(0)
+        last = self._tbl.rowAt(max(0, vp.height() - 1))
+        first = 0 if first < 0 else first
+        last = n - 1 if last < 0 else last
+        lo = max(0, first - self._WIDGET_ROW_MARGIN)
+        hi = min(n - 1, last + self._WIDGET_ROW_MARGIN)
+        can_collect = getattr(self, '_can_collect_now', False)
+        for i in range(lo, hi + 1):
+            if i not in self._rows_built:
+                self._build_row_widget(i, custs[i], can_collect)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_visible_row_widgets()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_visible_row_widgets()
+
+    def _build_row_widget(self, i, c, can_collect):
+        built = getattr(self, '_rows_built', None)
+        if built is None:
+            built = self._rows_built = set()
+        if i in built:
+            return
+        built.add(i)
+        if True:
             # Actions
             cell = QWidget(); cell.setStyleSheet('background:transparent;')
             cl   = QHBoxLayout(cell); cl.setContentsMargins(4, 2, 4, 2); cl.setSpacing(6)
@@ -805,7 +870,7 @@ class _CustomersTab(QWidget):
                 lambda _, cid=c['id']: self._open_ledger(cid))
             cl.addWidget(ledger_btn)
 
-            if float(c.get('total_outstanding') or 0) > 0.009 and has_permission(self.p.user, 'debt.collect'):
+            if float(c.get('total_outstanding') or 0) > 0.009 and can_collect:
                 pay_btn = QPushButton('Receive')
                 pay_btn.setMinimumHeight(34)
                 pay_btn.setMinimumWidth(78)

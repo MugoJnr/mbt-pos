@@ -15,7 +15,7 @@ class DiagnosticsTab(QWidget):
         super().__init__()
         self.api=api; self.user=user; self.db_path=db_path; self.config_getter=config_getter
         self._engine=None; self._build(); self._init_engine()
-        self._t=QTimer(self); self._t.timeout.connect(self.refresh); self._t.start(30000)
+        self._t=QTimer(self); self._t.timeout.connect(self._refresh_if_visible); self._t.start(30000)
 
     def _init_engine(self):
         try:
@@ -133,21 +133,88 @@ class DiagnosticsTab(QWidget):
     def on_show(self): self.refresh(); QTimer.singleShot(200, self.run_check)
     def refresh(self): self._load_blog(); self._load_slog()
 
+    def _refresh_if_visible(self):
+        # The 30s log refresh used to run even while the cashier was selling
+        # (3.1.107); on_show() refreshes when the tab is opened.
+        try:
+            if self.isVisible():
+                self.refresh()
+        except RuntimeError:
+            pass
+
     def run_check(self):
+        # The checks run PRAGMA integrity_check over the whole database, a 2s
+        # HTTP probe of :5050 and Cloudflare DNS/HTTPS checks.  They used to run
+        # on the GUI thread every time this tab opened, freezing the till for
+        # seconds (minutes on a big DB / slow disk, or offline).  They now run on
+        # a worker; results are painted back on the GUI thread (3.1.107).
+        if getattr(self, '_check_busy', False):
+            return
+        self._check_busy = True
         self._log(f'\n[{datetime.now().strftime("%H:%M:%S")}] Running diagnostics...')
-        if self._engine:
-            try: self._render(self._engine.run_manual_check())
-            except Exception as e: self._log(f'[ERROR] {e}')
-        else: self._basic()
-        self._refresh_cf_panel()
-        self.refresh()
+        engine = self._engine
+        import threading
+
+        def _work():
+            report = err = None
+            if engine:
+                try:
+                    report = engine.run_manual_check()
+                except Exception as e:
+                    err = e
+            cf = self._fetch_cf_panel()
+
+            def _ui():
+                self._check_busy = False
+                try:
+                    if engine:
+                        if err is not None:
+                            self._log(f'[ERROR] {err}')
+                        else:
+                            self._render(report)
+                    else:
+                        self._basic()
+                    self._paint_cf_panel(*cf)
+                    self.refresh()
+                except RuntimeError:
+                    pass  # tab closed
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+            run_on_ui_thread(_ui)
+
+        threading.Thread(target=_work, daemon=True, name='Diag-Check').start()
+
+    @staticmethod
+    def _fetch_cf_panel():
+        try:
+            from backend.cloudflare_setup import get_cloudflare_health_panel
+            return ('ok', get_cloudflare_health_panel())
+        except Exception as e:
+            return ('err', e)
 
     def _refresh_cf_panel(self):
         if not hasattr(self, '_cf_panel'):
             return
+        import threading
+
+        def _work():
+            res = self._fetch_cf_panel()
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+
+            def _ui():
+                try:
+                    self._paint_cf_panel(*res)
+                except RuntimeError:
+                    pass
+            run_on_ui_thread(_ui)
+        threading.Thread(target=_work, daemon=True, name='Diag-CFPanel').start()
+
+    def _paint_cf_panel(self, kind, p):
+        if not hasattr(self, '_cf_panel'):
+            return
+        if kind != 'ok':
+            self._cf_panel.setText(f'Cloudflare panel error: {p}')
+            return
         try:
-            from backend.cloudflare_setup import get_cloudflare_health_panel
-            p = get_cloudflare_health_panel()
             failed = p.get('failed_domains') or []
             fail_s = ', '.join(
                 f"{x.get('domain') or '?'}({x.get('reason')})" for x in failed[:5]
@@ -268,7 +335,12 @@ class DiagnosticsTab(QWidget):
             lp=os.path.join(pr,'logs','app.log')
         try:
             if os.path.exists(lp):
-                with open(lp,'r',errors='replace') as f: lines=f.readlines()
+                # Read only the tail: app.log can be many MB on a busy till and
+                # reading it whole froze the GUI (3.1.107).  Same last 200 lines.
+                with open(lp,'rb') as f:
+                    f.seek(0, 2); size=f.tell(); f.seek(max(0, size-262144))
+                    lines=f.read().decode('utf-8', errors='replace').splitlines(True)
+                if size > 262144 and lines: lines=lines[1:]  # drop the cut first line
                 self._blog.setPlainText(''.join(lines[-200:]))
                 sb=self._blog.verticalScrollBar(); sb.setValue(sb.maximum())
         except Exception as e: self._blog.setPlainText(f'Could not read: {e}')

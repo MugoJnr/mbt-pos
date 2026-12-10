@@ -2578,7 +2578,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                               {line.sku || "—"} · {line.unit || "pcs"}
                               {line.batch_code ? ` · Batch ${line.batch_code}` : ""}
                               {line.expires_on ? ` · Expires ${line.expires_on}` : ""}
-                              {line.sell_price != null && line.sell_price !== "" ? ` · Sell ${Number(line.sell_price).toFixed(2)}` : ""}
+                              {line.sell_price != null && String(line.sell_price) !== "" ? ` · Sell ${Number(line.sell_price).toFixed(2)}` : ""}
                             </div>
                           </td>
                           <td className="px-3 py-2 text-right tabular-nums text-text">

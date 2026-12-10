@@ -5,6 +5,7 @@ Theme-aware (Light/Dark via C tokens). Local-first; internet only for sync.
 from __future__ import annotations
 
 import threading
+import time
 
 from PyQt5.QtCore import Qt, pyqtSignal, QObject
 from PyQt5.QtWidgets import (
@@ -20,7 +21,40 @@ from desktop.utils.widgets import section_card, SecondaryBtn, PrimaryBtn, GhostB
 class _Bridge(QObject):
     done = pyqtSignal(object)
     err = pyqtSignal(str)
+    history_err = pyqtSignal(str)
     progress = pyqtSignal(str, float)
+
+
+_SESSION_EXPIRED_TEXT = (
+    'Your MugoByte cloud sign-in has expired. Enter your password and press '
+    'Login to sign in again. Sales and backups on this PC are safe.'
+)
+
+
+_OFFLINE_TEXT = (
+    'Offline — MugoByte Cloud unreachable. Check the internet and try again. '
+    'The till keeps working offline.'
+)
+
+
+def friendly_cloud_error(err) -> str:
+    """Plain words for cloud errors the owner can act on (3.1.107).
+
+    Supabase answers an expired or revoked session with texts such as
+    "Invalid Refresh Token: Refresh Token Not Found" or "JWT expired", which
+    told the owner nothing.  Only the wording changes; the error still shows.
+    """
+    text = str(err or '').strip()
+    low = text.lower()
+    if ('refresh token' in low or 'jwt expired' in low or 'token is expired' in low
+            or 'exp" claim' in low or low == 'not signed in' or 'no refresh token' in low):
+        return _SESSION_EXPIRED_TEXT
+    if ('max retries exceeded' in low or 'connection refused' in low
+            or 'failed to establish a new connection' in low
+            or 'name resolution' in low or 'getaddrinfo failed' in low
+            or 'read timed out' in low or 'connect timeout' in low):
+        return _OFFLINE_TEXT
+    return text
 
 
 class CloudBackupPanel(QWidget):
@@ -32,7 +66,14 @@ class CloudBackupPanel(QWidget):
         self._bridge.done.connect(self._on_worker_done)
         self._bridge.err.connect(self._on_worker_err)
         self._bridge.progress.connect(self._on_progress)
+        self._bridge.history_err.connect(self._on_history_err)
         self._busy = False
+        # Backup history is a background read. A failed read must not start
+        # another one by itself: offline it failed at once, the error handler
+        # called refresh(), refresh() started the next read, and the till sat
+        # at full CPU with a warning box (3.1.107 hang fix).
+        self._history_loading = False
+        self._history_last_try = 0.0
         self._build()
         self.refresh()
 
@@ -173,7 +214,7 @@ class CloudBackupPanel(QWidget):
 
         hist_row = QHBoxLayout()
         refresh_btn = SecondaryBtn('Refresh history', 36)
-        refresh_btn.clicked.connect(self.refresh)
+        refresh_btn.clicked.connect(lambda *_: self.refresh(force_history=True))
         restore_sel = SecondaryBtn('Restore selected', 36)
         restore_sel.clicked.connect(self._restore_selected)
         hist_row.addWidget(refresh_btn)
@@ -196,7 +237,11 @@ class CloudBackupPanel(QWidget):
 
     # ── Data ──────────────────────────────────────────────────────────────────
 
-    def refresh(self):
+    # Automatic history reads are spaced out. The Refresh history button
+    # always reads at once.
+    _HISTORY_RETRY_S = 120.0
+
+    def refresh(self, force_history: bool = False):
         try:
             from backend.cloud_backup.sync_manager import SyncManager
             from backend.cloud_backup.paths import load_identity, load_cloud_config
@@ -218,6 +263,10 @@ class CloudBackupPanel(QWidget):
                     f"{'Auto-backup ON' if st.get('enabled') else 'Auto-backup OFF'} · "
                     f"every {hrs}h · rolling (latest + {int(cfg.get('backup_keep_count') or 7)} daily)"
                 )
+            elif st.get('reauth_required'):
+                title = 'Sign in again'
+                sub = ('This PC cannot read the saved cloud sign-in. Enter your '
+                       'password and press Login. Sales on this PC are safe.')
             elif not st.get('configured'):
                 title = 'Cloud unavailable'
                 sub = (
@@ -241,9 +290,9 @@ class CloudBackupPanel(QWidget):
                 else:
                     sub += "\nPortal sync: up to date."
                 if pending and st.get('outbox_last_error'):
-                    sub += f"\nPortal sync error: {st['outbox_last_error'][:160]}"
+                    sub += f"\nPortal sync error: {friendly_cloud_error(st['outbox_last_error'])[:160]}"
             if st.get('last_error'):
-                sub += f"\nLast error: {st['last_error']}"
+                sub += f"\nLast error: {friendly_cloud_error(st['last_error'])}"
 
             self._status_title.setText(title)
             self._status_sub.setText(sub)
@@ -262,19 +311,28 @@ class CloudBackupPanel(QWidget):
             self.btn_logout.setEnabled(logged)
 
             if logged:
-                self._load_history_async()
+                self._load_history_async(force=force_history)
         except Exception as e:
             self._status_title.setText('Cloud Backup')
             self._status_sub.setText(str(e))
 
-    def _load_history_async(self):
+    def _load_history_async(self, force: bool = False):
+        if self._history_loading:
+            return
+        now = time.monotonic()
+        if (not force and self._history_last_try
+                and now - self._history_last_try < self._HISTORY_RETRY_S):
+            return
+        self._history_loading = True
+        self._history_last_try = now
+
         def work():
             try:
                 from backend.cloud_backup.restore_manager import RestoreManager
                 rows = RestoreManager().list_available_backups(limit=25)
                 self._bridge.done.emit({'op': 'history', 'rows': rows})
             except Exception as e:
-                self._bridge.err.emit(str(e))
+                self._bridge.history_err.emit(str(e))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -337,6 +395,7 @@ class CloudBackupPanel(QWidget):
     def _on_worker_done(self, payload):
         op = (payload or {}).get('op')
         if op == 'history':
+            self._history_loading = False
             self._fill_history(payload.get('rows') or [])
             return
         self._set_busy(False)
@@ -352,15 +411,23 @@ class CloudBackupPanel(QWidget):
             else:
                 QMessageBox.information(self, 'MugoByte Platform', payload.get('message') or 'Success')
         else:
-            err = payload.get('error') or 'Failed'
+            err = friendly_cloud_error(payload.get('error') or 'Failed')
             if payload.get('queued'):
                 self._msg.setText(f'Queued offline: {err}')
             else:
+                self._msg.setText(err)  # was left on "Working…"
                 QMessageBox.warning(self, 'MugoByte Platform', err)
         self.refresh()
 
+    def _on_history_err(self, err: str):
+        """History could not load. Say so quietly; no popup and no new read."""
+        self._history_loading = False
+        if not self._busy:
+            self._msg.setText(f'Backup history could not load: {friendly_cloud_error(err)[:160]}')
+
     def _on_worker_err(self, err: str):
         self._set_busy(False)
+        err = friendly_cloud_error(err)
         self._msg.setText(err)
         QMessageBox.warning(self, 'MugoByte Platform', err)
         self.refresh()

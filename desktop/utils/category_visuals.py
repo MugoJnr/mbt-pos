@@ -131,11 +131,30 @@ def icon_folders() -> list:
     return list(load_icon_index().get('folders') or [])
 
 
+# find_icon walked (and copied) the whole icon index for every product card
+# and category chip; repainting the till after a sale did this hundreds of
+# times (3.1.107). Answers are kept per index load.
+_FIND_CACHE: dict = {}
+_FIND_CACHE_INDEX = [None]
+
+
 def find_icon(icon_id_or_name: str) -> Optional[dict]:
     if not icon_id_or_name:
         return None
     key = icon_id_or_name.strip().lower()
-    for ic in all_icons():
+    index = load_icon_index()
+    if _FIND_CACHE_INDEX[0] is not index:
+        _FIND_CACHE.clear()
+        _FIND_CACHE_INDEX[0] = index
+    if key in _FIND_CACHE:
+        return _FIND_CACHE[key]
+    found = _find_icon_uncached(key, index.get('icons') or [])
+    _FIND_CACHE[key] = found
+    return found
+
+
+def _find_icon_uncached(key: str, icons: list) -> Optional[dict]:
+    for ic in icons:
         if (ic.get('id') or '').lower() == key:
             return ic
         if (ic.get('path') or '').lower() == key:

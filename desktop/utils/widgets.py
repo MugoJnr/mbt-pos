@@ -510,15 +510,28 @@ class ThemeTableDelegate(QStyledItemDelegate):
     instead of being cut off with an ellipsis.
     """
 
+    # Sizing a long table measures every cell; the same text, header and font
+    # always give the same size, so remember it (3.1.107 slow-PC fix).
+    _SIZE_CACHE: dict = {}
+
     def sizeHint(self, option, index):
         text = str(index.data(Qt.DisplayRole) or '')
         header = _column_header(index)
+        key = (text, header, option.font.key())
+        cached = self._SIZE_CACHE.get(key)
+        if cached is not None:
+            return QSize(cached)
         fm = option.fontMetrics
         if _keep_one_line(text, header):
-            return QSize(fm.horizontalAdvance(text) + 36, max(44, fm.height() + 20))
-        width = 240
-        bounds = fm.boundingRect(QRect(0, 0, width - 28, 4000), int(Qt.TextWordWrap), text)
-        return QSize(width, max(44, bounds.height() + 18))
+            size = QSize(fm.horizontalAdvance(text) + 36, max(44, fm.height() + 20))
+        else:
+            width = 240
+            bounds = fm.boundingRect(QRect(0, 0, width - 28, 4000), int(Qt.TextWordWrap), text)
+            size = QSize(width, max(44, bounds.height() + 18))
+        if len(self._SIZE_CACHE) > 50000:
+            self._SIZE_CACHE.clear()
+        self._SIZE_CACHE[key] = QSize(size)
+        return size
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
@@ -575,9 +588,135 @@ class ThemeTableDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _BatchedHeader(QHeaderView):
+    """Header that holds off ResizeToContents while a table is being filled.
+
+    make_table() sizes columns and rows to their text (3.1.99) so dates and
+    amounts show in full and notes wrap. With ResizeToContents on, Qt measures
+    every row again after each insertRow/setItem, so a fill costs n x n delegate
+    calls: 200 rows took about 20 s and a 4,000 product inventory several
+    minutes on a fast PC (3.1.107 slow-PC fix).
+
+    The first row change in an event-loop turn switches the header to Fixed;
+    the next turn puts the saved modes back, and Qt sizes everything once.
+    Modes the code sets during the fill are recorded and applied then, and
+    sectionResizeMode() reports them, so callers see the same behaviour.
+    """
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self._mbt_global = None      # last whole-header mode set from Python
+        self._mbt_saved = None       # per-section modes while deferred
+        self._mbt_wanted = {}        # modes requested while deferred
+        self._mbt_wanted_global = None
+        self._mbt_rtc = None         # cached "any section sizes to contents"
+
+    def setSectionResizeMode(self, *args):
+        self._mbt_rtc = None
+        if len(args) == 1:
+            self._mbt_global = args[0]
+            if self._mbt_saved is not None:
+                self._mbt_wanted_global = args[0]
+                self._mbt_wanted.clear()
+                return
+        elif self._mbt_saved is not None:
+            self._mbt_wanted[int(args[0])] = args[1]
+            return
+        super().setSectionResizeMode(*args)
+
+    def sectionResizeMode(self, index):
+        if self._mbt_saved is not None:
+            if int(index) in self._mbt_wanted:
+                return self._mbt_wanted[int(index)]
+            if self._mbt_wanted_global is not None:
+                return self._mbt_wanted_global
+            if self.orientation() == Qt.Vertical and self._mbt_global is not None:
+                return self._mbt_global
+            if 0 <= int(index) < len(self._mbt_saved):
+                return self._mbt_saved[int(index)]
+        return super().sectionResizeMode(index)
+
+    def mbt_begin_batch(self):
+        if self._mbt_saved is not None:
+            return
+        uses_contents = self._mbt_rtc
+        if uses_contents is None:
+            if self.orientation() == Qt.Vertical:
+                uses_contents = self._mbt_global == QHeaderView.ResizeToContents
+            else:
+                uses_contents = any(
+                    super(_BatchedHeader, self).sectionResizeMode(i) == QHeaderView.ResizeToContents
+                    for i in range(self.count()))
+            self._mbt_rtc = uses_contents
+        if not uses_contents:
+            return
+        self._mbt_saved = [super(_BatchedHeader, self).sectionResizeMode(i)
+                           for i in range(self.count())]
+        self._mbt_wanted = {}
+        self._mbt_wanted_global = None
+        super().setSectionResizeMode(QHeaderView.Fixed)
+        QTimer.singleShot(0, self.mbt_end_batch)
+
+    def mbt_end_batch(self):
+        saved = self._mbt_saved
+        if saved is None:
+            return
+        self._mbt_saved = None
+        wanted, wanted_global = dict(self._mbt_wanted), self._mbt_wanted_global
+        self._mbt_wanted, self._mbt_wanted_global = {}, None
+        self._mbt_rtc = None
+        try:
+            if wanted_global is not None:
+                super().setSectionResizeMode(wanted_global)
+            elif self.orientation() == Qt.Vertical:
+                super().setSectionResizeMode(self._mbt_global)
+            else:
+                for i, mode in enumerate(saved):
+                    if i < self.count():
+                        super().setSectionResizeMode(i, mode)
+            for i, mode in wanted.items():
+                if i < self.count():
+                    super().setSectionResizeMode(i, mode)
+        except RuntimeError:
+            pass  # table already deleted
+
+
+def install_batched_headers(table):
+    """Give a QTableWidget headers that size to contents once per fill."""
+    old_h, old_v = table.horizontalHeader(), table.verticalHeader()
+    h = _BatchedHeader(Qt.Horizontal, table)
+    v = _BatchedHeader(Qt.Vertical, table)
+    for new, old in ((h, old_h), (v, old_v)):
+        new.setSectionsClickable(old.sectionsClickable())
+        new.setHighlightSections(old.highlightSections())
+    table.setHorizontalHeader(h)
+    table.setVerticalHeader(v)
+    model = table.model()
+
+    def _begin(*_args):
+        try:
+            h.mbt_begin_batch()
+            v.mbt_begin_batch()
+        except RuntimeError:
+            pass
+    for sig in (model.rowsAboutToBeInserted, model.rowsAboutToBeRemoved,
+                model.dataChanged, model.modelAboutToBeReset,
+                model.layoutAboutToBeChanged):
+        sig.connect(_begin)
+    table._mbt_flush_sizes = lambda: (h.mbt_end_batch(), v.mbt_end_batch())
+
+
+def flush_table_sizes(table):
+    """Apply deferred row/column sizing now (only needed before measuring)."""
+    fn = getattr(table, '_mbt_flush_sizes', None)
+    if callable(fn):
+        fn()
+
+
 def make_table(headers, stretch_col=0, row_height=44, alt=True):
     labels = [str(h) for h in headers]
     t = QTableWidget(0, len(labels))
+    install_batched_headers(t)
     t.setHorizontalHeaderLabels(labels)
     # Zebra is painted via BackgroundRole + ThemeTableDelegate.
     # Qt QSS alternate-background-color overrides item roles and historically

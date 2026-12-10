@@ -158,6 +158,8 @@ class RequestsCentreDialog(QDialog):
 
         body = QHBoxLayout()
         self.table = QTableWidget(0, 7)
+        from desktop.utils.widgets import install_batched_headers
+        install_batched_headers(self.table)
         self.table.setHorizontalHeaderLabels(
             ["Reference", "Type", "Requester", "Submitted", "Amount", "Status", "Next"]
         )
