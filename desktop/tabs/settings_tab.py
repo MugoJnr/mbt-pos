@@ -1603,7 +1603,12 @@ class SettingsTab(QWidget):
         force = False
         try:
             from backend.cloudflare_setup import get_remote_dashboard_status
-            st = get_remote_dashboard_status().get('state')
+            # Use the status the background check already fetched (the call
+            # runs tasklist); only the vendor-token answer matters here.
+            st = (getattr(self, '_cf_last_status', None)
+                  or get_remote_dashboard_status()).get('state')
+            if st == 'vendor_token_missing':
+                st = get_remote_dashboard_status().get('state')  # confirm live
             # Never force browser from primary button — Vendor recovery only
             force = False
             if st == 'vendor_token_missing':

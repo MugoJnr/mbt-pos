@@ -389,3 +389,17 @@ class DebtCustomersLazyRowsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CloudflareReconnectOffGuiTests(unittest.TestCase):
+    def test_on_conn_decides_on_worker(self):
+        import inspect
+        import desktop.main as dm
+        cls = next(c for c in vars(dm).values()
+                   if isinstance(c, type) and hasattr(c, '_on_conn') and hasattr(c, '_on_auto_cloudflare_done'))
+        src = inspect.getsource(cls._on_conn)
+        # The probe + tasklist call lives inside the worker function only.
+        code = '\n'.join(l for l in src.splitlines() if not l.strip().startswith('#'))
+        worker = code.split('def _cf_reconnect', 1)
+        self.assertEqual(len(worker), 2, 'reconnect worker missing')
+        self.assertNotIn('needs_auto_cloudflare_setup()', worker[0])
