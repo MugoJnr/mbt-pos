@@ -1,8 +1,8 @@
 {
-    "version": "3.1.107",
-    "build": "RC-2026-12-10-v3.1.107",
+    "version": "3.1.108",
+    "build": "RC-2026-12-10-v3.1.108",
     "released": "2026-12-10",
-    "release_notes": "The main till no longer freezes on slow PCs or when the internet is down or flaky. Big lists (Inventory, Receipts, Customers, reports) open in about a second instead of minutes, startup no longer re-checks every old sale, adding to the cart stays quick on long carts, and the Dashboard no longer reloads in the background while you sell. Cloudflare and Diagnostics checks, the Daraja test and the Cloud Backup history now run in the background, so Settings opens at once offline. Cloud Backup Log out now really signs the till out, and an expired cloud sign-in or no internet is explained in plain words. When an update does not install, the till now says why in plain words, for example that Windows permission was declined, instead of just 'Install failed'. A damaged or missing update download is thrown away and downloaded again, and the full error goes into the update log. Receipts show the real subtotal, label returns and voids correctly, wrap long footers, and fit the barcode and the web PDF on the paper. Windows driver printing no longer adds a page number. A till registers with the Portal even when the devices table has no unique key, and Cloud Backup says when queued changes are waiting because the till is not linked. Expired batches show on the Issues page. Decimal quantities follow the product's setting. The till hides the update strip once it is already on the latest release. The Issues page groups problems by product. A product with no SKU can be edited again. A selling-price change on the web dashboard reaches the open till.",
+    "release_notes": "A product with less than one unit left, such as 0.5 kg or 0.25 l, can now be added to the cart. The first tap adds what is left, a tap that would go past the stock adds the last bit that remains, and nothing above the stock is ever allowed. Whole-number products are not changed. New products start with Allow decimal quantities selected on the till and on the web dashboard, and products that already have a saved choice keep it. The same fix applies to the web dashboard Sales screen.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.107/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.108/MBT_POS_Setup.exe"
 }

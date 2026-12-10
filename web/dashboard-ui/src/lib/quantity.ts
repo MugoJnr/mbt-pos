@@ -36,6 +36,32 @@ export function quantityStep(unit: string | undefined | null, wheel = 0.25, deci
   return 0.01;
 }
 
+/**
+ * What one tap on a product card should put in the cart.
+ * The first tap asks for 1 and each later tap adds one step. If that is more
+ * than is left but part of a unit is still on the shelf, a product that sells
+ * in fractions gets the rest. A whole-number product never does, and a request
+ * above the stock is still returned as is so the caller can refuse it.
+ */
+export function nextSaleQuantity(
+  current: number,
+  stock: number,
+  step: number,
+  unit: string | undefined | null,
+  decimalQty?: unknown,
+) {
+  const snap = (v: number) => {
+    const n = Math.round(Number(v) * 100) / 100;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const wanted = current > 0 ? snap(current + step) : 1;
+  const left = Number(stock) - current;
+  if (wanted > Number(stock) + 0.0001 && left > 0.0001 && allowsFraction(unit, decimalQty)) {
+    return Math.round(Number(stock) * 10000) / 10000;
+  }
+  return wanted;
+}
+
 export function parseQuantity(
   raw: string | number,
   unit?: string | null,

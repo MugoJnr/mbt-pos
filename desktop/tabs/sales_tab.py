@@ -1915,6 +1915,15 @@ class SalesTab(QWidget):
             stock_n = float(p.get('stock', 0) or 0)
         except (TypeError, ValueError):
             stock_n = 0
+        if quantity > stock_n + 1e-6 and stock_n - current > 1e-6:
+            # The next tap asks for more than is left, but part of a unit is
+            # still on the shelf. A product that sells in fractions gets the
+            # rest of it. A whole-number product never does: 0.5 of a piece
+            # is not something the till will sell, and stock above the stock
+            # count is still refused below.
+            from desktop.utils.quantities import allows_fraction
+            if allows_fraction(p.get('unit'), p.get('allow_decimal_qty')):
+                quantity = round(stock_n, 4)
         if quantity > stock_n + 1e-6:
             name = p.get('name') or p.get('product_name') or 'Item'
             self._stock_notice(
