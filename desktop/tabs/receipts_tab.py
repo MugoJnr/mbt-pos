@@ -99,6 +99,9 @@ class _ReceiptTable(QTableWidget):
     def __init__(self, rows, cols, opener):
         super().__init__(rows, cols)
         self._opener = opener
+        # Size columns and rows once per fill, not after every cell (3.1.107).
+        from desktop.utils.widgets import install_batched_headers
+        install_batched_headers(self)
 
     def mousePressEvent(self, event):
         index = self.indexAt(event.pos())

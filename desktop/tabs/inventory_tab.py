@@ -754,6 +754,12 @@ class InventoryTab(QWidget):
         can_edit   = has_permission(self.user, 'inventory.edit_info')
         can_delete = has_permission(self.user, 'inventory.delete')
         self._row_perms = (can_edit, can_delete)
+        # has_permission reads the user's live permissions from the database.
+        # It was asked once per row (4,000 database opens for 4,000 products);
+        # one answer per fill is still fresh (3.1.107).
+        self._see_cost_now = has_permission(self.user, 'inventory.view_cost')
+        # One resize instead of one insertRow per product.
+        self._tbl.setRowCount(len(prods))
 
         for i, p in enumerate(prods):
             try:
@@ -763,7 +769,8 @@ class InventoryTab(QWidget):
                     low += 1
             except Exception as e:
                 _log.warning(f"Skipping product row {p.get('id')}: {e}")
-                self._tbl.insertRow(i)
+                if i >= self._tbl.rowCount():
+                    self._tbl.insertRow(i)
                 self._tbl.setItem(i, 0, tbl_item(p.get('name', '?') or '?'))
                 self._tbl.setItem(i, 5, tbl_center('\u2014', C['warn']))
 
@@ -790,7 +797,8 @@ class InventoryTab(QWidget):
         self._schedule_visible_row_widgets()
 
     def _populate_row(self, i, p, cur, can_edit, can_delete):
-        self._tbl.insertRow(i)
+        if i >= self._tbl.rowCount():
+            self._tbl.insertRow(i)
         from desktop.utils.inventory_filters import stock_band
         stock = _safe_float(p.get('stock'), 0)
         band = stock_band(p)
@@ -833,7 +841,9 @@ class InventoryTab(QWidget):
             price_item.setToolTip(price_s)
         self._tbl.setItem(i, 3, price_item)
 
-        see_cost = has_permission(self.user, 'inventory.view_cost')
+        see_cost = getattr(self, '_see_cost_now', None)
+        if see_cost is None:
+            see_cost = has_permission(self.user, 'inventory.view_cost')
         if not see_cost:
             cost_item = tbl_right('—', tone='muted')
             cost_item.setToolTip('Cost is visible to a manager or administrator')

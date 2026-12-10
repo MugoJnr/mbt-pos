@@ -596,8 +596,10 @@ class _BatchedHeader(QHeaderView):
         self._mbt_saved = None       # per-section modes while deferred
         self._mbt_wanted = {}        # modes requested while deferred
         self._mbt_wanted_global = None
+        self._mbt_rtc = None         # cached "any section sizes to contents"
 
     def setSectionResizeMode(self, *args):
+        self._mbt_rtc = None
         if len(args) == 1:
             self._mbt_global = args[0]
             if self._mbt_saved is not None:
@@ -624,12 +626,15 @@ class _BatchedHeader(QHeaderView):
     def mbt_begin_batch(self):
         if self._mbt_saved is not None:
             return
-        if self.orientation() == Qt.Vertical:
-            uses_contents = self._mbt_global == QHeaderView.ResizeToContents
-        else:
-            uses_contents = any(
-                super(_BatchedHeader, self).sectionResizeMode(i) == QHeaderView.ResizeToContents
-                for i in range(self.count()))
+        uses_contents = self._mbt_rtc
+        if uses_contents is None:
+            if self.orientation() == Qt.Vertical:
+                uses_contents = self._mbt_global == QHeaderView.ResizeToContents
+            else:
+                uses_contents = any(
+                    super(_BatchedHeader, self).sectionResizeMode(i) == QHeaderView.ResizeToContents
+                    for i in range(self.count()))
+            self._mbt_rtc = uses_contents
         if not uses_contents:
             return
         self._mbt_saved = [super(_BatchedHeader, self).sectionResizeMode(i)
@@ -646,6 +651,7 @@ class _BatchedHeader(QHeaderView):
         self._mbt_saved = None
         wanted, wanted_global = dict(self._mbt_wanted), self._mbt_wanted_global
         self._mbt_wanted, self._mbt_wanted_global = {}, None
+        self._mbt_rtc = None
         try:
             if wanted_global is not None:
                 super().setSectionResizeMode(wanted_global)
@@ -662,7 +668,7 @@ class _BatchedHeader(QHeaderView):
             pass  # table already deleted
 
 
-def _install_batched_headers(table):
+def install_batched_headers(table):
     """Give a QTableWidget headers that size to contents once per fill."""
     old_h, old_v = table.horizontalHeader(), table.verticalHeader()
     h = _BatchedHeader(Qt.Horizontal, table)
@@ -697,7 +703,7 @@ def flush_table_sizes(table):
 def make_table(headers, stretch_col=0, row_height=44, alt=True):
     labels = [str(h) for h in headers]
     t = QTableWidget(0, len(labels))
-    _install_batched_headers(t)
+    install_batched_headers(t)
     t.setHorizontalHeaderLabels(labels)
     # Zebra is painted via BackgroundRole + ThemeTableDelegate.
     # Qt QSS alternate-background-color overrides item roles and historically

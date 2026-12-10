@@ -1754,13 +1754,32 @@ class SettingsTab(QWidget):
             self.daraja_status.setText(
                 'Enter the lab gateway URL. The till must not call Safaricom directly.')
             return
-        try:
-            with urlopen(url + '/api/v1/health', timeout=3) as response:
-                code = getattr(response, 'status', 0)
-            self.daraja_status.setText(
-                f'Gateway health HTTP {code}. Checkout is still manual. Payment is not confirmed.')
-        except Exception as exc:
-            self.daraja_status.setText(f'Gateway unavailable: {exc.__class__.__name__}')
+        # The health check runs off the GUI thread. A hostname lookup can take
+        # far longer than the 3 s timeout on a shop with bad DNS, and this
+        # used to freeze the whole till until it gave up (3.1.107).
+        if getattr(self, '_daraja_test_busy', False):
+            return
+        self._daraja_test_busy = True
+        self.daraja_status.setText('Checking the gateway…')
+
+        def _work():
+            try:
+                with urlopen(url + '/api/v1/health', timeout=3) as response:
+                    code = getattr(response, 'status', 0)
+                text = f'Gateway health HTTP {code}. Checkout is still manual. Payment is not confirmed.'
+            except Exception as exc:
+                text = f'Gateway unavailable: {exc.__class__.__name__}'
+
+            def _show():
+                self._daraja_test_busy = False
+                try:
+                    self.daraja_status.setText(text)
+                except RuntimeError:
+                    pass
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+            run_on_ui_thread(_show)
+
+        threading.Thread(target=_work, daemon=True, name='MBT-DarajaHealth').start()
 
     def _common_payload(self):
         payload = {
