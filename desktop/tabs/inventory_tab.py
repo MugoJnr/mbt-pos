@@ -371,6 +371,7 @@ class InventoryTab(QWidget):
             ['Name', 'SKU', 'Category', 'Price', 'Cost', 'Stock', 'Unit', 'Actions'],
             stretch_col=0, row_height=56)
         self._tbl.cellClicked.connect(self._on_cell_clicked)
+        self._tbl.verticalScrollBar().valueChanged.connect(self._schedule_visible_row_widgets)
         self._tbl.setAlternatingRowColors(False)  # zebra via BackgroundRole only
         hdr = self._tbl.horizontalHeader()
         hdr.setSectionsClickable(True)
@@ -436,6 +437,7 @@ class InventoryTab(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._fit_columns)
+        self._schedule_visible_row_widgets()
 
     def apply_theme(self, is_light=None):
         """Retint chrome + table after ThemeManager.apply (no DB reload).
@@ -478,6 +480,7 @@ class InventoryTab(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._fit_columns)
+        self._schedule_visible_row_widgets()
 
     def _lock_page_width(self):
         """Keep the inventory page inside the window.
@@ -743,11 +746,14 @@ class InventoryTab(QWidget):
 
     def _populate_rows(self, prods):
         self._tbl.setRowCount(0)
+        self._rows_with_widgets = set()
+        self._row_products = list(prods)
         cfg  = self.config_getter() or {}
         cur  = cfg.get('currency_symbol', 'KES')
         low  = 0
         can_edit   = has_permission(self.user, 'inventory.edit_info')
         can_delete = has_permission(self.user, 'inventory.delete')
+        self._row_perms = (can_edit, can_delete)
 
         for i, p in enumerate(prods):
             try:
@@ -781,6 +787,7 @@ class InventoryTab(QWidget):
         for i, p in enumerate(prods):
             if _safe_float(p.get('stock'), 0) <= 0:
                 self._apply_zero_stock_row(i)
+        self._schedule_visible_row_widgets()
 
     def _populate_row(self, i, p, cur, can_edit, can_delete):
         self._tbl.insertRow(i)
@@ -808,45 +815,6 @@ class InventoryTab(QWidget):
         name_item = tbl_item(name, tone='text')
         name_item.setToolTip(raw_name if raw_name != name else name)
         self._tbl.setItem(i, 0, name_item)
-        try:
-            from desktop.utils.product_photo import ProductPhotoTile
-            tile = ProductPhotoTile(p.get('image_path') or '', size=36)
-            tile.setEnabled(bool(can_edit))
-            tile.choose = lambda pid=p.get('id'): self._edit(pid) if can_edit else None
-            name_wrap = QWidget()
-            name_wrap.setStyleSheet('background:transparent;')
-            name_wrap.setMinimumWidth(0)
-            name_wrap.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-            name_wrap.setToolTip(raw_name if raw_name else name)
-            name_lay = QHBoxLayout(name_wrap)
-            name_lay.setContentsMargins(4, 0, 8, 0)
-            name_lay.setSpacing(8)
-            name_lay.addWidget(tile)
-            name_label = _ElideLabel(name)
-            name_label.setStyleSheet(f"color:{C['text']}; background:transparent; font-size:13px;")
-            name_lay.addWidget(name_label, 1)
-            badge_codes = [code for code in self._cost_codes(p) if code != 'complete']
-            if badge_codes:
-                health = p.get('cost_health') or {}
-                label = ''
-                tone = 'warn'
-                for item in health.get('badges') or []:
-                    if item.get('code') == badge_codes[0]:
-                        label = item.get('label') or badge_codes[0]
-                        tone = item.get('tone') or 'warn'
-                        break
-                colour = {'err': C.get('err', '#b42318'), 'ok': C.get('ok', '#067647')}.get(
-                    tone, C.get('warn', '#b54708'),
-                )
-                badge = _ElideLabel(label, cap=220)
-                badge.setStyleSheet(
-                    f"color:{colour}; background:transparent; font-size:11px; font-weight:700;"
-                )
-                name_lay.addWidget(badge)
-                name_item.setToolTip(label)
-            self._tbl.setCellWidget(i, 0, name_wrap)
-        except Exception:
-            _log.exception('Product photo tile failed')
 
         sku_item = tbl_item(sku if sku else '—', tone='text2' if not sku else 'text')
         sku_item.setToolTip(sku or 'No SKU')
@@ -898,6 +866,72 @@ class InventoryTab(QWidget):
         action.setData(Qt.UserRole + 1, bool(can_edit))
         action.setData(Qt.UserRole + 2, bool(can_delete))
         self._tbl.setItem(i, 7, action)
+        apply_table_row_backgrounds(self._tbl, row=i)
+        if i < self._EAGER_WIDGET_ROWS:
+            self._build_row_widgets(i, p, can_edit, can_delete)
+        if is_zero:
+            self._apply_zero_stock_row(i)
+
+    # Each row carries two small widgets (photo + name, Remove/More). Qt slows
+    # down sharply as index widgets pile up: 4,000 products took minutes to open
+    # on a fast PC. Rows get their widgets when they scroll into view; until then
+    # the Actions cell opens the same menu through _on_cell_clicked (3.1.107).
+    _EAGER_WIDGET_ROWS = 40
+    _WIDGET_ROW_MARGIN = 25
+
+    def _build_row_widgets(self, i, p, can_edit, can_delete):
+        built = getattr(self, '_rows_with_widgets', None)
+        if built is None:
+            built = self._rows_with_widgets = set()
+        if i in built:
+            return
+        built.add(i)
+        from desktop.utils.display_category import normalize_product_name
+        raw_name = p.get('name', '') or ''
+        name = normalize_product_name(raw_name)
+        name_item = self._tbl.item(i, 0)
+        if name_item is None:
+            name_item = tbl_item(name, tone='text')
+            self._tbl.setItem(i, 0, name_item)
+        try:
+            from desktop.utils.product_photo import ProductPhotoTile
+            tile = ProductPhotoTile(p.get('image_path') or '', size=36)
+            tile.setEnabled(bool(can_edit))
+            tile.choose = lambda pid=p.get('id'): self._edit(pid) if can_edit else None
+            name_wrap = QWidget()
+            name_wrap.setStyleSheet('background:transparent;')
+            name_wrap.setMinimumWidth(0)
+            name_wrap.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+            name_wrap.setToolTip(raw_name if raw_name else name)
+            name_lay = QHBoxLayout(name_wrap)
+            name_lay.setContentsMargins(4, 0, 8, 0)
+            name_lay.setSpacing(8)
+            name_lay.addWidget(tile)
+            name_label = _ElideLabel(name)
+            name_label.setStyleSheet(f"color:{C['text']}; background:transparent; font-size:13px;")
+            name_lay.addWidget(name_label, 1)
+            badge_codes = [code for code in self._cost_codes(p) if code != 'complete']
+            if badge_codes:
+                health = p.get('cost_health') or {}
+                label = ''
+                tone = 'warn'
+                for item in health.get('badges') or []:
+                    if item.get('code') == badge_codes[0]:
+                        label = item.get('label') or badge_codes[0]
+                        tone = item.get('tone') or 'warn'
+                        break
+                colour = {'err': C.get('err', '#b42318'), 'ok': C.get('ok', '#067647')}.get(
+                    tone, C.get('warn', '#b54708'),
+                )
+                badge = _ElideLabel(label, cap=220)
+                badge.setStyleSheet(
+                    f"color:{colour}; background:transparent; font-size:11px; font-weight:700;"
+                )
+                name_lay.addWidget(badge)
+                name_item.setToolTip(label)
+            self._tbl.setCellWidget(i, 0, name_wrap)
+        except Exception:
+            _log.exception('Product photo tile failed')
         actions = QWidget()
         actions.setStyleSheet('background:transparent;')
         actions.setMinimumWidth(0)
@@ -939,8 +973,38 @@ class InventoryTab(QWidget):
         actions_row.addWidget(more, 0, Qt.AlignCenter)
         self._tbl.setCellWidget(i, 7, actions)
         apply_table_row_backgrounds(self._tbl, row=i)
-        if is_zero:
-            self._apply_zero_stock_row(i)
+
+    def _schedule_visible_row_widgets(self, *_args):
+        t = getattr(self, '_row_widget_timer', None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(30)
+            t.timeout.connect(self._build_visible_row_widgets)
+            self._row_widget_timer = t
+        t.start()
+
+    def _build_visible_row_widgets(self):
+        prods = getattr(self, '_row_products', None) or []
+        if not prods:
+            return
+        tbl = self._tbl
+        first = tbl.rowAt(0)
+        last = tbl.rowAt(max(0, tbl.viewport().height() - 1))
+        if first < 0:
+            first = 0
+        if last < 0:
+            last = min(len(prods) - 1, first + 30)
+        lo = max(0, first - self._WIDGET_ROW_MARGIN)
+        hi = min(len(prods) - 1, tbl.rowCount() - 1, last + self._WIDGET_ROW_MARGIN)
+        can_edit, can_delete = getattr(self, '_row_perms', (False, False))
+        built = getattr(self, '_rows_with_widgets', set())
+        for r in range(lo, hi + 1):
+            if r not in built:
+                try:
+                    self._build_row_widgets(r, prods[r], can_edit, can_delete)
+                except Exception:
+                    _log.exception('Inventory row widgets failed')
 
     def _open_row_menu(self, pid, can_edit, can_delete, anchor):
         if not pid:
