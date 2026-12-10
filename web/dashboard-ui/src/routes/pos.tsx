@@ -36,7 +36,7 @@ import { GET, POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { BackdateReasonPicker, backdateWarning, normalizeBackdateReason } from "@/components/business-date-field";
 import { KES, saleDayCaption, shopTodayISO } from "@/lib/format";
-import { parseQuantity, quantityStep } from "@/lib/quantity";
+import { nextSaleQuantity, parseQuantity, quantityStep } from "@/lib/quantity";
 import { wheelStep } from "@/lib/wheel-steps";
 import { cn } from "@/lib/utils";
 
@@ -112,12 +112,6 @@ function readHeldSale(): Line[] | null {
 
 const PAGE_SIZE = 12;
 const QTY_STEP = 0.25;
-
-function snapQty(value: number) {
-  const n = Math.round(Number(value) * 100) / 100;
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return n;
-}
 
 function formatQty(value: number) {
   const n = Math.round(value * 100) / 100;
@@ -464,7 +458,7 @@ function POS() {
     const current = cart
       .filter((line) => line.product_id === p.id && !line.fifo_override)
       .reduce((sum, line) => sum + line.quantity, 0);
-    const quantity = current ? snapQty(current + saleQtyStep(p.unit, qtyStep, p.allow_decimal_qty)) : 1;
+    const quantity = nextSaleQuantity(current, Number(p.stock), saleQtyStep(p.unit, qtyStep, p.allow_decimal_qty), p.unit, p.allow_decimal_qty);
     if (quantity > Number(p.stock) + 0.0001) {
       toast.error(`Only ${p.stock} in stock`);
       return;

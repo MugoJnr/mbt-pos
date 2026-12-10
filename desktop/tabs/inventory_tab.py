@@ -1805,6 +1805,8 @@ class _ProdDlg(QDialog):
         self.decimals.addItem('Follow the unit', None)
         self.decimals.addItem('Allow decimal quantities', 1)
         self.decimals.addItem('Whole quantities only', 0)
+        # A new product starts on decimals. Saved products show what they have.
+        self.decimals.setCurrentIndex(1)
         self.status = Select(items=list(PRODUCT_STATUSES))
         self.status.setMinimumHeight(42)
 

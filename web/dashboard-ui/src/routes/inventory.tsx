@@ -280,7 +280,7 @@ function Inventory() {
   const [npSku, setNpSku] = useState("");
   const [npBarcode, setNpBarcode] = useState("");
   const [npUnit, setNpUnit] = useState("pcs");
-  const [npDecimal, setNpDecimal] = useState("");
+  const [npDecimal, setNpDecimal] = useState("1");
   const [npMatches, setNpMatches] = useState<{ id: number; name: string; sku?: string; reason: string }[]>([]);
   const [npConfirm, setNpConfirm] = useState(false);
   const [batchSearch, setBatchSearch] = useState("");
@@ -327,7 +327,7 @@ function Inventory() {
   const [stocktakeBackdate, setStocktakeBackdate] = useState("");
   const [stocktakeMsg, setStocktakeMsg] = useState("");
   const [newProduct, setNewProduct] = useState({
-    name: "", sku: "", category: "", price: "", cost_price: "", stock: "0", unit: "pcs", decimal_qty: "", barcode: "",
+    name: "", sku: "", category: "", price: "", cost_price: "", stock: "0", unit: "pcs", decimal_qty: "1", barcode: "",
   });
   const [newPhoto, setNewPhoto] = useState<File | null>(null);
   const [newPhotoUrl, setNewPhotoUrl] = useState("");
@@ -1124,7 +1124,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                             new_product: { name, sku, barcode, unit, allow_decimal_qty: npDecimalQty },
                           }]);
                           setNpName("");
-                          setNpDecimal("");
+                          setNpDecimal("1");
                           setNpSku("");
                           setNpBarcode("");
                           setNpConfirm(false);
@@ -2312,7 +2312,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         }
                       }
                       setShowAdd(false);
-                      setNewProduct({ name: "", sku: "", category: "", price: "", cost_price: "", stock: "0", unit: "pcs", decimal_qty: "", barcode: "" });
+                      setNewProduct({ name: "", sku: "", category: "", price: "", cost_price: "", stock: "0", unit: "pcs", decimal_qty: "1", barcode: "" });
                       setNewPhoto(null);
                       setNewPhotoUrl("");
                       qc.invalidateQueries({ queryKey: ["products"] });
