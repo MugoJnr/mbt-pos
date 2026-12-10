@@ -778,8 +778,11 @@ class _CustomersTab(QWidget):
     def _populate(self, custs):
         cur = self.p._currency
         self._tbl.setRowCount(0)
+        # Asked once per fill, not once per customer: has_permission opens the
+        # database each time (3.1.107 slow-PC fix).
+        can_collect = has_permission(self.p.user, 'debt.collect')
+        self._tbl.setRowCount(len(custs))
         for i, c in enumerate(custs):
-            self._tbl.insertRow(i)
             self._tbl.setItem(i, 0, tbl_item(c.get('name', '')))
             bal = float(c.get('total_outstanding', 0))
             self._tbl.setItem(i, 1, tbl_right(_fmt(bal, cur),
@@ -805,7 +808,7 @@ class _CustomersTab(QWidget):
                 lambda _, cid=c['id']: self._open_ledger(cid))
             cl.addWidget(ledger_btn)
 
-            if float(c.get('total_outstanding') or 0) > 0.009 and has_permission(self.p.user, 'debt.collect'):
+            if float(c.get('total_outstanding') or 0) > 0.009 and can_collect:
                 pay_btn = QPushButton('Receive')
                 pay_btn.setMinimumHeight(34)
                 pay_btn.setMinimumWidth(78)

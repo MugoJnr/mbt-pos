@@ -1729,8 +1729,15 @@ class CartList(QWidget):
     def set_items(self, items: list, currency='KES', select_index=None):
         """Rebuild rows. select_index: keep/select that line (default = last item)."""
         self._currency = currency or 'KES'
-        self.clear_rows()
         items = items or []
+        # Adding a product used to destroy and rebuild every cart line, so each
+        # scan got slower as the cart grew (about 150 ms at 15 lines on one
+        # fast core, several times that on a slow till). Lines that still show
+        # the same product are updated in place and only new lines are built
+        # (3.1.107). Anything else (a removed line, another layout) rebuilds.
+        if self._reuse_rows(items, currency, select_index):
+            return
+        self.clear_rows()
         if not items:
             self._empty.show()
             self._fit_scroll_to_rows()
@@ -1750,6 +1757,9 @@ class CartList(QWidget):
             row.removeClicked.connect(lambda idx=i: self.removeClicked.emit(idx))
             row.rowClicked.connect(lambda idx=i: self.select_index(idx, focus_qty=False))
             row.chooseBatch.connect(lambda idx=i: self.chooseBatchClicked.emit(idx))
+            row._mbt_sig = self._row_signature(item)
+            row._mbt_density = self._density
+            row._mbt_currency = currency
             self._lay.insertWidget(stretch_idx + i, row)
             try:
                 from PyQt5.QtCore import Qt as _Qt
@@ -1776,6 +1786,72 @@ class CartList(QWidget):
                 QTimer.singleShot(0, lambda i=flash_idx: self._scroll_and_flash(i))
         except Exception:
             pass
+
+    @staticmethod
+    def _row_signature(item: dict):
+        item = item or {}
+        return (
+            item.get('product_id'), item.get('unit'), item.get('allow_decimal_qty'),
+            item.get('layer_id'), bool(item.get('batch_priced')),
+            bool(item.get('fifo_override')), item.get('product_name'), item.get('sku'),
+        )
+
+    def _reuse_rows(self, items, currency, select_index=None) -> bool:
+        rows = self._rows
+        if not rows or len(items) < len(rows):
+            return False
+        for row, item in zip(rows, items):
+            if (getattr(row, '_mbt_sig', None) != self._row_signature(item)
+                    or getattr(row, '_mbt_density', None) != self._density
+                    or getattr(row, '_mbt_currency', None) != currency):
+                return False
+        if len(items) == len(rows):
+            return False  # nothing added: keep the full rebuild path
+        for i, (row, item) in enumerate(zip(rows, items)):
+            try:
+                row.update_item(item)
+                row.set_index(i + 1)
+            except Exception:
+                return False
+        start = len(rows)
+        stretch_idx = self._lay.count() - 1
+        self._empty.hide()
+        if hasattr(self, '_cart_room_hint') and self._cart_room_hint is not None:
+            self._cart_room_hint.setVisible(len(items) < 4 and self._density != 'table')
+        for i in range(start, len(items)):
+            item = items[i]
+            row = CartLineRow(item, currency=currency, density=self._density, index=i + 1)
+            row.qtyChanged.connect(lambda v, idx=i: self.qtyChanged.emit(idx, v))
+            row.discChanged.connect(lambda v, idx=i: self.discChanged.emit(idx, v))
+            row.priceChanged.connect(lambda v, idx=i: self.priceChanged.emit(idx, v))
+            row.removeClicked.connect(lambda idx=i: self.removeClicked.emit(idx))
+            row.rowClicked.connect(lambda idx=i: self.select_index(idx, focus_qty=False))
+            row.chooseBatch.connect(lambda idx=i: self.chooseBatchClicked.emit(idx))
+            row._mbt_sig = self._row_signature(item)
+            row._mbt_density = self._density
+            row._mbt_currency = currency
+            self._lay.insertWidget(stretch_idx + (i - start), row)
+            try:
+                row.setAttribute(Qt.WA_DontShowOnScreen, False)
+            except Exception:
+                pass
+            try:
+                from desktop.utils.quiet_ui import safe_show
+                safe_show(row)
+            except Exception:
+                row.show()
+            self._rows.append(row)
+        self._fit_scroll_to_rows()
+        if select_index is None:
+            select_index = len(self._rows) - 1
+        self.select_index(select_index, focus_qty=True, scroll=True)
+        try:
+            flash_idx = int(select_index)
+            if 0 <= flash_idx < len(self._rows):
+                QTimer.singleShot(0, lambda i=flash_idx: self._scroll_and_flash(i))
+        except Exception:
+            pass
+        return True
 
     def select_index(self, idx: int, focus_qty: bool = False, scroll: bool = True):
         if not self._rows:
