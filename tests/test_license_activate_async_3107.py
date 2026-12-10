@@ -139,6 +139,17 @@ def _make_tab(svc):
     return tab
 
 
+def _drop_tab(tab):
+    """Destroy the tab before its scratch licence database is removed.
+
+    The tab refreshes itself 500 ms after it opens. If that timer fires after
+    the database directory is gone, the slot raises and PyQt aborts the process.
+    """
+    tab.hide()
+    tab.deleteLater()
+    _APP.processEvents()
+
+
 def _run_tab(tab, key, timeout=30.0):
     """Click Activate; return (seconds the click blocked, worst GUI gap ms, result text)."""
     et = QElapsedTimer(); et.start()
@@ -218,7 +229,7 @@ class GuiNotBlockedTests(unittest.TestCase):
             self.assertTrue(tab.activate_btn.isEnabled())
             self.assertEqual(tab.activate_btn.text(), 'ACTIVATE LICENSE')
             self.assertEqual(new.disk_state(), want_state)
-            tab.close()
+            _drop_tab(tab)
 
     def test_blackhole(self):
         self._check('blackhole')
@@ -248,7 +259,7 @@ class SuccessTests(unittest.TestCase):
                 self.assertEqual(svc.calls, 1)
                 self.assertEqual(new.disk_state(), want_state)  # same licence on disk
                 self.assertTrue(new.engine.is_valid)
-                tab.close()
+                _drop_tab(tab)
 
 
 class FailureMessageTests(unittest.TestCase):
@@ -269,7 +280,7 @@ class FailureMessageTests(unittest.TestCase):
                 self.assertEqual(text, want_msg)
                 self.assertEqual(tab.key_input.text(), key)  # kept on failure
                 self.assertEqual(new.disk_state(), want_state)
-                tab.close()
+                _drop_tab(tab)
 
     def test_garbage_key(self):
         self._compare('NOT-A-KEY')
@@ -300,7 +311,7 @@ class FailureMessageTests(unittest.TestCase):
             tab._activate()
             self.assertEqual(tab.act_result.text(), 'Licence service not running.')
             self.assertFalse(getattr(tab, '_activating', False))
-            tab.close()
+            _drop_tab(tab)
 
 
 class GuardTests(unittest.TestCase):
@@ -333,7 +344,7 @@ class GuardTests(unittest.TestCase):
             _APP.processEvents(); time.sleep(0.01)
         self.assertEqual(type(svc).calls, 1)
         self.assertEqual(tab.act_result.text(), 'MugoByte Workspace did not answer.')
-        tab.close()
+        _drop_tab(tab)
 
     def test_closing_tab_mid_call_is_safe(self):
         gate = threading.Event()
@@ -375,7 +386,7 @@ class GuardTests(unittest.TestCase):
         while tab._activating and time.time() < end:
             _APP.processEvents(); time.sleep(0.01)
         self.assertEqual(seen, [True])
-        tab.close()
+        _drop_tab(tab)
 
 
 if __name__ == '__main__':
