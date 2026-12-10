@@ -1117,7 +1117,10 @@ class MainWindow(QMainWindow):
         if tid == 'sales':
             if hasattr(w, 'sale_completed'):
                 if 'dashboard' in self._tabs and hasattr(self._tabs['dashboard'], '_load'):
-                    w.sale_completed.connect(self._tabs['dashboard']._load)
+                    _dash = self._tabs['dashboard']
+                    # Only reload when the dashboard is on screen; it reloads
+                    # itself when opened (3.1.107: was a stall after every sale).
+                    w.sale_completed.connect(getattr(_dash, 'load_if_visible', _dash._load))
                 # reports may not exist yet ? reconnect in _ensure_tab('reports') if needed
             if hasattr(w, 'theme_changed'):
                 w.theme_changed.connect(self._apply_app_theme)

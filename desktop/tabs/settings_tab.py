@@ -1203,9 +1203,40 @@ class SettingsTab(QWidget):
         """Admin diagnostic strip — token/zone/DNS/SSL (no secrets)."""
         if not hasattr(self, '_cf_health'):
             return
+        # get_cloudflare_health_panel() does DNS lookups, a Cloudflare API call
+        # and an HTTPS check (8s timeout) for the shop domain.  It used to run
+        # right here on the GUI thread on every Settings open, freezing the till
+        # for seconds offline or on slow DNS.  Run it on a worker (3.1.107).
+        if getattr(self, '_cf_health_busy', False):
+            return
+        self._cf_health_busy = True
+        if not (self._cf_health.text() or '').strip():
+            self._cf_health.setText('Checking Cloudflare status…')
+        import threading
+
+        def _work():
+            try:
+                from backend.cloudflare_setup import get_cloudflare_health_panel
+                res = ('ok', get_cloudflare_health_panel())
+            except Exception as e:
+                res = ('err', e)
+
+            def _ui(res=res):
+                self._cf_health_busy = False
+                try:
+                    self._paint_cf_health_panel(*res)
+                except RuntimeError:
+                    pass  # tab already closed
+            from desktop.utils.qt_dispatch import run_on_ui_thread
+            run_on_ui_thread(_ui)
+
+        threading.Thread(target=_work, daemon=True, name='CF-HealthPanel').start()
+
+    def _paint_cf_health_panel(self, kind, p):
+        if kind != 'ok':
+            self._cf_health.setText(f'Health panel unavailable: {p}')
+            return
         try:
-            from backend.cloudflare_setup import get_cloudflare_health_panel
-            p = get_cloudflare_health_panel()
             lines = [
                 f"State: {p.get('connection_state')}  ·  Token: {p.get('token_type')} "
                 f"({'valid' if p.get('token_valid') else 'check'})",
@@ -1316,20 +1347,54 @@ class SettingsTab(QWidget):
             self._rh_sched.setStyleSheet(
                 f"color:{C['text2']}; font-size:12px; background:transparent;")
 
-    def _refresh_cf_status(self):
+    def _refresh_cf_status(self, live_status=None):
+        # live_status is None when called from the UI (tab show, after setup);
+        # we then paint from the last known status and fetch a fresh one on a
+        # worker.  get_remote_dashboard_status() shells out to tasklist, which
+        # takes a second or more on slow PCs, so it must not run on the GUI
+        # thread (3.1.107).  The worker repaints by calling back with the dict.
         try:
             from backend.cloudflare_setup import (
                 load_web_config, shop_to_subdomain, full_domain,
                 refresh_remote_setup_status,
             )
             # Never block the UI thread on network/DNS during tab show
-            try:
-                import threading
-                threading.Thread(
-                    target=refresh_remote_setup_status, daemon=True,
-                    name='CFStatusRefresh').start()
-            except Exception:
-                pass
+            if live_status is None and getattr(self, '_cf_status_busy', False):
+                self._cf_status_again = True  # re-check once the current one lands
+            if live_status is None and not getattr(self, '_cf_status_busy', False):
+                try:
+                    import threading
+                    self._cf_status_busy = True
+
+                    def _cf_status_worker():
+                        st = None
+                        try:
+                            refresh_remote_setup_status()
+                        except Exception:
+                            pass
+                        try:
+                            from backend.cloudflare_setup import get_remote_dashboard_status
+                            st = get_remote_dashboard_status() or {}
+                        except Exception:
+                            st = {}
+
+                        def _ui(st=st):
+                            self._cf_status_busy = False
+                            self._cf_last_status = st
+                            again = getattr(self, '_cf_status_again', False)
+                            self._cf_status_again = False
+                            try:
+                                self._refresh_cf_status(live_status=None if again else st)
+                            except RuntimeError:
+                                pass  # tab already closed
+                        from desktop.utils.qt_dispatch import run_on_ui_thread
+                        run_on_ui_thread(_ui)
+
+                    threading.Thread(
+                        target=_cf_status_worker, daemon=True,
+                        name='CFStatusRefresh').start()
+                except Exception:
+                    self._cf_status_busy = False
             wcfg = load_web_config()
         except Exception:
             wcfg = {}
@@ -1359,12 +1424,8 @@ class SettingsTab(QWidget):
             self._cf_setup_btn.setText('Repair / Re-check')
         else:
             # Prefer live status helper when available
-            st = {}
-            try:
-                from backend.cloudflare_setup import get_remote_dashboard_status
-                st = get_remote_dashboard_status()
-            except Exception:
-                st = {}
+            st = live_status if live_status is not None else (
+                getattr(self, '_cf_last_status', None) or {})
             state = st.get('state') or (
                 'configured' if (remote and domain) else 'needs_setup')
             detail = st.get('detail') or (

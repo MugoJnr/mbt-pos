@@ -510,15 +510,28 @@ class ThemeTableDelegate(QStyledItemDelegate):
     instead of being cut off with an ellipsis.
     """
 
+    # Sizing a long table measures every cell; the same text, header and font
+    # always give the same size, so remember it (3.1.107 slow-PC fix).
+    _SIZE_CACHE: dict = {}
+
     def sizeHint(self, option, index):
         text = str(index.data(Qt.DisplayRole) or '')
         header = _column_header(index)
+        key = (text, header, option.font.key())
+        cached = self._SIZE_CACHE.get(key)
+        if cached is not None:
+            return QSize(cached)
         fm = option.fontMetrics
         if _keep_one_line(text, header):
-            return QSize(fm.horizontalAdvance(text) + 36, max(44, fm.height() + 20))
-        width = 240
-        bounds = fm.boundingRect(QRect(0, 0, width - 28, 4000), int(Qt.TextWordWrap), text)
-        return QSize(width, max(44, bounds.height() + 18))
+            size = QSize(fm.horizontalAdvance(text) + 36, max(44, fm.height() + 20))
+        else:
+            width = 240
+            bounds = fm.boundingRect(QRect(0, 0, width - 28, 4000), int(Qt.TextWordWrap), text)
+            size = QSize(width, max(44, bounds.height() + 18))
+        if len(self._SIZE_CACHE) > 50000:
+            self._SIZE_CACHE.clear()
+        self._SIZE_CACHE[key] = QSize(size)
+        return size
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)

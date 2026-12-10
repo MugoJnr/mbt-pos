@@ -255,7 +255,7 @@ class DashboardTab(QWidget):
 
         self._build()
         self._t = QTimer(self)
-        self._t.timeout.connect(self._load)
+        self._t.timeout.connect(self.load_if_visible)
         self._t.start(60_000)
 
     # -- Build ---
@@ -1147,6 +1147,23 @@ class DashboardTab(QWidget):
             return
         banner.setText(f'{pending} request{"s" if pending != 1 else ""} waiting. Open Request Centre.')
         banner.show()
+
+    def load_if_visible(self):
+        """Minute timer / sale-completed hook (3.1.107).
+
+        A full dashboard reload is a set of report queries (0.4s on a fast PC
+        with a 30k-sale shop, seconds on a slow one).  It used to run every
+        minute and after every sale even while the cashier was on the Sales
+        screen, freezing the till each time.  When the dashboard is not on
+        screen we skip it; on_show() reloads it the moment it is opened, so
+        what the owner sees is still fresh.
+        """
+        try:
+            if not self.isVisible():
+                return
+        except RuntimeError:
+            return
+        self._load()
 
     def _load(self):
         self._refresh_pending_banner()

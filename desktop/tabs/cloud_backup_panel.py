@@ -25,6 +25,38 @@ class _Bridge(QObject):
     progress = pyqtSignal(str, float)
 
 
+_SESSION_EXPIRED_TEXT = (
+    'Your MugoByte cloud sign-in has expired. Enter your password and press '
+    'Login to sign in again. Sales and backups on this PC are safe.'
+)
+
+
+_OFFLINE_TEXT = (
+    'Offline — MugoByte Cloud unreachable. Check the internet and try again. '
+    'The till keeps working offline.'
+)
+
+
+def friendly_cloud_error(err) -> str:
+    """Plain words for cloud errors the owner can act on (3.1.107).
+
+    Supabase answers an expired or revoked session with texts such as
+    "Invalid Refresh Token: Refresh Token Not Found" or "JWT expired", which
+    told the owner nothing.  Only the wording changes; the error still shows.
+    """
+    text = str(err or '').strip()
+    low = text.lower()
+    if ('refresh token' in low or 'jwt expired' in low or 'token is expired' in low
+            or 'exp" claim' in low or low == 'not signed in' or 'no refresh token' in low):
+        return _SESSION_EXPIRED_TEXT
+    if ('max retries exceeded' in low or 'connection refused' in low
+            or 'failed to establish a new connection' in low
+            or 'name resolution' in low or 'getaddrinfo failed' in low
+            or 'read timed out' in low or 'connect timeout' in low):
+        return _OFFLINE_TEXT
+    return text
+
+
 class CloudBackupPanel(QWidget):
     """Embeddable Cloud Backup section for SettingsTab."""
 
@@ -231,6 +263,10 @@ class CloudBackupPanel(QWidget):
                     f"{'Auto-backup ON' if st.get('enabled') else 'Auto-backup OFF'} · "
                     f"every {hrs}h · rolling (latest + {int(cfg.get('backup_keep_count') or 7)} daily)"
                 )
+            elif st.get('reauth_required'):
+                title = 'Sign in again'
+                sub = ('This PC cannot read the saved cloud sign-in. Enter your '
+                       'password and press Login. Sales on this PC are safe.')
             elif not st.get('configured'):
                 title = 'Cloud unavailable'
                 sub = (
@@ -254,9 +290,9 @@ class CloudBackupPanel(QWidget):
                 else:
                     sub += "\nPortal sync: up to date."
                 if pending and st.get('outbox_last_error'):
-                    sub += f"\nPortal sync error: {st['outbox_last_error'][:160]}"
+                    sub += f"\nPortal sync error: {friendly_cloud_error(st['outbox_last_error'])[:160]}"
             if st.get('last_error'):
-                sub += f"\nLast error: {st['last_error']}"
+                sub += f"\nLast error: {friendly_cloud_error(st['last_error'])}"
 
             self._status_title.setText(title)
             self._status_sub.setText(sub)
@@ -375,10 +411,11 @@ class CloudBackupPanel(QWidget):
             else:
                 QMessageBox.information(self, 'MugoByte Platform', payload.get('message') or 'Success')
         else:
-            err = payload.get('error') or 'Failed'
+            err = friendly_cloud_error(payload.get('error') or 'Failed')
             if payload.get('queued'):
                 self._msg.setText(f'Queued offline: {err}')
             else:
+                self._msg.setText(err)  # was left on "Working…"
                 QMessageBox.warning(self, 'MugoByte Platform', err)
         self.refresh()
 
@@ -386,10 +423,11 @@ class CloudBackupPanel(QWidget):
         """History could not load. Say so quietly; no popup and no new read."""
         self._history_loading = False
         if not self._busy:
-            self._msg.setText(f'Backup history could not load: {str(err)[:160]}')
+            self._msg.setText(f'Backup history could not load: {friendly_cloud_error(err)[:160]}')
 
     def _on_worker_err(self, err: str):
         self._set_busy(False)
+        err = friendly_cloud_error(err)
         self._msg.setText(err)
         QMessageBox.warning(self, 'MugoByte Platform', err)
         self.refresh()
