@@ -2062,7 +2062,7 @@ class SalesTab(QWidget):
             save_held_sale(snap)
         except Exception:
             pass
-        self._clear()
+        self._clear(force=True)
         self._update_hold_buttons()
         _sfx('ok')
         if replaced:
@@ -2084,7 +2084,7 @@ class SalesTab(QWidget):
             save_held_sale(snap)
         except Exception:
             pass
-        self._clear()
+        self._clear(force=True)
         self._update_hold_buttons()
         _sfx('ok')
         if replaced:
@@ -2597,6 +2597,68 @@ class SalesTab(QWidget):
         self._refresh_cart()
         _sfx('ok')
 
+    # ── Till rights (3.1.109) ───────────────────────────────────────────
+    # Read once and kept for a minute, so typing in the cart never touches the
+    # database. The API checks the same rights again when the sale is saved.
+    def _till_rights(self) -> dict:
+        now = time.monotonic()
+        cached = getattr(self, '_till_rights_cache', None)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+        rights = {'discount': True, 'price': True, 'remove': True, 'reprint': True, 'cap': None}
+        try:
+            from desktop.utils.security import discount_limit_pct, has_permission, load_user_auth
+            user = dict((self.user or {}).get('user') or self.user or {})
+            if 'permission_grants' not in user:
+                loaded = load_user_auth(user.get('id')) if user.get('id') else None
+                if loaded:
+                    user.update(loaded)
+                    user['permission_grants'] = sorted(loaded['permission_grants'])
+                    user['permission_denials'] = sorted(loaded['permission_denials'])
+                else:
+                    # No stored row (a test shell). Use the role on screen; the
+                    # API still checks the saved account when the sale is saved.
+                    user.pop('id', None)
+            rights = {
+                'discount': has_permission(user, 'sales.discount'),
+                'price': has_permission(user, 'sales.price_override'),
+                'remove': has_permission(user, 'sales.remove_line'),
+                'reprint': has_permission(user, 'sales.reprint'),
+                'cap': discount_limit_pct(user),
+            }
+        except Exception:
+            pass
+        self._till_rights_cache = (now, rights)
+        return rights
+
+    def _refuse(self, message: str) -> None:
+        _sfx('warning')
+        soft_warn(self, message)
+
+    def _discount_room(self, exclude_line=None, include_cart=True) -> float:
+        """How much more discount this person may give on the current cart."""
+        cap = SalesTab._till_rights(self).get('cap')
+        if cap is None:
+            return float('inf')
+        gross = sum(self._line_gross(i) for i in self.cart)
+        used = sum(float(i.get('discount') or 0) for n, i in enumerate(self.cart) if n != exclude_line)
+        if include_cart:
+            used += self._cart_disc_value()
+        return max(0.0, round(gross * cap / 100.0 - used, 2))
+
+    def _allowed_line_disc(self, idx, wanted: float) -> float:
+        if wanted <= 0.005:
+            return wanted
+        rights = SalesTab._till_rights(self)
+        if not rights.get('discount'):
+            self._refuse('Your account cannot give discounts. Ask a manager.')
+            return 0.0
+        room = SalesTab._discount_room(self, exclude_line=idx)
+        if wanted > room + 0.009:
+            self._refuse(f"Your discount limit is {rights.get('cap'):g}% of the sale.")
+            return max(0.0, room)
+        return wanted
+
     def _parse_kes(self, text):
         """Parse typed KES amount; commas and spaces allowed."""
         s = (text or '').strip().replace(',', '').replace(' ', '')
@@ -2634,7 +2696,7 @@ class SalesTab(QWidget):
                 self._cart_list.select_index(idx, focus_qty=False, scroll=False)
             self._recalc()
             return
-        item['discount'] = float(v)
+        item['discount'] = float(SalesTab._allowed_line_disc(self, idx, float(v)))
         self._apply_line_total(item)
         if hasattr(self, '_cart_list'):
             self._cart_list.update_row(idx, item)
@@ -2650,6 +2712,13 @@ class SalesTab(QWidget):
             price = max(0.0, round(float(v), 2))
         except (TypeError, ValueError):
             price = float(item.get('unit_price') or 0)
+        if (abs(price - float(item.get('unit_price') or 0)) > 0.005
+                and not SalesTab._till_rights(self).get('price')):
+            self._refuse('Your account cannot change prices in the cart. Ask a manager.')
+            price = float(item.get('unit_price') or 0)
+            if hasattr(self, '_cart_list'):
+                self._cart_list.update_row(idx, item)
+            return
         item['unit_price'] = price
         self._apply_line_total(item)
         if hasattr(self, '_cart_list'):
@@ -2665,6 +2734,8 @@ class SalesTab(QWidget):
         if gross <= 0:
             return
         new_d = max(0.0, min(gross, float(item.get('discount') or 0) + float(delta)))
+        if new_d > float(item.get('discount') or 0):
+            new_d = SalesTab._allowed_line_disc(self, idx, new_d)
         item['discount'] = round(new_d, 2)
         self._apply_line_total(item)
         if hasattr(self, '_cart_list'):
@@ -2750,6 +2821,9 @@ class SalesTab(QWidget):
 
     def _rm(self, idx):
         if 0 <= idx < len(self.cart):
+            if not SalesTab._till_rights(self).get('remove'):
+                self._refuse('Your account cannot remove cart lines. Ask a manager.')
+                return
             del self.cart[idx]
             sel = getattr(self, '_cart_select_idx', None)
             if not self.cart:
@@ -2772,6 +2846,16 @@ class SalesTab(QWidget):
         parsed = self._parse_kes(self._disc.text())
         if parsed is None:
             parsed = 0.0
+        if parsed > 0.005:
+            rights = SalesTab._till_rights(self)
+            if not rights.get('discount'):
+                self._refuse('Your account cannot give discounts. Ask a manager.')
+                parsed = 0.0
+            else:
+                room = SalesTab._discount_room(self, include_cart=False)
+                if parsed > room + 0.009:
+                    self._refuse(f"Your discount limit is {rights.get('cap'):g}% of the sale.")
+                    parsed = max(0.0, room)
         self._disc.blockSignals(True)
         self._disc.setText(f'{parsed:.2f}')
         self._disc.setReadOnly(False)
@@ -2943,8 +3027,14 @@ class SalesTab(QWidget):
                 self._diff_lbl.setStyleSheet(
                     f"color:{ok_color};font-size:12px;font-weight:600;background:transparent;")
 
-    def _clear(self):
-        """Manual Clear cart — full After Sale defaults (Walk-in, Cash, focus)."""
+    def _clear(self, *_args, force=False):
+        """Manual Clear cart — full After Sale defaults (Walk-in, Cash, focus).
+
+        Hold and Suspend save the cart first and pass force=True.
+        """
+        if not force and self.cart and not SalesTab._till_rights(self).get('remove'):
+            self._refuse('Your account cannot clear the cart. Ask a manager.')
+            return
         from desktop.utils.state_reset import StateResetManager
         cfg = {}
         try:
@@ -3717,6 +3807,9 @@ class SalesTab(QWidget):
             logging.getLogger(__name__).warning('Document window did not open: %s', exc)
 
     def _reprint_receipt(self):
+        if not SalesTab._till_rights(self).get('reprint'):
+            self._refuse('Your account cannot reprint receipts. Ask a manager.')
+            return
         default = self._last_receipt or ''
         receipt, ok = QInputDialog.getText(
             self, 'Reprint Receipt',

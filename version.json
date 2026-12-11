@@ -1,8 +1,8 @@
 {
-    "version": "3.1.108",
-    "build": "RC-2026-12-10-v3.1.108",
+    "version": "3.1.109",
+    "build": "RC-2026-12-11-v3.1.109",
     "released": "2026-12-10",
-    "release_notes": "A product with less than one unit left, such as 0.5 kg or 0.25 l, can now be added to the cart. The first tap adds what is left, a tap that would go past the stock adds the last bit that remains, and nothing above the stock is ever allowed. Whole-number products are not changed. New products start with Allow decimal quantities selected on the till and on the web dashboard, and products that already have a saved choice keep it. The same fix applies to the web dashboard Sales screen.",
+    "release_notes": "Each staff account can now have its own till rights, even when two cashiers or two managers share a role. An administrator can switch off discounts, price changes in the cart, removing cart lines or clearing the cart, and reprints for one person, and can set that person's largest discount as a percent of the sale. The till and the web dashboard both check these rights, and the shop server checks them again when the sale is saved. Nothing changes for anyone until an administrator changes it. Permission changes are written to the audit log with what changed. On the Sales screen the Sale options always show all four choices, and the layout switcher always shows its full name, including on small screens and at 125% or 150% display scaling.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.108/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.109/MBT_POS_Setup.exe"
 }

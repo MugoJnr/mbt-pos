@@ -18,8 +18,9 @@ TAB_ACTIONS = {
         'sales.request_void', 'sales.request_backdate', 'sales.business_day',
         'sales.edit', 'sales.variance_handle', 'sales.variance_approve',
         'inventory.sales.override_fifo',
+        'sales.discount', 'sales.price_override', 'sales.remove_line',
     ),
-    'receipts': ('sales.view_own', 'sales.view_all'),
+    'receipts': ('sales.view_own', 'sales.view_all', 'sales.reprint'),
     'inventory': (
         'inventory.view', 'inventory.view_cost', 'inventory.create',
         'inventory.edit_info', 'inventory.direct_price', 'inventory.receive',
@@ -272,6 +273,27 @@ def saved_mode_decision(api, action: str, pin: str = '', pin_username: str = '',
             'authoriser': pin_username or getattr(api, '_username', '') or '',
         }
     return {'proceed': True, 'mode': mode, 'authoriser': getattr(api, '_username', '') or ''}
+
+
+def mode_grant_denial(actor: dict, action: str, mode: str) -> str:
+    """'' when the actor may give this activity as Direct or Admin PIN.
+
+    A Direct or Admin PIN mode adds the permission to the person. An
+    administrator may only hand out what they hold themselves, the same rule
+    as the individual permission switches. Request approval adds nothing.
+    """
+    from desktop.utils.security import _resolved, effective_actions
+    mode = str(mode or '').strip().lower()
+    if mode not in ('direct', 'admin_pin'):
+        return ''
+    role = _resolved(actor)[0]
+    if role == 'superadmin':
+        return ''
+    if role != 'admin':
+        return 'Only an administrator can change how an activity is authorized.'
+    if str(action or '').strip() not in effective_actions(actor):
+        return 'You cannot grant a permission you do not have.'
+    return ''
 
 
 def apply_mode_change(role: str, grants, denials, modes: dict, action: str, mode: str) -> dict:

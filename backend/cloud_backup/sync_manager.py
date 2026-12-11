@@ -145,7 +145,8 @@ ENTITY_FIELD_ALLOWLIST = {
     },
     'user': {
         'id', 'username', 'role', 'full_name', 'email', 'is_active',
-        'tab_permissions', 'created_at', 'updated_at',
+        'tab_permissions', 'permission_grants', 'permission_denials',
+        'permission_modes', 'discount_max_pct', 'created_at', 'updated_at',
     },
     'supplier': {
         'id', 'name', 'phone', 'email', 'address', 'contact_name', 'is_active',

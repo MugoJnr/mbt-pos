@@ -1158,7 +1158,7 @@ def login():
     }, SECRET_KEY, algorithm='HS256')
 
     perms = json.loads(user['tab_permissions'] or '[]')
-    from desktop.utils.security import effective_actions
+    from desktop.utils.security import discount_limit_pct, effective_actions
     from desktop.utils.user_identity import public_name
     shown = public_name(dict(user))
     return jsonify({
@@ -1174,6 +1174,7 @@ def login():
             'permission_grants': user['permission_grants'] if 'permission_grants' in user.keys() else '[]',
             'permission_denials': user['permission_denials'] if 'permission_denials' in user.keys() else '[]',
             'effective_permissions': sorted(effective_actions(dict(user))),
+            'discount_max_pct': discount_limit_pct(dict(user)),
         }
     })
 
@@ -1199,7 +1200,7 @@ def me():
             perms = json.loads(perms or '[]')
         except (TypeError, ValueError):
             perms = []
-    from desktop.utils.security import effective_actions
+    from desktop.utils.security import discount_limit_pct, effective_actions
     return jsonify({
         'id': user.get('id'),
         'username': user.get('username'),
@@ -1211,6 +1212,7 @@ def me():
         'permission_grants': user.get('permission_grants') or '[]',
         'permission_denials': user.get('permission_denials') or '[]',
         'effective_permissions': sorted(effective_actions(user)),
+        'discount_max_pct': discount_limit_pct(user),
         'is_active': user.get('is_active', 1),
         'tab_permissions': perms,
     })
@@ -1435,7 +1437,7 @@ def list_users():
                           display_name, name_format, phone, identity_status, account_kind,
                           role, email, is_active,
                           tab_permissions, permission_grants, permission_denials, permission_modes,
-                          capability_customized, created_at, last_login FROM users""").fetchall()
+                          capability_customized, discount_max_pct, created_at, last_login FROM users""").fetchall()
     rows = []
     for user in users:
         item = dict(user)
@@ -1639,6 +1641,11 @@ def update_user(uid):
         incoming = data.get('permission_modes') or {}
         if not isinstance(incoming, dict) or not incoming:
             return jsonify({'error': 'Choose an activity and an authorization.'}), 400
+        from desktop.utils.capability_modes import mode_grant_denial
+        for action, mode in incoming.items():
+            refused = mode_grant_denial(g.current_user or {}, action, mode)
+            if refused:
+                return jsonify({'error': refused}), 403
         for action, mode in incoming.items():
             cleaned_modes = apply_mode_change(new_role, grants, denials, modes, action, mode)
             if cleaned_modes.get('error'):
@@ -1670,6 +1677,15 @@ def update_user(uid):
         values.append(json.dumps(cleaned['permission_grants']))
         fields.append("permission_denials=?")
         values.append(json.dumps(cleaned['permission_denials']))
+    if 'discount_max_pct' in data:
+        from desktop.utils.security import clean_discount_cap_change
+        if int(uid) == int((g.current_user or {}).get('id') or 0):
+            return jsonify({'error': 'You cannot change your own discount limit.'}), 400
+        cap = clean_discount_cap_change(g.current_user or {}, new_role, data.get('discount_max_pct'))
+        if cap.get('error'):
+            return jsonify(cap), int(cap.get('status') or 400)
+        fields.append("discount_max_pct=?")
+        values.append(cap['value'])
     if 'password' in data:
         pw_hash = hash_pw(data['password'])
         fields.append("password_hash=?")
@@ -1703,6 +1719,14 @@ def update_user(uid):
     override = data.get('permission_override')
     if isinstance(override, dict):
         bits.append(f"override {override.get('action')} {override.get('state')}")
+    elif isinstance(override, list):
+        bits.extend(
+            f"override {o.get('action')} {o.get('state')}" for o in override if isinstance(o, dict)
+        )
+    if isinstance(data.get('permission_modes'), dict):
+        bits.extend(f"mode {k} {v}" for k, v in data['permission_modes'].items())
+    if 'discount_max_pct' in data:
+        bits.append(f"discount limit {target.get('discount_max_pct')} -> {data.get('discount_max_pct')}")
     log_action('UPDATE_USER', 'admin', ' '.join(bits))
     if identity.get('before'):
         log_action(
@@ -2112,7 +2136,10 @@ def create_sale():
                     if non_finite_field(t, ('amount',))), '')
     if bad:
         return jsonify({'error': f'{bad} must be a number. The sale was not recorded.'}), 400
-    from desktop.utils.security import has_permission
+    from desktop.utils.security import has_permission, sale_pricing_denial
+    pricing_error = sale_pricing_denial(g.current_user or {}, get_db(), data)
+    if pricing_error:
+        return jsonify({'error': pricing_error + ' The sale was not recorded.'}), 403
     if any(item.get('layer_id') or item.get('fifo_override') for item in items):
         if not has_permission(g.current_user, 'inventory.sales.override_fifo'):
             return jsonify({'error': 'You cannot choose a batch. The sale was not recorded.'}), 403
@@ -2532,6 +2559,8 @@ def sale_document_print(sale_id):
         return jsonify({'error': 'Forbidden'}), 403
     from printing.sale_documents import print_existing_sale
     body = request.json or {}
+    if body.get('reprint') and not body.get('automatic') and not _shop_can('sales.reprint'):
+        return jsonify({'error': 'Your account cannot reprint receipts. Ask a manager.', 'printed': False}), 403
     before = get_db().execute("SELECT COUNT(*) FROM sales").fetchone()[0]
     outcome = print_existing_sale(
         get_db(), sale_id,

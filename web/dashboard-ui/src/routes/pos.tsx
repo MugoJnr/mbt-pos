@@ -145,6 +145,13 @@ function POS() {
   const canChooseBatch = actions
     ? actions.includes("inventory.sales.override_fifo")
     : ["admin", "superadmin"].includes(String(user?.role || "").toLowerCase());
+  // Till rights (3.1.109). Missing lists (an older API) keep the old behaviour.
+  const canDiscount = actions ? actions.includes("sales.discount") : true;
+  const canChangePrice = actions ? actions.includes("sales.price_override") : true;
+  const canRemoveLine = actions ? actions.includes("sales.remove_line") : true;
+  const canReprint = actions ? actions.includes("sales.reprint") : true;
+  const rawCap = (user as any)?.discount_max_pct;
+  const discountCap = rawCap === null || rawCap === undefined || rawCap === "" ? null : Number(rawCap);
   const role = String(user?.role || "");
   const canDate = ["admin", "superadmin", "manager"].includes(role);
   const canRequestDate = canDate || role === "cashier";
@@ -561,6 +568,14 @@ function POS() {
     toast.success("Held sale restored");
   };
 
+  const clearCartClicked = () => {
+    if (!canRemoveLine && cart.length) {
+      toast.error("Your account cannot clear the cart. Ask a manager.");
+      return;
+    }
+    clearCart();
+  };
+
   const clearCart = () => {
     setCart([]);
     setDiscount(0);
@@ -789,6 +804,10 @@ function POS() {
     if (!print) {
       setDocNotice("");
       setDocOpen(true);
+      return;
+    }
+    if (!canReprint) {
+      toast.error("Your account cannot reprint receipts. Ask a manager.");
       return;
     }
     const printed = await POST<any>(`/sales/${lastSaleId}/document/print`, { automatic: false, reprint: true });
@@ -1038,7 +1057,7 @@ function POS() {
               </button>
               <button
                 type="button"
-                onClick={clearCart}
+                onClick={clearCartClicked}
                 className="min-h-11 px-3 rounded-xl border border-err/45 text-[12px] font-semibold text-err hover:bg-err/10 transition-ui"
               >
                 Clear
@@ -1057,9 +1076,9 @@ function POS() {
             ) : (
               <div className="divide-y divide-border">
                 {cart.map((l) => (
-                  <div key={lineKey(l)} className="px-2 py-1.5 flex items-center gap-1.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13px] font-semibold text-text truncate">{l.product_name}</div>
+                  <div key={lineKey(l)} className="px-2 py-1.5 flex flex-wrap items-center gap-1.5">
+                    <div className="min-w-0 flex-1 basis-full">
+                      <div className="text-[13px] font-semibold text-text truncate" title={l.product_name}>{l.product_name}</div>
                       {canChooseBatch && !l.fifo_override ? (
                         <button type="button" className="text-[10px] font-semibold text-primary" onClick={() => void chooseBatch(l)}>
                           Choose batch
@@ -1074,9 +1093,13 @@ function POS() {
                       min={0}
                       step={1}
                       value={l.unit_price}
-                      onChange={(e) => setLinePrice(lineKey(l), parseFloat(e.target.value) || 0)}
+                      readOnly={!canChangePrice}
+                      onChange={(e) => {
+                        if (!canChangePrice) return;
+                        setLinePrice(lineKey(l), parseFloat(e.target.value) || 0);
+                      }}
                       className="h-8 w-16 rounded-lg border border-border bg-input px-1 text-[12px] font-bold text-right text-text tabular-nums shrink-0"
-                      title={`Price (${currency})`}
+                      title={canChangePrice ? `Price (${currency})` : "Your account cannot change prices"}
                       aria-label={`Price for ${l.product_name}`}
                     />
                     <div className="inline-flex items-center rounded-lg border border-border bg-input shrink-0">
@@ -1152,7 +1175,11 @@ function POS() {
                       min={0}
                       step={10}
                       value={l.discount || ""}
-                      onChange={(e) => setLineDiscount(lineKey(l), parseFloat(e.target.value) || 0)}
+                      readOnly={!canDiscount}
+                      onChange={(e) => {
+                        if (!canDiscount) return;
+                        setLineDiscount(lineKey(l), parseFloat(e.target.value) || 0);
+                      }}
                       className="h-8 w-14 rounded-lg border border-border bg-input px-1 text-[12px] font-bold text-right text-text tabular-nums shrink-0"
                       placeholder="Disc"
                       title={`Line discount (${currency})`}
@@ -1164,7 +1191,14 @@ function POS() {
                     <button
                       type="button"
                       aria-label="Remove"
-                      onClick={() => setQty(lineKey(l), l.product_id, 0)}
+                      title={canRemoveLine ? "Remove this line" : "Your account cannot remove cart lines"}
+                      onClick={() => {
+                        if (!canRemoveLine) {
+                          toast.error("Your account cannot remove cart lines. Ask a manager.");
+                          return;
+                        }
+                        setQty(lineKey(l), l.product_id, 0);
+                      }}
                       className="h-8 w-8 grid place-items-center rounded-lg text-err hover:bg-err/10 shrink-0"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -1322,11 +1356,17 @@ function POS() {
                     <input
                       type="number"
                       value={discount || ""}
-                      onChange={(e) => setDiscount(parseFloat(e.target.value) || 0)}
+                      readOnly={!canDiscount}
+                      title={!canDiscount ? "Your account cannot give discounts" : discountCap !== null ? `Your limit is ${discountCap}% of the sale` : "Cart discount"}
+                      onChange={(e) => {
+                        if (!canDiscount) return;
+                        setDiscount(parseFloat(e.target.value) || 0);
+                      }}
                       className="h-7 w-16 rounded-md border border-border bg-input px-1 text-right text-xs font-bold text-text"
                       placeholder="0"
                       aria-label="Cart discount"
                     />
+                    {discountCap !== null && canDiscount ? <span className="text-[10px] text-muted-fg">max {discountCap}%</span> : null}
                   </label>
                   <span>
                     Tax {(taxRate * 100).toFixed(0)}% {KES(tax, currency)}

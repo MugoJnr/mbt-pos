@@ -5,7 +5,7 @@ this module only rearranges visibility, density, and Pro-only accessory chrome.
 """
 from __future__ import annotations
 
-from PyQt5.QtCore import QEvent, QObject, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QSize, QTimer, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QPushButton, QRadioButton, QSizePolicy,
@@ -1219,6 +1219,21 @@ class SaleTypeGroup(QWidget):
         for c in range(int(cols)):
             self._radio_lay.setColumnStretch(c, 1)
         self.refresh_theme()
+        self._reserve_height()
+
+    def _reserve_height(self) -> None:
+        """Keep room for every radio row, so the second row is never cut off.
+
+        Runs only when the arrangement changes (one row <-> 2x2), not per frame.
+        """
+        try:
+            self._root.activate()
+            need = int(self._root.sizeHint().height() or 0)
+            if need > 0:
+                self.setMinimumHeight(need)
+                self.updateGeometry()
+        except Exception:
+            pass
 
     def _horizontal_need(self) -> int:
         radios = list(self._radios.values())
@@ -1280,6 +1295,7 @@ class SaleTypeGroup(QWidget):
             for key, _label in self._OPTIONS:
                 self._radio_lay.addWidget(self._radios[key])
         self.refresh_theme()
+        self._reserve_height()
 
     def refresh_theme(self):
         fs = 11 if self._horizontal else 12
@@ -1312,7 +1328,26 @@ class QuickActionTile(QPushButton):
         self.setMinimumHeight(40)
         self.setMaximumHeight(64)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._full_label = label
         self.refresh_theme()
+
+    def resizeEvent(self, event):
+        """Use the short name when the full one would be cut (small screens, 125%+).
+
+        The full name stays in the tooltip, so nothing is lost.
+        """
+        super().resizeEvent(event)
+        full = getattr(self, '_full_label', '') or ''
+        short = _QUICK_ACTION_SHORT.get(full, full)
+        want = full
+        try:
+            room = int(event.size().width()) - 10
+            if self.fontMetrics().horizontalAdvance(full) > room:
+                want = short
+        except Exception:
+            want = full
+        if self.text() != want:
+            self.setText(want)
 
     def refresh_theme(self):
         a = self._accent
@@ -1326,6 +1361,18 @@ class QuickActionTile(QPushButton):
             f"QPushButton#posQuickTile:disabled{{color:{C['muted']};"
             f"background:{C['panel']};border-color:{C['border']};}}")
 
+
+_QUICK_ACTION_SHORT = {
+    'Hold Sale': 'Hold',
+    'Suspend Sale': 'Suspend',
+    'Clear Cart': 'Clear',
+    'Request Void': 'Void',
+    'Return / Exchange': 'Returns',
+    'Print Preview': 'Preview',
+    'Recent Sales': 'Recent',
+    'Review Cart': 'Cart',
+    'Focus Mode': 'Focus',
+}
 
 _QUICK_ACTION_TIPS = {
     '_hold_sale': 'Park the current cart (in-memory; cleared on exit)',
@@ -1814,7 +1861,13 @@ def sync_pro_square_layout(tab) -> None:
     layout_combo = getattr(tab, '_layout_combo', None)
     if _alive(layout_combo):
         try:
-            layout_combo.setFixedWidth(128 if narrow_prod else 168)
+            # Wide enough for the longest layout name, so it is never cut.
+            fm = layout_combo.fontMetrics()
+            longest = max(
+                (fm.horizontalAdvance(layout_combo.itemText(i)) for i in range(layout_combo.count())),
+                default=0,
+            )
+            layout_combo.setFixedWidth(max(128 if narrow_prod else 168, longest + 44))
         except Exception:
             pass
 
@@ -2209,6 +2262,7 @@ def apply_checkout_pro_chrome(tab) -> None:
                     pass
     apply_checkout_foot_rhythm(tab, pro_primary_only=True)
     pin_checkout_totals(tab)
+    ensure_pro_action_strip(tab)
     charge = getattr(tab, '_charge_btn', None)
     if _alive(charge):
         charge.setText(_charge_label_for_sale_type(
@@ -2238,6 +2292,144 @@ def apply_checkout_pro_chrome(tab) -> None:
     except Exception:
         pass
     sync_pro_square_layout(tab)
+
+
+# ── Pinned action strip (3.1.109) ─────────────────────────────────────────────
+# On short or narrow rails the Sale Actions pad sits below the fold. A small
+# strip above Complete Sale keeps Hold and Clear one click away and lists every
+# Sale Action in a "More actions" menu. The pad itself is unchanged. The strip
+# is rebuilt only when Checkout Pro is applied, and shown or hidden on resize.
+
+def ensure_pro_action_strip(tab) -> None:
+    foot = getattr(tab, '_checkout_foot', None)
+    charge = getattr(tab, '_charge_btn', None)
+    if not _alive(foot) or not _alive(charge):
+        return
+    fl = foot.layout()
+    if fl is None:
+        return
+    strip = getattr(tab, '_pro_action_strip', None)
+    if not _alive(strip):
+        from PyQt5.QtWidgets import QHBoxLayout, QMenu, QToolButton
+        strip = QWidget(foot)
+        strip.setObjectName('posProActionStrip')
+        hl = QHBoxLayout(strip)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(6)
+        btns = {}
+        for key, label, tip in (
+            ('_hold_sale', 'Hold', 'Park the current cart (Hold Sale)'),
+            ('_clear', 'Clear', 'Clear every line from the cart'),
+        ):
+            b = QPushButton(label, strip)
+            b.setObjectName('posProStripBtn')
+            b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumHeight(34)
+            b.setToolTip(tip)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _=False, h=key: _call_tab(tab, h))
+            hl.addWidget(b, 1)
+            btns[key] = b
+        more = QToolButton(strip)
+        more.setObjectName('posProStripMore')
+        more.setText('More actions \u25be')
+        more.setToolTip('Every Sale Action: Resume, Suspend, Void, Returns, Reprint, Preview and more')
+        more.setPopupMode(QToolButton.InstantPopup)
+        more.setMinimumHeight(34)
+        more.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        menu = QMenu(more)
+        more.setMenu(menu)
+        menu.aboutToShow.connect(lambda: _fill_more_menu(tab, menu))
+        hl.addWidget(more, 1)
+        strip._btns = btns
+        strip._more = more
+        tab._pro_action_strip = strip
+        a = C['gold']
+        strip.setStyleSheet(
+            f"QPushButton#posProStripBtn, QToolButton#posProStripMore{{background:{C['card2']};"
+            f"color:{C['text']};border:1px solid {C['border']};border-radius:8px;"
+            f"font-size:12px;font-weight:700;padding:4px 8px;}}"
+            f"QPushButton#posProStripBtn:hover, QToolButton#posProStripMore:hover{{border-color:{a};color:{a};}}"
+            f"QPushButton#posProStripBtn:disabled{{color:{C['muted']};}}"
+            f"QToolButton#posProStripMore::menu-indicator{{image:none;width:0;}}")
+        body_scroll = getattr(tab, '_actions_body_scroll', None)
+        if _alive(body_scroll):
+            body_scroll.viewport().installEventFilter(_StripWatcher(tab, body_scroll.viewport()))
+    if strip.parent() is not foot:
+        strip.setParent(foot)
+    idx = -1
+    for i in range(fl.count()):
+        item = fl.itemAt(i)
+        if item is not None and item.widget() is charge:
+            idx = i
+            break
+    present = any(fl.itemAt(i) is not None and fl.itemAt(i).widget() is strip for i in range(fl.count()))
+    if not present and idx >= 0:
+        fl.insertWidget(idx, strip)
+    sync_pro_action_strip(tab)
+
+
+def _fill_more_menu(tab, menu) -> None:
+    """Built when opened, so it always matches the pad (and its permissions)."""
+    menu.clear()
+    tiles = getattr(tab, '_quick_action_tiles', None) or {}
+    for handler, tile in tiles.items():
+        if not _alive(tile):
+            continue
+        if handler == '_void_sale' and getattr(tab, '_void_btn', None) is None:
+            continue
+        act = menu.addAction(getattr(tile, '_full_label', '') or tile.text())
+        act.setEnabled(tile.isEnabled())
+        act.setToolTip(tile.toolTip())
+        act.triggered.connect(lambda _=False, h=handler: _call_tab(tab, h))
+
+
+class _StripWatcher(QObject):
+    """Show the strip only while the Sale Actions pad is below the fold."""
+
+    def __init__(self, tab, parent):
+        super().__init__(parent)
+        self._tab = tab
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() == QEvent.Resize:
+                QTimer.singleShot(0, lambda: sync_pro_action_strip(self._tab))
+        except Exception:
+            pass
+        return False
+
+
+def sync_pro_action_strip(tab) -> None:
+    strip = getattr(tab, '_pro_action_strip', None)
+    if not _alive(strip):
+        return
+    if getattr(tab, '_checkout_layout', '') != 'checkout_pro':
+        strip.hide()
+        return
+    hold = getattr(tab, '_hold_btn', None)
+    btn = (getattr(strip, '_btns', {}) or {}).get('_hold_sale')
+    if _alive(hold) and _alive(btn):
+        btn.setEnabled(hold.isEnabled())
+    tiles = getattr(tab, '_quick_action_tiles', None) or {}
+    clear_tile = tiles.get('_clear')
+    hold_tile = tiles.get('_hold_sale')
+    scroll = getattr(tab, '_actions_body_scroll', None)
+    needed = True
+    try:
+        if _alive(scroll) and _alive(clear_tile) and _alive(hold_tile) and clear_tile.isVisible():
+            vh = scroll.viewport().height()
+            body = scroll.widget()
+            # Position in the body, not the scrolled view: the answer does not
+            # change while the cashier scrolls, so the strip never flickers.
+            bottom = max(
+                t.mapTo(body, t.rect().bottomLeft()).y() for t in (clear_tile, hold_tile)
+            )
+            needed = bottom > vh
+    except Exception:
+        needed = True
+    if strip.isVisible() != needed:
+        strip.setVisible(needed)
 
 
 def sync_quick_action_state(tab) -> None:
@@ -2554,6 +2746,9 @@ def _ensure_body_pro_sections(tab, bl):
 
 def restore_shared_chrome(tab) -> None:
     """Undo Checkout Pro–specific chrome when switching to other layouts."""
+    strip = getattr(tab, '_pro_action_strip', None)
+    if _alive(strip):
+        strip.hide()
     chips = getattr(tab, '_cat_chips', None)
     if _alive(chips) and not _alive(getattr(tab, '_catalog_bar', None)):
         chips.hide()
