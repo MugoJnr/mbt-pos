@@ -98,6 +98,10 @@ class AdminTab(QWidget):
         rl.addWidget(H2('Permissions'))
         self._cap_btn=SecondaryBtn('Capabilities', 40); self._cap_btn.setEnabled(False); self._cap_btn.clicked.connect(self._capabilities)
         rl.addWidget(self._cap_btn)
+        self._disc_btn=SecondaryBtn('Discount limit', 40); self._disc_btn.setEnabled(False)
+        self._disc_btn.setToolTip('Largest discount this person may give, as a percent of the sale. Blank means no limit.')
+        self._disc_btn.clicked.connect(self._discount_limit)
+        rl.addWidget(self._disc_btn)
         pc=Card(); pl=pc.layout_v()
         self._perms_card = pc
         self._sel_lbl=Caption('Select a user')
@@ -276,6 +280,8 @@ class AdminTab(QWidget):
             self._save_btn.setEnabled(False)
             if hasattr(self, '_cap_btn'):
                 self._cap_btn.setEnabled(False)
+            if hasattr(self, '_disc_btn'):
+                self._disc_btn.setEnabled(False)
             if hasattr(self, '_id_btn'):
                 self._id_btn.setEnabled(False)
             self._sel_lbl.setText('Select a user')
@@ -298,7 +304,9 @@ class AdminTab(QWidget):
                 cb.setEnabled(is_superadmin_role(sel_role))
             else:
                 cb.setEnabled(True)
-        for b in (self._save_btn,self._cap_btn,self._id_btn,self._pw_btn,self._tog_btn): b.setEnabled(True)
+        for b in (self._save_btn,self._cap_btn,self._disc_btn,self._id_btn,self._pw_btn,self._tog_btn): b.setEnabled(True)
+        cap = u.get('discount_max_pct')
+        self._disc_btn.setText('Discount limit: none' if cap in (None, '') else f'Discount limit: {float(cap):g}%')
         self._tog_btn.setText('Deactivate' if u.get('is_active',1) else 'Activate')
         self._set_perms_dimmed(False)
         if hasattr(self, '_perms_hint'):
@@ -390,6 +398,37 @@ class AdminTab(QWidget):
             self.refresh()
             return
         QMessageBox.warning(self, 'Capabilities', (res or {}).get('error') or 'The permissions were not saved.')
+
+    def _discount_limit(self):
+        """Set one person's discount cap. Other people in the same role keep theirs."""
+        if not self._uid:
+            return
+        user = next((item for item in self.users if item.get('id') == self._uid), None)
+        if not user:
+            return
+        actor = (self.user.get('user') or self.user or {})
+        if int(user.get('id') or 0) == int(actor.get('id') or 0):
+            QMessageBox.warning(self, 'Discount limit', 'You cannot change your own discount limit.')
+            return
+        if is_superadmin_role(user.get('role')):
+            QMessageBox.information(self, 'Discount limit', 'Super Admin has no discount limit.')
+            return
+        current = user.get('discount_max_pct')
+        text, ok = QInputDialog.getText(
+            self, 'Discount limit',
+            'Largest discount this person may give, as a percent of the sale (0 to 100).\n'
+            'Leave blank for no limit.',
+            text='' if current in (None, '') else f'{float(current):g}',
+        )
+        if not ok:
+            return
+        text = (text or '').strip().replace('%', '')
+        res = self.api.update_user(self._uid, {'discount_max_pct': text if text else None})
+        if res and res.get('success'):
+            QMessageBox.information(self, 'Saved', 'Discount limit updated.')
+            self.refresh()
+            return
+        QMessageBox.warning(self, 'Discount limit', (res or {}).get('error') or 'The limit was not saved.')
 
     def _reset_pw(self):
         if not self._uid: return

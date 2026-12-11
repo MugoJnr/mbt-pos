@@ -39,6 +39,8 @@ function Users() {
   const [editing, setEditing] = useState<any>(null);
   const [history, setHistory] = useState<any>(null);
   const [capabilities, setCapabilities] = useState<any>(null);
+  const [discountEdit, setDiscountEdit] = useState<any>(null);
+  const [discountValue, setDiscountValue] = useState("");
   const { user } = useAuth();
   const role = String(user?.role || "").toLowerCase();
   const actions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
@@ -366,6 +368,18 @@ function Users() {
                           setHistory(res?.error ? { error: res.error } : res);
                         }}>History</Button>
                         <Button variant="ghost" onClick={() => setCapabilities(u)}>Capabilities</Button>
+                        {String(u.role) !== "superadmin" ? (
+                          <Button
+                            variant="ghost"
+                            title="Largest discount this person may give, as a percent of the sale"
+                            onClick={() => {
+                              setDiscountEdit(u);
+                              setDiscountValue(u.discount_max_pct === null || u.discount_max_pct === undefined ? "" : String(u.discount_max_pct));
+                            }}
+                          >
+                            {u.discount_max_pct === null || u.discount_max_pct === undefined ? "Discount: no limit" : `Discount: ${Number(u.discount_max_pct)}%`}
+                          </Button>
+                        ) : null}
                         <Button
                           variant="ghost"
                           onClick={async () => {
@@ -394,6 +408,39 @@ function Users() {
           <div className="border-t border-border p-4">
             <input type="password" value={ownerPassword} onChange={(e) => setOwnerPassword(e.target.value)} placeholder="Your password, for Super Admin changes" className="h-11 w-full max-w-md rounded-lg border border-border bg-input px-3 text-sm text-text" />
           </div>
+          {discountEdit ? (
+            <div key={`disc-${discountEdit.id}`} className="border-t border-border p-4 space-y-2">
+              <div className="text-sm font-semibold text-text">Discount limit for {discountEdit.public_name || discountEdit.username}</div>
+              <p className="text-xs text-text2">The largest discount this person may give on one sale, as a percent of the sale. Leave it blank for no limit. Other people in the same role keep their own limit.</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  aria-label="Discount limit percent"
+                  inputMode="decimal"
+                  value={discountValue}
+                  onChange={(e) => setDiscountValue(e.target.value)}
+                  placeholder="No limit"
+                  className="h-10 w-32 rounded-lg border border-border bg-input px-3 text-sm text-text"
+                />
+                <span className="text-sm text-text2">%</span>
+                <Button
+                  onClick={async () => {
+                    const raw = discountValue.trim().replace("%", "");
+                    const saved = await PUT<any>(`/users/${discountEdit.id}`, { discount_max_pct: raw === "" ? null : raw });
+                    if (!saved?.success) {
+                      setUserMsg(saved?.error || "The discount limit was not saved.");
+                      return;
+                    }
+                    setUserMsg(raw === "" ? `${discountEdit.username} has no discount limit.` : `${discountEdit.username} may give up to ${raw}% discount.`);
+                    setDiscountEdit(null);
+                    await qc.invalidateQueries({ queryKey: ["users"] });
+                  }}
+                >
+                  Save limit
+                </Button>
+                <Button variant="ghost" onClick={() => setDiscountEdit(null)}>Cancel</Button>
+              </div>
+            </div>
+          ) : null}
           {editing ? (
             <div key={editing.id} className="border-t border-border p-4 space-y-2">
               <div className="text-sm font-semibold text-text">Edit {editing.public_name || editing.username}</div>

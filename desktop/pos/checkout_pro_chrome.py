@@ -1219,6 +1219,21 @@ class SaleTypeGroup(QWidget):
         for c in range(int(cols)):
             self._radio_lay.setColumnStretch(c, 1)
         self.refresh_theme()
+        self._reserve_height()
+
+    def _reserve_height(self) -> None:
+        """Keep room for every radio row, so the second row is never cut off.
+
+        Runs only when the arrangement changes (one row <-> 2x2), not per frame.
+        """
+        try:
+            self._root.activate()
+            need = int(self._root.sizeHint().height() or 0)
+            if need > 0:
+                self.setMinimumHeight(need)
+                self.updateGeometry()
+        except Exception:
+            pass
 
     def _horizontal_need(self) -> int:
         radios = list(self._radios.values())
@@ -1280,6 +1295,7 @@ class SaleTypeGroup(QWidget):
             for key, _label in self._OPTIONS:
                 self._radio_lay.addWidget(self._radios[key])
         self.refresh_theme()
+        self._reserve_height()
 
     def refresh_theme(self):
         fs = 11 if self._horizontal else 12
@@ -1814,7 +1830,13 @@ def sync_pro_square_layout(tab) -> None:
     layout_combo = getattr(tab, '_layout_combo', None)
     if _alive(layout_combo):
         try:
-            layout_combo.setFixedWidth(128 if narrow_prod else 168)
+            # Wide enough for the longest layout name, so it is never cut.
+            fm = layout_combo.fontMetrics()
+            longest = max(
+                (fm.horizontalAdvance(layout_combo.itemText(i)) for i in range(layout_combo.count())),
+                default=0,
+            )
+            layout_combo.setFixedWidth(max(128 if narrow_prod else 168, longest + 44))
         except Exception:
             pass
 

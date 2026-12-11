@@ -431,7 +431,7 @@ def _ensure_permission_columns(conn, db_path=None) -> None:
         return
     if key is not None and {
         'permission_grants', 'permission_denials', 'permission_modes',
-        'capability_customized', 'wheel_scroll_interval',
+        'capability_customized', 'wheel_scroll_interval', 'discount_max_pct',
     } <= cols:
         _PERMISSION_COLUMNS_OK.add(key)
         return
@@ -445,6 +445,9 @@ def _ensure_permission_columns(conn, db_path=None) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN capability_customized INTEGER DEFAULT 0")
     if "wheel_scroll_interval" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN wheel_scroll_interval INTEGER")
+    if "discount_max_pct" not in cols:
+        # NULL keeps the old behaviour: no per-person discount cap.
+        conn.execute("ALTER TABLE users ADD COLUMN discount_max_pct REAL")
 
 
 def _rows(cursor) -> list:
@@ -2256,7 +2259,7 @@ class APIClient:
                     "SELECT id,username,full_name,first_name,middle_name,surname,display_name,"
                     "name_format,phone,identity_status,account_kind,role,email,is_active,"
                     "tab_permissions,permission_grants,permission_denials,permission_modes,"
-                    "capability_customized,created_at,last_login FROM users"
+                    "capability_customized,discount_max_pct,created_at,last_login FROM users"
                 )
             else:
                 sql = (
@@ -2483,6 +2486,13 @@ class APIClient:
                 if not isinstance(incoming, dict) or not incoming:
                     return {'error': 'Choose an activity and an authorization.', 'status': 400}
                 cleaned_modes = None
+                from desktop.utils.capability_modes import mode_grant_denial
+                from desktop.utils.security import client_actor as _mode_actor
+                _actor = _mode_actor(self)
+                for action, mode in incoming.items():
+                    refused = mode_grant_denial(_actor, action, mode)
+                    if refused:
+                        return {'error': refused, 'status': 403}
                 for action, mode in incoming.items():
                     cleaned_modes = apply_mode_change(new_role, grants, denials, modes, action, mode)
                     if cleaned_modes.get('error'):
@@ -2516,6 +2526,18 @@ class APIClient:
                 values.append(json.dumps(cleaned['permission_grants']))
                 fields.append("permission_denials=?")
                 values.append(json.dumps(cleaned['permission_denials']))
+            if 'discount_max_pct' in data:
+                from desktop.utils.security import clean_discount_cap_change, client_actor as _cap_actor
+                if int(uid) == int(self._user_id or 0):
+                    return {'error': 'You cannot change your own discount limit.', 'status': 400}
+                _cap_by = _cap_actor(self)
+                if self._user_id:
+                    _cap_by['id'] = self._user_id
+                cap = clean_discount_cap_change(_cap_by, new_role, data.get('discount_max_pct'))
+                if cap.get('error'):
+                    return cap
+                fields.append("discount_max_pct=?")
+                values.append(cap['value'])
             if 'password' in data:
                 fields.append("password_hash=?")
                 values.append(_hash_pw(data['password']))
@@ -2551,6 +2573,18 @@ class APIClient:
                 now = 0 if data.get('is_active') in (0, '0', False) else 1
                 if was != now:
                     changed.append('deactivated' if now == 0 else 'reactivated')
+            _ov = data.get('permission_override')
+            for _o in (_ov if isinstance(_ov, list) else [_ov] if isinstance(_ov, dict) else []):
+                if isinstance(_o, dict):
+                    changed.append(f"override {_o.get('action')} {_o.get('state')}")
+            if isinstance(data.get('permission_modes'), dict):
+                changed.extend(f"mode {k} {v}" for k, v in data['permission_modes'].items())
+            if 'permission_grants' in data or 'permission_denials' in data:
+                changed.append('individual permissions saved')
+            if 'tab_permissions' in data:
+                changed.append('tabs saved')
+            if 'discount_max_pct' in data:
+                changed.append(f"discount limit {_cell('discount_max_pct')} -> {data.get('discount_max_pct')}")
             _audit(
                 self._user_id, self._username, 'UPDATE_USER', 'admin',
                 f"id={uid} user={_cell('username')} " + ('; '.join(changed) or 'saved'),
@@ -6466,6 +6500,21 @@ class APIClient:
                     return True
         return False
 
+    def _sale_pricing_error(self, data: dict) -> str:
+        """Discount right, discount cap and price-change right for this account."""
+        from desktop.utils.security import client_actor, sale_pricing_denial
+        actor = client_actor(self)
+        if self._user_id:
+            actor['id'] = self._user_id
+        db = _db()
+        try:
+            return sale_pricing_denial(actor, db, data)
+        except Exception:
+            logger.warning('sale pricing check failed', exc_info=True)
+            return ''
+        finally:
+            db.close()
+
     def create_sale(self, data: dict) -> dict:
         from desktop.utils.security import client_actor, has_permission
         from desktop.utils.capability_modes import saved_mode_decision
@@ -6509,6 +6558,9 @@ class APIClient:
         items = data.get('items') or []
         if not items:
             return {'error': 'Cart is empty — add at least one product before charging.'}
+        pricing_error = self._sale_pricing_error(data)
+        if pricing_error:
+            return {'error': pricing_error + ' The sale was not recorded.', 'status': 403}
         if any(item.get('layer_id') or item.get('fifo_override') for item in items):
             if not has_permission(client_actor(self), 'inventory.sales.override_fifo'):
                 return {'error': 'You cannot choose a batch. The sale was not recorded.', 'status': 403}
@@ -7219,11 +7271,25 @@ class APIClient:
     def print_saved_document(self, kind, record_id, reprint: bool = False) -> dict:
         """Direct print of a saved document. No Windows dialog and no new sale."""
         from printing.direct import submit
+        if reprint and self._reprint_refused():
+            return self._reprint_refused()
         db = _db()
         try:
             return submit(db, kind, record_id, self._print_actor(), reprint=bool(reprint))
         finally:
             db.close()
+
+    def _reprint_refused(self) -> dict:
+        """A reprint needs sales.reprint. On by default for every role that has receipts."""
+        if not (self._role or '').strip():
+            return {}
+        from desktop.utils.security import client_actor, has_permission
+        if has_permission(client_actor(self), 'sales.reprint'):
+            return {}
+        return {
+            'error': 'Your account cannot reprint receipts. Ask a manager.',
+            'printed': False, 'status': 403,
+        }
 
     def _print_actor(self) -> dict:
         from desktop.utils.security import client_actor
@@ -7234,6 +7300,8 @@ class APIClient:
 
     def print_sale_document(self, sale_id: int, automatic: bool = False, reprint: bool = False) -> dict:
         """Reprint or print the saved document. Does not create a sale."""
+        if reprint and not automatic and self._reprint_refused():
+            return self._reprint_refused()
         db = _db()
         try:
             from printing.sale_documents import print_existing_sale

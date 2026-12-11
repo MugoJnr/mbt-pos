@@ -22,6 +22,7 @@ from roles import (
 _PERMISSIONS = {
     ROLE_CASHIER: {
         'sales.create', 'sales.view_own', 'sales.request_void', 'sales.request_backdate',
+        'sales.discount', 'sales.price_override', 'sales.remove_line', 'sales.reprint',
         'reports.view_basic',
         'notes.own',
         'debt.create', 'debt.collect', 'debt.view_own',
@@ -31,7 +32,7 @@ _PERMISSIONS = {
         'supplier.pay', 'supplier.request',
     },
     ROLE_VIEWER: {
-        'sales.view_all',
+        'sales.view_all', 'sales.reprint',
         'inventory.view',
         'reports.view_all',
         'notes.view_all',
@@ -44,6 +45,7 @@ _PERMISSIONS = {
     },
     ROLE_MANAGER: {
         'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'sales.discount', 'sales.price_override', 'sales.remove_line', 'sales.reprint',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price',
         'categories.create',
@@ -66,6 +68,7 @@ _PERMISSIONS = {
     },
     ROLE_ADMIN: {
         'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.business_day',
+        'sales.discount', 'sales.price_override', 'sales.remove_line', 'sales.reprint',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price', 'inventory.direct_price',
         'inventory.sales.override_fifo',
@@ -93,6 +96,7 @@ _PERMISSIONS = {
     },
     ROLE_SUPERADMIN: {
         'sales.create', 'sales.view_all', 'sales.void', 'sales.refund', 'sales.request_void', 'sales.request_backdate', 'sales.edit',
+        'sales.discount', 'sales.price_override', 'sales.remove_line', 'sales.reprint',
         'sales.business_day',
         'inventory.view', 'inventory.create', 'inventory.edit_info', 'inventory.receive',
         'inventory.batch_price', 'inventory.direct_price',
@@ -146,6 +150,10 @@ _ACTION_LABELS = {
     'sales.request_backdate': 'Request a backdated sale',
     'sales.business_day': 'Choose a business day',
     'sales.edit': 'Edit a posted sale',
+    'sales.discount': 'Give a discount at the till',
+    'sales.price_override': 'Change a selling price in the cart',
+    'sales.remove_line': 'Remove a line or clear the cart',
+    'sales.reprint': 'Reprint a receipt',
     'inventory.view': 'View inventory',
     'inventory.view_cost': 'View product costs and valuation',
     'inventory.create': 'Create products',
@@ -1069,3 +1077,166 @@ def prompt_void_sale(api, parent_widget=None, receipt_prefill: str = '') -> bool
     QMessageBox.critical(parent_widget, 'Error',
                          (res or {}).get('error', 'Could not send the void request.'))
     return False
+
+
+# ── Till pricing rights (3.1.109) ────────────────────────────────────────────
+# Discounts, price changes and the discount cap are checked by the till and the
+# dashboard before charging, and again by the API that records the sale. Every
+# role that sells keeps these on by default, so a shop that never touches the
+# new switches behaves exactly as before.
+
+def discount_limit_pct(user: dict):
+    """Largest discount this person may give, as a percent of the sale. None = no cap.
+
+    The cap is per person (users.discount_max_pct). Super Admin is never capped.
+    """
+    source = (user or {}).get('user') or user or {}
+    role = str(source.get('role') or '').strip().lower()
+    if role == ROLE_SUPERADMIN:
+        return None
+    raw = source.get('discount_max_pct', None)
+    if raw is None and source.get('id') and 'discount_max_pct' not in source:
+        raw = _load_discount_cap(source.get('id'))
+    return parse_discount_cap(raw)
+
+
+def parse_discount_cap(raw):
+    """A stored cap as a float in 0..100, or None for no cap."""
+    if raw is None or raw == '':
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value < 0:
+        return None
+    return min(100.0, round(value, 2))
+
+
+def _load_discount_cap(user_id):
+    try:
+        from desktop.utils.api_client import _db
+        db = _db()
+        try:
+            row = db.execute("SELECT discount_max_pct FROM users WHERE id=?", (int(user_id),)).fetchone()
+        finally:
+            db.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def sale_discount_total(data: dict) -> tuple:
+    """(gross before discounts, cart discount plus line discounts) for a sale payload."""
+    items = (data or {}).get('items') or []
+    gross = 0.0
+    line_disc = 0.0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            qty = float(item.get('quantity', item.get('qty', 1)) or 0)
+            price = float(item.get('unit_price', item.get('price', 0)) or 0)
+            gross += qty * price
+            line_disc += float(item.get('discount') or 0)
+        except (TypeError, ValueError):
+            continue
+    def _num(key):
+        try:
+            return float((data or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    # The till and the dashboard send the sale discount as cart plus lines.
+    # Older callers may send only the cart part, so take the larger reading.
+    # The sale total is not used here: cash rounding moves it on purpose.
+    total = max(_num('discount'), line_disc, 0.0)
+    return round(gross, 2), round(total, 2)
+
+
+def discount_denial(user: dict, gross: float, discount: float) -> str:
+    """Why this discount is refused, or '' when allowed."""
+    if discount <= 0.005:
+        return ''
+    if not has_permission(user, 'sales.discount'):
+        return 'Your account cannot give discounts. Ask a manager.'
+    cap = discount_limit_pct(user)
+    if cap is None or gross <= 0:
+        return ''
+    allowed = round(gross * cap / 100.0, 2)
+    if discount > allowed + 0.009:
+        return (f'Your discount limit is {cap:g}% ({allowed:,.2f} on this sale). '
+                'Ask a manager for a bigger discount.')
+    return ''
+
+
+def _known_prices(db, product_id) -> set:
+    prices = set()
+    try:
+        row = db.execute("SELECT price FROM products WHERE id=?", (product_id,)).fetchone()
+        if row is not None and row[0] is not None:
+            prices.add(round(float(row[0]), 2))
+    except Exception:
+        pass
+    try:
+        for layer in db.execute(
+            "SELECT sell_price FROM cost_layers WHERE product_id=? AND sell_price IS NOT NULL",
+            (product_id,),
+        ).fetchall():
+            prices.add(round(float(layer[0]), 2))
+    except Exception:
+        pass
+    return prices
+
+
+def sale_pricing_denial(user: dict, db, data: dict) -> str:
+    """Server-side check of discounts and changed prices on a sale payload.
+
+    Returns '' when the sale may go ahead. A line sold at its shelf price or a
+    saved batch price is never a price change. A line without a product id
+    (a typed item) is left alone, as before.
+    """
+    data = data if isinstance(data, dict) else {}
+    gross, discount = sale_discount_total(data)
+    why = discount_denial(user, gross, discount)
+    if why:
+        return why
+    if has_permission(user, 'sales.price_override'):
+        return ''
+    for item in data.get('items') or []:
+        if not isinstance(item, dict) or not item.get('product_id'):
+            continue
+        try:
+            price = round(float(item.get('unit_price', item.get('price', 0)) or 0), 2)
+        except (TypeError, ValueError):
+            continue
+        known = _known_prices(db, item.get('product_id'))
+        if not known:
+            continue
+        if not any(abs(price - p) <= 0.005 for p in known):
+            name = item.get('product_name') or 'a product'
+            return f'Your account cannot change the price of {name}. Ask a manager.'
+    return ''
+
+
+def clean_discount_cap_change(actor: dict, target_role: str, raw) -> dict:
+    """Validate a new per-person discount cap. Returns {'value': float|None} or an error."""
+    actor_role = _resolved(actor)[0]
+    if actor_role not in (ROLE_ADMIN, ROLE_SUPERADMIN):
+        return {'error': 'Only an administrator can change a discount limit.', 'status': 403}
+    if (target_role or '').strip().lower() == ROLE_SUPERADMIN:
+        return {'error': 'Super Admin has no discount limit.', 'status': 400}
+    if raw is None or raw == '':
+        value = None
+    else:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return {'error': 'Enter a discount limit between 0 and 100.', 'status': 400}
+        if value != value or value < 0 or value > 100:
+            return {'error': 'Enter a discount limit between 0 and 100.', 'status': 400}
+        value = round(value, 2)
+    if actor_role != ROLE_SUPERADMIN:
+        own = discount_limit_pct(actor)
+        if own is not None and (value is None or value > own):
+            return {'error': f'You cannot set a limit above your own ({own:g}%).', 'status': 403}
+    return {'value': value}
