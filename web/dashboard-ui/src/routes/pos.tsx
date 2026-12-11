@@ -36,6 +36,7 @@ import { GET, POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { BackdateReasonPicker, backdateWarning, normalizeBackdateReason } from "@/components/business-date-field";
 import { KES, saleDayCaption, shopTodayISO } from "@/lib/format";
+import { splitBatchName } from "@/lib/batch-name";
 import { nextSaleQuantity, parseQuantity, quantityStep } from "@/lib/quantity";
 import { wheelStep } from "@/lib/wheel-steps";
 import { cn } from "@/lib/utils";
@@ -1075,19 +1076,37 @@ function POS() {
               />
             ) : (
               <div className="divide-y divide-border">
-                {cart.map((l) => (
-                  <div key={lineKey(l)} className="px-2 py-1.5 flex flex-wrap items-center gap-1.5">
+                {cart.map((l) => {
+                  const shown = splitBatchName(l);
+                  return (
+                  <div key={lineKey(l)} className="px-2 py-1.5 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
                     <div className="min-w-0 flex-1 basis-full">
-                      <div className="text-[13px] font-semibold text-text truncate" title={l.product_name}>{l.product_name}</div>
-                      {canChooseBatch && !l.fifo_override ? (
-                        <button type="button" className="text-[10px] font-semibold text-primary" onClick={() => void chooseBatch(l)}>
-                          Choose batch
-                        </button>
-                      ) : null}
-                      <div className="text-[10px] text-muted-fg font-mono truncate">
-                        {l.sku || `#${l.product_id}`}
+                      <div
+                        className="text-[13px] font-semibold text-text truncate"
+                        title={shown.batch ? `${shown.name}\nBatch ${shown.batch}\n${KES(l.unit_price, currency)} each` : l.product_name}
+                      >
+                        {shown.name}
+                      </div>
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        {shown.batch ? (
+                          <span
+                            className="shrink-0 rounded-full border border-gold/50 bg-gold/15 px-2 py-px text-[10px] font-bold leading-4 text-gold"
+                            title={`Sold from batch ${shown.batch} at ${KES(l.unit_price, currency)} each`}
+                          >
+                            Batch {shown.batch}
+                          </span>
+                        ) : null}
+                        {canChooseBatch && !l.fifo_override ? (
+                          <button type="button" className="text-[10px] font-semibold text-primary" onClick={() => void chooseBatch(l)}>
+                            Choose batch
+                          </button>
+                        ) : null}
+                        <span className="min-w-0 truncate text-[10px] text-muted-fg font-mono">
+                          {l.sku || `#${l.product_id}`}
+                        </span>
                       </div>
                     </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
                     <input
                       type="number"
                       min={0}
@@ -1170,6 +1189,8 @@ function POS() {
                         <Plus className="h-3.5 w-3.5" />
                       </button>
                     </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
                     <input
                       type="number"
                       min={0}
@@ -1203,8 +1224,10 @@ function POS() {
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
+                    </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

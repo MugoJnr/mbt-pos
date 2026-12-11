@@ -7,6 +7,8 @@ No CustomTkinter — keeps PyInstaller / Fusion stack intact.
 """
 from __future__ import annotations
 
+import re
+
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
@@ -1054,6 +1056,89 @@ def apply_cart_column_header_widths(hdr: QWidget | None, *, compact: bool = Fals
 
 # ── Cart line (shopping-cart row — not spreadsheet) ───────────────────────────
 
+_BATCH_NAME_RE = re.compile(r'^(?P<base>.*\S)\s+\u00b7\s+(?P<tag>B\d+)$')
+
+
+def split_batch_name(item: dict):
+    """(product name, batch tag) for a cart line sold from a named batch.
+
+    The till names split lines "Product \u00b7 B001". Only a line that really
+    carries batch pricing (or a chosen batch) is split, so a product whose own
+    name happens to end like that is left alone. Any other line gives (name, '').
+    """
+    item = item or {}
+    name = (item.get('product_name') or '').strip() or 'Item'
+    if not (item.get('batch_priced') or item.get('fifo_override') or item.get('layer_id')):
+        return name, ''
+    m = _BATCH_NAME_RE.match(name)
+    if not m:
+        return name, ''
+    return m.group('base'), m.group('tag')
+
+
+class _ElidedLabel(QLabel):
+    """One-line label that ends with an ellipsis instead of cutting letters.
+
+    Used for the product name on batch lines, where the batch tag sits under it
+    and must stay readable. The full text stays in the tooltip.
+    """
+
+    def __init__(self, text='', parent=None):
+        super().__init__('', parent)
+        self._full = text or ''
+        self.setMinimumWidth(0)
+        # Asks for the whole name (like a plain label) but can shrink below it.
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self._apply()
+
+    def sizeHint(self):
+        sh = super().sizeHint()
+        sh.setWidth(self.fontMetrics().horizontalAdvance(self._full) + 4)
+        return sh
+
+    def minimumSizeHint(self):
+        sh = super().minimumSizeHint()
+        sh.setWidth(0)
+        return sh
+
+    def set_full_text(self, text: str):
+        self._full = text or ''
+        self._apply()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def _apply(self):
+        w = max(0, self.width() - 2)
+        shown = self._full
+        if w > 8:
+            shown = self.fontMetrics().elidedText(self._full, Qt.ElideRight, w)
+        if self.text() != shown:
+            QLabel.setText(self, shown)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply()
+
+
+CART_NAME_MIN_W = 62  # a batch line's name box never shrinks below this
+
+
+class _BatchNameBox(QWidget):
+    """Name + batch pill cell. Shows "Batch B001" when there is room, else "B001"."""
+
+    def __init__(self, row):
+        super().__init__(row)
+        self._row = row
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        try:
+            self._row._fit_batch_text(event.size().width())
+        except Exception:
+            pass
+
+
 class CartLineRow(QFrame):
     """Cart row — card density (explorer) or compact table density (Checkout Pro)."""
     qtyChanged = pyqtSignal(float)
@@ -1104,25 +1189,59 @@ class CartLineRow(QFrame):
         self._idx_lbl.setAlignment(Qt.AlignCenter)
         root.addWidget(self._idx_lbl)
 
-        # Single-line name — SKU in tooltip (stacked name+sku overflowed 40px rows)
+        # Single-line name — SKU in tooltip (stacked name+sku overflowed 40px rows).
+        # A line sold from a named batch (B001, B002 ...) shows the product name
+        # on top and the batch tag as its own small pill underneath, so the tag
+        # is never cut off the end of a narrow name column.
         pname = (self._item.get('product_name') or '').strip() or 'Item'
         sku = (self._item.get('sku') or '').strip()
-        self._name = QLabel(pname)
-        self._name.setObjectName('posCartName')
+        base_name, batch_tag = split_batch_name(self._item)
+        self._batch_lbl = None
+        self._name_box = None
+        if batch_tag:
+            self._name = _ElidedLabel(base_name)
+            self._name.setObjectName('posCartNameSplit')
+            self._name.setFixedHeight(19)
+        else:
+            self._name = QLabel(pname)
+            self._name.setObjectName('posCartName')
         self._name.setWordWrap(False)
         self._name.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self._name.setMinimumHeight(22)
+        if not batch_tag:
+            self._name.setMinimumHeight(22)
         try:
             nf = QFont(self._name.font())
-            nf.setPixelSize(15)
+            nf.setPixelSize(12 if batch_tag else 15)
             nf.setBold(True)
             nf.setStyleStrategy(QFont.PreferAntialias)
             self._name.setFont(nf)
         except Exception:
             pass
-        tip = f'{pname}\n{sku}' if sku else pname
-        self._name.setToolTip(tip)
-        root.addWidget(self._name, CART_COL_NAME_STRETCH)
+        if batch_tag:
+            box = _BatchNameBox(self)
+            box.setObjectName('posCartNameBox')
+            box.setMinimumWidth(CART_NAME_MIN_W)
+            box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(1)
+            bl.addWidget(self._name)
+            pill_row = QHBoxLayout()
+            pill_row.setContentsMargins(0, 0, 0, 0)
+            pill_row.setSpacing(0)
+            self._batch_lbl = QLabel('')
+            self._batch_lbl.setObjectName('posCartBatch')
+            self._batch_lbl.setFixedHeight(15)
+            self._batch_lbl.setAlignment(Qt.AlignCenter)
+            pill_row.addWidget(self._batch_lbl)
+            pill_row.addStretch(1)
+            bl.addLayout(pill_row)
+            self._name_box = box
+            self._set_name_text()
+            root.addWidget(box, CART_COL_NAME_STRETCH)
+        else:
+            self._set_name_text()
+            root.addWidget(self._name, CART_COL_NAME_STRETCH)
         self._sku = QLabel('')
         self._sku.hide()
 
@@ -1207,6 +1326,47 @@ class CartLineRow(QFrame):
         root.addWidget(self._rm, 0)
         self._compact_cols = False
         self._set_money_edit_mode(False)
+
+    def _fit_batch_text(self, width: int | None = None):
+        """Pill reads "Batch B001" when it fits, else just "B001" - never cut."""
+        lbl = self._batch_lbl
+        tag = getattr(self, '_batch_tag', '')
+        if lbl is None or not tag:
+            return
+        if width is None:
+            width = self._name_box.width() if self._name_box is not None else 0
+        long_text, short_text = f'Batch {tag}', tag
+        need = lbl.fontMetrics().horizontalAdvance(long_text) + 18
+        want = long_text if width >= need else short_text
+        if lbl.text() != want:
+            lbl.setText(want)
+        lbl.setFixedWidth(lbl.fontMetrics().horizontalAdvance(want) + 18)
+
+    def _set_name_text(self):
+        """Name, batch pill and tooltips from the current item."""
+        item = self._item
+        pname = (item.get('product_name') or '').strip() or 'Item'
+        sku = (item.get('sku') or '').strip()
+        base_name, batch_tag = split_batch_name(item)
+        if self._batch_lbl is not None and batch_tag:
+            self._name.set_full_text(base_name)
+            self._batch_tag = batch_tag
+            self._fit_batch_text()
+            try:
+                price = float(item.get('unit_price') or 0)
+                qty = float(item.get('quantity') or 0)
+            except (TypeError, ValueError):
+                price, qty = 0.0, 0.0
+            lines = [base_name, f'Batch {batch_tag}',
+                     f"Unit price {self._currency} {price:,.2f}", f'Quantity {qty:g}']
+            if sku:
+                lines.append(sku)
+            tip = '\n'.join(lines)
+            for w in (self._name_box, self._name, self._batch_lbl):
+                w.setToolTip(tip)
+            return
+        self._name.setText(pname)
+        self._name.setToolTip(f'{pname}\n{sku}' if sku else pname)
 
     def set_compact_columns(self, compact: bool = False) -> None:
         """Tighten fixed columns when the Current Sale pane is narrow."""
@@ -1375,8 +1535,7 @@ class CartLineRow(QFrame):
             self._qty.blockSignals(False)
             self._disc.blockSignals(False)
             self._price.blockSignals(False)
-        name = (self._item.get('product_name') or '').strip() or 'Item'
-        self._name.setText(name)
+        self._set_name_text()
         sku = (self._item.get('sku') or '').strip()
         self._sku.setText(sku if sku else f"#{self._item.get('product_id', '')}")
         self._sync_labels()
@@ -1418,6 +1577,12 @@ class CartLineRow(QFrame):
             f"border:1px solid {C['border']};border-radius:10px;}}"
             f"QLabel#posCartName{{color:{C['text']};font-size:{name_sz};font-weight:800;"
             f"background:transparent;min-height:22px;padding:0;}}"
+            f"QLabel#posCartNameSplit{{color:{C['text']};font-size:12px;font-weight:800;"
+            f"background:transparent;padding:0;}}"
+            f"QLabel#posCartBatch{{color:{C['gold']};font-size:11px;font-weight:800;"
+            f"background:{qss_alpha(C['gold'], 0.16)};border:1px solid {qss_alpha(C['gold'], 0.55)};"
+            f"border-radius:7px;padding:0 7px;}}"
+            f"QWidget#posCartNameBox{{background:transparent;border:none;}}"
             f"QLabel#posCartSku{{color:{C['text2']};font-size:11px;font-weight:600;"
             f"background:transparent;}}"
             f"QLabel#posCartIdx{{color:{C['text2']};"
