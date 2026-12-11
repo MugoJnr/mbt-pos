@@ -316,6 +316,99 @@ class ShopRightsTests(unittest.TestCase):
         self.assertEqual(r.status_code, 403)
 
 
+    # ── Legitimate price sources (3.1.109 follow-up) ─────────────────────
+    def _restrict_prices(self, username="cashier"):
+        saved = self._api("owner").update_user(self.ids[username], {"permission_override": {
+            "action": "sales.price_override", "state": "off"}})
+        self.assertTrue(saved.get("success"), saved)
+
+    def test_every_default_selling_role_sells_at_any_price(self):
+        for username in ("cashier", "cashier2", "manager", "manager2", "admin", "owner"):
+            res = self._api(username).create_sale(self._payload(price=999.99))
+            self.assertTrue(res.get("success"), (username, res))
+            res = self._api(username).create_sale(self._payload(price=0.5, line_disc=0.5))
+            self.assertTrue(res.get("success"), (username, res))
+
+    def test_batch_price_is_not_a_price_change(self):
+        self._restrict_prices()
+        db = self.ac._db()
+        try:
+            from desktop.utils.stock_layers import ensure_cost_layers as _ensure_layers
+            _ensure_layers(db)
+        except Exception:
+            pass
+        db.execute(
+            "INSERT INTO cost_layers (product_id, source_type, source_id, original_qty, remaining_qty, unit_cost, sell_price) "
+            "VALUES (?,?,?,?,?,?,?)", (self.pid, "qa", "qa-1", 100, 100, 100, 250))
+        db.commit()
+        db.close()
+        from desktop.utils.security import sale_pricing_denial
+        db = self.ac._db()
+        try:
+            actor = {"id": self.ids["cashier"]}
+            self.assertEqual(sale_pricing_denial(actor, db, self._payload(price=250)), "")
+            self.assertEqual(sale_pricing_denial(actor, db, self._payload(price=200)), "")
+            self.assertIn("cannot change the price", sale_pricing_denial(actor, db, self._payload(price=1)))
+        finally:
+            db.close()
+
+    def test_copied_or_held_sale_at_an_old_price_still_sells(self):
+        # The shop sold at 200, then the shelf price moved to 230.
+        self.assertTrue(self._api("cashier2").create_sale(self._payload(price=200)).get("success"))
+        db = self.ac._db()
+        db.execute("UPDATE products SET price=230 WHERE id=?", (self.pid,))
+        db.commit()
+        db.close()
+        self._restrict_prices()
+        res = self._api("cashier").create_sale(self._payload(price=200))
+        self.assertTrue(res.get("success"), res)
+        res = self._api("cashier").create_sale(self._payload(price=230))
+        self.assertTrue(res.get("success"), res)
+        res = self._api("cashier").create_sale(self._payload(price=150))
+        self.assertIn("cannot change the price", res.get("error", ""))
+
+    def test_weighed_quantity_at_shelf_price_sells(self):
+        self._restrict_prices()
+        db = self.ac._db()
+        db.execute("UPDATE products SET allow_decimal_qty=1, unit='kg' WHERE id=?", (self.pid,))
+        db.commit()
+        db.close()
+        res = self._api("cashier").create_sale(self._payload(qty=0.5))
+        self.assertTrue(res.get("success"), res)
+
+    def test_typed_line_without_product_is_left_alone(self):
+        self._restrict_prices()
+        from desktop.utils.security import sale_pricing_denial
+        db = self.ac._db()
+        try:
+            payload = {"items": [{"product_name": "Service", "quantity": 1, "unit_price": 75}], "total": 75}
+            self.assertEqual(sale_pricing_denial({"id": self.ids["cashier"]}, db, payload), "")
+        finally:
+            db.close()
+
+    def test_old_till_payload_without_new_fields(self):
+        # An older till sends no sale-level discount, no line totals, and
+        # may use "price" instead of "unit_price".
+        res = self._api("cashier").create_sale({
+            "items": [{"product_id": self.pid, "quantity": 1, "unit_price": 200}],
+            "total": 200, "payment_method": "Cash", "amount_paid": 200,
+        })
+        self.assertTrue(res.get("success"), res)
+        from desktop.utils.security import sale_pricing_denial, sale_discount_total
+        self.assertEqual(sale_discount_total({"items": [{"quantity": 2, "price": 100}]}), (200.0, 0.0))
+        db = self.ac._db()
+        try:
+            legacy = {"items": [{"product_id": self.pid, "quantity": 1, "price": 200}], "total": 200}
+            self.assertEqual(sale_pricing_denial({"role": "cashier", "permission_grants": [], "permission_denials": []}, db, legacy), "")
+        finally:
+            db.close()
+        # Login payloads from this API carry the new fields; older dashboards ignore them.
+        client = self._web()
+        _h, me = self._login(client, "cashier")
+        self.assertIn("discount_max_pct", me)
+        self.assertIn("sales.price_override", me["effective_permissions"])
+
+
 class SalesTabGateTests(ShopRightsTests):
     """The till screen keeps every button; a switched-off right explains itself."""
 
@@ -326,6 +419,26 @@ class SalesTabGateTests(ShopRightsTests):
             p = patch('backend.mpesa_service.get_db_path', return_value=self._db_path)
             p.start()
             self._patches.append(p)
+
+    def tearDown(self):
+        # Stop the screens' timers and background work before the temp shop DB
+        # goes away, so nothing from these tests runs during a later test.
+        try:
+            from PyQt5.QtCore import QThreadPool, QTimer
+            from PyQt5.QtWidgets import QApplication
+            for tab in getattr(self, '_tabs', []):
+                for t in tab.findChildren(QTimer):
+                    t.stop()
+                tab.close()
+                tab.deleteLater()
+            QThreadPool.globalInstance().waitForDone(5000)
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        except Exception:
+            pass
+        self._tabs = []
+        super().tearDown()
 
     def _tab(self, username):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -341,6 +454,7 @@ class SalesTabGateTests(ShopRightsTests):
         tab._refresh_cart()
         self.warned = []
         tab._refuse = lambda msg: self.warned.append(msg)
+        self._tabs = getattr(self, '_tabs', []) + [tab]
         return tab
 
     def test_default_cashier_unchanged(self):

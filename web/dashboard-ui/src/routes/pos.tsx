@@ -1076,9 +1076,9 @@ function POS() {
             ) : (
               <div className="divide-y divide-border">
                 {cart.map((l) => (
-                  <div key={lineKey(l)} className="px-2 py-1.5 flex items-center gap-1.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13px] font-semibold text-text truncate">{l.product_name}</div>
+                  <div key={lineKey(l)} className="px-2 py-1.5 flex flex-wrap items-center gap-1.5">
+                    <div className="min-w-0 flex-1 basis-full">
+                      <div className="text-[13px] font-semibold text-text truncate" title={l.product_name}>{l.product_name}</div>
                       {canChooseBatch && !l.fifo_override ? (
                         <button type="button" className="text-[10px] font-semibold text-primary" onClick={() => void chooseBatch(l)}>
                           Choose batch

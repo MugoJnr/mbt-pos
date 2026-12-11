@@ -1188,11 +1188,29 @@ def _known_prices(db, product_id) -> set:
     return prices
 
 
+def _recent_sold_prices(db, product_id) -> set:
+    """Prices this shop already charged for the product (copied or held sales,
+    a cart opened before a price change). Read only when a line does not match
+    the shelf or a batch price, and only for people without price changes."""
+    prices = set()
+    try:
+        for row in db.execute(
+            "SELECT unit_price FROM sale_items WHERE product_id=? ORDER BY id DESC LIMIT 500",
+            (product_id,),
+        ).fetchall():
+            if row[0] is not None:
+                prices.add(round(float(row[0]), 2))
+    except Exception:
+        pass
+    return prices
+
+
 def sale_pricing_denial(user: dict, db, data: dict) -> str:
     """Server-side check of discounts and changed prices on a sale payload.
 
-    Returns '' when the sale may go ahead. A line sold at its shelf price or a
-    saved batch price is never a price change. A line without a product id
+    Returns '' when the sale may go ahead. A line sold at its shelf price, a
+    saved batch price, or a price the shop already charged for that product
+    (a copied or held sale) is never a price change. A line without a product id
     (a typed item) is left alone, as before.
     """
     data = data if isinstance(data, dict) else {}
@@ -1212,6 +1230,8 @@ def sale_pricing_denial(user: dict, db, data: dict) -> str:
         known = _known_prices(db, item.get('product_id'))
         if not known:
             continue
+        if not any(abs(price - p) <= 0.005 for p in known):
+            known = _recent_sold_prices(db, item.get('product_id'))
         if not any(abs(price - p) <= 0.005 for p in known):
             name = item.get('product_name') or 'a product'
             return f'Your account cannot change the price of {name}. Ask a manager.'

@@ -336,7 +336,7 @@ function Users() {
                   </td>
                   <td className="px-4 py-2.5">
                     {canManageUsers ? (
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex max-w-[460px] flex-wrap items-center gap-2">
                         {String(u.role) !== "superadmin" || role === "superadmin" ? (
                           <select
                             aria-label={`Role for ${u.username}`}

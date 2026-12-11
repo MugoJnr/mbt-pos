@@ -53,6 +53,65 @@ def _text_clipped(b):
     return need + icon > b.width() + 6
 
 
+def _label_cut(lbl):
+    """A one-line label whose text needs more room than it has."""
+    try:
+        if not lbl.isVisible() or lbl.wordWrap() or not lbl.text().strip():
+            return False
+        if lbl.textFormat() == 1 or '<' in lbl.text():  # rich text sizes itself
+            return False
+        if not lbl.pixmap() is None and not lbl.pixmap().isNull():
+            return False
+        fm = lbl.fontMetrics()
+        need = max(fm.horizontalAdvance(t) for t in lbl.text().split('\n'))
+        m = lbl.contentsMargins()
+        return need + m.left() + m.right() > lbl.width() + 3
+    except Exception:
+        return False
+
+
+def _in_scroll(w):
+    from PyQt5.QtWidgets import QAbstractScrollArea
+    p = w.parentWidget()
+    while p is not None:
+        if isinstance(p, QAbstractScrollArea):
+            return p
+        p = p.parentWidget()
+    return None
+
+
+def _below_fold(w):
+    """Inside a scroll area but outside what it shows right now."""
+    from PyQt5.QtCore import QPoint, QRect
+    sa = _in_scroll(w)
+    if sa is None:
+        return None
+    vp = sa.viewport()
+    tl = w.mapTo(vp, QPoint(0, 0))
+    r = QRect(tl, w.size())
+    return sa if not vp.rect().contains(r.adjusted(2, 2, -2, -2)) else None
+
+
+def _overlaps(root):
+    """Visible sibling widgets that sit on top of each other."""
+    from PyQt5.QtWidgets import QWidget, QAbstractScrollArea, QScrollBar
+    hits = []
+    for parent in [root] + root.findChildren(QWidget):
+        if not parent.isVisible() or isinstance(parent, QAbstractScrollArea):
+            continue
+        kids = [c for c in parent.children() if isinstance(c, QWidget) and c.isVisible()
+                and not c.isWindow() and not isinstance(c, QScrollBar)
+                and c.width() > 4 and c.height() > 4]
+        for i, a in enumerate(kids):
+            for b in kids[i + 1:]:
+                inter = a.geometry().intersected(b.geometry())
+                if inter.width() > 3 and inter.height() > 3:
+                    name = lambda w: (getattr(w, 'text', lambda: '')() or w.objectName()
+                                      or type(w).__name__)
+                    hits.append(f'{name(a)} / {name(b)}')
+    return hits
+
+
 def main() -> int:
     out = Path(sys.argv[1] if len(sys.argv) > 1 else 'screens')
     out.mkdir(parents=True, exist_ok=True)
@@ -67,7 +126,7 @@ def main() -> int:
                patch('desktop.utils.api_client.get_db_path', return_value=db_path)]
     for p in patches:
         p.start()
-    from PyQt5.QtWidgets import QApplication, QPushButton, QToolButton, QMainWindow
+    from PyQt5.QtWidgets import QApplication, QPushButton, QToolButton, QMainWindow, QLabel
     app = QApplication.instance() or QApplication(sys.argv)
     try:
         from desktop.utils.theme import ThemeManager
@@ -123,13 +182,48 @@ def main() -> int:
                         unwired.append(b.text() or b.objectName() or b.toolTip())
                 except Exception:
                     pass
+            rail = getattr(tab, '_actions_body_scroll', None)
+            strip = getattr(tab, '_pro_action_strip', None)
+            strip_on = bool(strip is not None and strip.isVisible())
+            tiles = getattr(tab, '_quick_action_tiles', None) or {}
+            tile_ids = {id(t) for t in tiles.values()}
+            for nm in ('_clr_btn', '_hold_btn', '_resume_btn', '_prv_btn', '_reprint_btn',
+                       '_void_btn', '_returns_help_btn'):
+                if getattr(tab, nm, None) is not None:
+                    tile_ids.add(id(getattr(tab, nm)))
+            needs_scroll, in_menu = [], []
+            for b in vis:
+                sa = _below_fold(b)
+                if sa is None:
+                    continue
+                if sa is getattr(tab, '_cart_list', None) or _in_scroll(sa) is not None:
+                    continue
+                label = b.text() or b.objectName() or b.toolTip()
+                if sa is rail and id(b) in tile_ids and strip_on:
+                    in_menu.append(label)  # listed in the pinned More actions menu
+                else:
+                    needs_scroll.append(label)
+            def _shown(key):
+                t = tiles.get(key)
+                if t is not None and t.isVisible() and _below_fold(t) is None:
+                    return True
+                sb = (getattr(strip, '_btns', {}) or {}).get(key) if strip_on else None
+                return bool(sb is not None and sb.isVisible())
+            hold_clear = (layout != 'checkout_pro') or (_shown('_hold_sale') and _shown('_clear'))
+            labels = [l for l in win.findChildren(QLabel) if _label_cut(l) and _below_fold(l) is None]
+            label_cut = [l.text()[:40] for l in labels]
+            overlaps = _overlaps(win)
             name = f'main_{layout}_{w}x{h}_scale{tag}.png'
             win.grab().save(str(out / name))
             row = {'layout': layout, 'size': f'{w}x{h}', 'buttons': len(buttons), 'visible': len(vis),
                    'clipped': clipped, 'text_cut': text_cut, 'unwired': unwired, 'shot': name,
+                   'needs_scroll': needs_scroll, 'in_more_menu': in_menu,
+                   'hold_clear_visible': hold_clear, 'label_cut': label_cut, 'overlaps': overlaps,
                    'charge_visible': bool(getattr(tab, '_charge_btn', None) and tab._charge_btn.isVisible())}
             report['results'].append(row)
-            if clipped or not row['charge_visible']:
+            # Hard failures. needs_scroll, label_cut and overlaps are reported in
+            # the JSON and asserted per case in tests/test_main_screen_matrix_3_1_109.py.
+            if clipped or not row['charge_visible'] or not hold_clear:
                 failures.append(row)
         win.close()
         win.deleteLater()
@@ -137,7 +231,10 @@ def main() -> int:
     (out / f'report_scale{tag}.json').write_text(json.dumps(report, indent=1))
     for row in report['results']:
         print(row['layout'], row['size'], 'vis', row['visible'], 'clipped', row['clipped'][:5],
-              'textcut', row['text_cut'][:5], 'unwired', row['unwired'][:5], 'charge', row['charge_visible'])
+              'textcut', row['text_cut'][:5], 'unwired', row['unwired'][:5], 'charge', row['charge_visible'],
+              '\n   scroll', row['needs_scroll'][:6], 'menu', len(row['in_more_menu']),
+              'holdclear', row['hold_clear_visible'], 'labelcut', row['label_cut'][:6],
+              'overlap', row['overlaps'][:6])
     for p in patches:
         p.stop()
     return 1 if failures else 0
