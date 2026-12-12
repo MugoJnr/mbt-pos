@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-12-v3.1.113"
-APP_VERSION   = "3.1.113"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-12-v3.1.114"
+APP_VERSION   = "3.1.114"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():

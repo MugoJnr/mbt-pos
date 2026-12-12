@@ -7,6 +7,23 @@ from typing import Any, Dict, List
 log = logging.getLogger('ai.ops.config_audit')
 
 
+def mpesa_warnings(cfg: dict | None = None) -> List[tuple]:
+    """(severity, message) pairs from backend.mpesa_service.connection_status. No secrets."""
+    try:
+        from backend.mpesa_service import config_audit_warnings, connect
+        db = connect()
+        try:
+            return list(config_audit_warnings(db))
+        finally:
+            db.close()
+    except Exception as e:  # never break the audit over M-Pesa
+        log.debug('M-Pesa audit fell back to settings: %s', type(e).__name__)
+        cfg = cfg or {}
+        if cfg.get('mpesa_till') or cfg.get('mpesa_paybill'):
+            return []
+        return [('low', 'M-Pesa not configured (OK if unused).')]
+
+
 def audit_config(api, user: dict = None) -> Dict[str, Any]:
     warnings: List[Dict[str, Any]] = []
     try:
@@ -50,24 +67,10 @@ def audit_config(api, user: dict = None) -> Dict[str, Any]:
     if pm is not None and (isinstance(pm, list) and len(pm) == 0):
         warn('payment', 'high', 'No payment methods enabled.')
 
-    # M-Pesa
-    mpesa_keys = [k for k in cfg.keys() if 'mpesa' in str(k).lower() or 'daraja' in str(k).lower()]
-    if mpesa_keys:
-        # Check presence without revealing secrets
-        has_consumer = any(
-            cfg.get(k) for k in cfg
-            if 'consumer' in str(k).lower() and 'mpesa' in str(k).lower()
-        )
-        # Soft: if any mpesa key exists but looks empty
-        empty_mpesa = [
-            k for k in mpesa_keys
-            if not str(cfg.get(k) or '').strip()
-            and 'token' not in str(k).lower()
-        ]
-        if empty_mpesa:
-            warn('mpesa', 'medium', f'M-Pesa settings incomplete ({len(empty_mpesa)} empty fields).')
-    else:
-        warn('mpesa', 'low', 'M-Pesa not configured (OK if unused).')
+    # M-Pesa: the real connection status (profiles, keys, callback, last errors),
+    # not empty optional keys such as mpesa_paybill or the legacy gateway URL.
+    for severity, message in mpesa_warnings(cfg):
+        warn('mpesa', severity, message)
 
     # Backup
     if not cfg.get('backup_enabled') and not cfg.get('auto_backup'):

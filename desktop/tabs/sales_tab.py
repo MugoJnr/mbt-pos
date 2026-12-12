@@ -1288,6 +1288,11 @@ class SalesTab(QWidget):
         self._credit_spin.setValue(min(bal, self._total))
 
     def _on_payment_changed(self, method: str):
+        try:
+            from desktop.pos.mpesa_prompt import reset_mpesa_prompt
+            reset_mpesa_prompt(self)  # a method change forgets the previous prompt
+        except Exception:
+            pass
         seg_keys = ('Cash', 'M-Pesa', 'Card', 'Bank Transfer', 'Mixed')
         if hasattr(self, '_pay_seg') and method in seg_keys:
             self._pay_seg.select(method, emit=False)

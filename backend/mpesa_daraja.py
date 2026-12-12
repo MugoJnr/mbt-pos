@@ -25,6 +25,31 @@ def mock_allowed() -> bool:
     return True
 
 
+# Daraja ResultCode -> (till state, plain cashier message). Section 1.4 of the 3.1.114 plan.
+RESULT_CODES: dict[str, tuple[str, str]] = {
+    "0": ("verified", "Paid."),
+    "1": ("failed", "Customer does not have enough M-Pesa balance. Ask them to top up or pay another way."),
+    "17": ("failed", "Safaricom had a temporary problem. Wait a minute and send a new prompt."),
+    "1001": ("failed", "Customer's phone is busy with another M-Pesa request. Wait a minute and try again."),
+    "1019": ("timeout", "The prompt expired before the customer finished. Send a new one."),
+    "1025": ("failed", "Safaricom could not send the prompt. Try again or let the customer pay to the Till or Paybill."),
+    "9999": ("failed", "Safaricom could not send the prompt. Try again or let the customer pay to the Till or Paybill."),
+    "1032": ("cancelled", "Customer cancelled the prompt."),
+    "1037": ("timeout", "Customer's phone did not respond (off, no network or no reply). Try again, or let them pay to the Till or Paybill."),
+    "2001": ("failed", "Wrong M-Pesa PIN entered. Ask the customer to try again carefully."),
+}
+PENDING_CODES = {"4999"}
+
+
+def result_message(code, desc: str = "") -> str:
+    text = "" if code is None else str(code)
+    if text in PENDING_CODES:
+        return "Waiting for the customer to enter their PIN…"
+    if text in RESULT_CODES:
+        return RESULT_CODES[text][1]
+    return f"Not paid (code {text}{': ' + desc if desc else ''})."
+
+
 def _items(metadata: Any) -> list[dict]:
     if isinstance(metadata, dict):
         raw = metadata.get("Item") or metadata.get("item") or []
@@ -95,6 +120,8 @@ def normalise_stk_query(body: dict, *, intended_shillings: int, checkout_id: str
         "callback_amount": None,
         "callback_receipt": "",
     }
+    if body.get("pending"):
+        return _decision("unresolved", "unverified", "", "Waiting for the customer to enter their PIN…", evidence)
     if not body.get("queried"):
         return _decision("unresolved", "unverified", "", "The service did not confirm this was a status query.", evidence)
     code = body.get("ResultCode", body.get("result_code"))
@@ -103,12 +130,12 @@ def normalise_stk_query(body: dict, *, intended_shillings: int, checkout_id: str
     code_text = str(code)
     evidence["query_result_code"] = code_text
     detail = str(body.get("ResultDesc") or body.get("result_desc") or "")
-    if code_text == "1032":
-        return _decision("cancelled", "unverified", "", detail or "Customer cancelled the prompt.", evidence)
-    if code_text == "1037":
-        return _decision("timeout", "unverified", "", detail or "The prompt timed out.", evidence)
+    evidence["query_result_desc"] = detail[:200]
+    if code_text in PENDING_CODES:
+        return _decision("unresolved", "unverified", "", result_message(code_text), evidence)
     if code_text not in {"0", "00"}:
-        return _decision("failed", "unverified", "", detail or f"The prompt failed ({code_text}).", evidence)
+        state = RESULT_CODES.get(code_text, ("failed", ""))[0]
+        return _decision(state, "unverified", "", result_message(code_text, detail), evidence)
 
     provider = str(body.get("provider") or "")
     amount = None
