@@ -88,7 +88,8 @@ class ReturnSaleDialog(QDialog):
         lay.addWidget(self._preview)
 
         role = (getattr(api, '_role', '') or '').lower()
-        self._can_direct = role in ('admin', 'superadmin', 'manager')
+        from desktop.utils.security import client_actor, has_permission
+        self._can_direct = has_permission(client_actor(api), 'sales.refund')
         self._needs_pin = role != 'superadmin'
         btns = QHBoxLayout()
         btns.addStretch(1)

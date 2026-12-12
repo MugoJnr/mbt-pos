@@ -1,8 +1,8 @@
 {
-    "version": "3.1.110",
-    "build": "RC-2026-12-11-v3.1.110",
-    "released": "2026-12-11",
-    "release_notes": "When a product is sold from more than one stock batch at different selling prices, the till still makes one cart line for each batch, so every unit is charged its own batch price and the right stock is used. The batch tag (B001, B002 and so on) now sits in its own small label under the product name, so it is never cut off the end of a narrow name column, and the tooltip shows the product, the batch and the unit price. The web till shows the same batch label and keeps each cart item's controls together when the window is narrow. Prices, stock and costs are unchanged.",
+    "version": "3.1.111",
+    "build": "RC-2026-12-12-v3.1.111",
+    "released": "2026-12-12",
+    "release_notes": "A cashier or other person who may change selling prices can now do it. Before, choosing Request approval for Edit product details took the Edit button away, so a person with the selling-price right had no way to reach it. Now the Edit button shows on the till and the web, the selling price saves at once, and any other change (name, code, buying price) still waits for an administrator. A person with only the selling-price right gets a price-only screen. Buying price, stock, removing products and photographs stay with the rights that guard them. Other screens also follow each person's own rights instead of the role name: internal consumption void and edit, backdating a sale, restock lists, finance entries, refunds, supplier payments and delivery corrections, resolving a debt, voiding a sale on the till, and Add Product for a person on Request approval. A manager whose void right was taken away can no longer void on the till.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.110/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.111/MBT_POS_Setup.exe"
 }

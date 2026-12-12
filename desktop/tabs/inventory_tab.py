@@ -288,7 +288,9 @@ class InventoryTab(QWidget):
         tools = _FlowLayout(spacing=10)
         self._tool_flow = tools
 
-        if has_permission(self.user, 'inventory.create'):
+        from desktop.utils.capability_modes import requested_actions
+        if (has_permission(self.user, 'inventory.create')
+                or 'inventory.create' in requested_actions(self.user)):
             add = PrimaryBtn('+ Add Product', 40)
             add.clicked.connect(self._add)
             tools.addWidget(add)
@@ -751,7 +753,11 @@ class InventoryTab(QWidget):
         cfg  = self.config_getter() or {}
         cur  = cfg.get('currency_symbol', 'KES')
         low  = 0
-        can_edit   = has_permission(self.user, 'inventory.edit_info')
+        # Edit shows for a full editor, for someone whose product edits wait for
+        # approval, and for someone who may change the selling price only (3.1.111).
+        from backend.product_requests import product_edit_level
+        self._edit_level = product_edit_level(self.user)
+        can_edit   = bool(self._edit_level)
         can_delete = has_permission(self.user, 'inventory.delete')
         self._row_perms = (can_edit, can_delete)
         # has_permission reads the user's live permissions from the database.
@@ -906,8 +912,9 @@ class InventoryTab(QWidget):
         try:
             from desktop.utils.product_photo import ProductPhotoTile
             tile = ProductPhotoTile(p.get('image_path') or '', size=36)
-            tile.setEnabled(bool(can_edit))
-            tile.choose = lambda pid=p.get('id'): self._edit(pid) if can_edit else None
+            photo_ok = getattr(self, '_edit_level', '') == 'full'
+            tile.setEnabled(bool(photo_ok))
+            tile.choose = lambda pid=p.get('id'): self._edit(pid) if photo_ok else None
             name_wrap = QWidget()
             name_wrap.setStyleSheet('background:transparent;')
             name_wrap.setMinimumWidth(0)
@@ -1027,7 +1034,9 @@ class InventoryTab(QWidget):
             f"QMenu::item:selected {{ background:{C['hover']}; color:{C['gold']}; }}"
         )
         if can_edit:
-            menu.addAction('Edit product', lambda pid=pid: self._edit(pid))
+            menu.addAction(
+                'Change selling price' if getattr(self, '_edit_level', '') == 'price' else 'Edit product',
+                lambda pid=pid: self._edit(pid))
         menu.addAction('History', lambda pid=pid: self._show_history(pid))
         from desktop.dialogs.restock_dialog import can_open_restock
         if can_open_restock(self.user):
@@ -1472,7 +1481,9 @@ class InventoryTab(QWidget):
             self._adjust_stock_active = False
 
     def _add(self):
-        if not require_permission(self.user, 'inventory.create', self):
+        from desktop.utils.capability_modes import requested_actions
+        if ('inventory.create' not in requested_actions(self.user)
+                and not require_permission(self.user, 'inventory.create', self)):
             return
         try:
             dlg = _ProdDlg(self, role=self._role(), user=self.user, config_getter=self.config_getter)
@@ -1654,13 +1665,16 @@ class InventoryTab(QWidget):
         dlg.exec_()
 
     def _edit(self, pid):
-        if not require_permission(self.user, 'inventory.edit_info', self):
+        from backend.product_requests import product_edit_level
+        level = product_edit_level(self.user)
+        if not level:
+            require_permission(self.user, 'inventory.edit_info', self)
             return
         p = next((x for x in self.products if x['id'] == pid), None)
         if not p:
             return
         try:
-            dlg = _ProdDlg(self, p, role=self._role(), user=self.user)
+            dlg = _ProdDlg(self, p, role=self._role(), user=self.user, edit_level=level)
             if dlg.exec_() != QDialog.Accepted:
                 return
             res = self.api.update_product(pid, dlg.data(), pin_verified=False)
@@ -1671,7 +1685,9 @@ class InventoryTab(QWidget):
                         res.get('message') or 'The live product was not changed.')
                     self.refresh()
                     return
-                if dlg.photo_source():
+                if level != 'full':
+                    pass
+                elif dlg.photo_source():
                     saved = self.api.save_product_image(pid, dlg.photo_source())
                     if saved.get('error'):
                         QMessageBox.warning(self, 'Photograph', saved['error'])
@@ -1764,9 +1780,15 @@ class InventoryTab(QWidget):
 # â”€â”€ Product Dialog â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class _ProdDlg(QDialog):
-    def __init__(self, parent, prod=None, role='cashier', config_getter=None, user=None):
+    def __init__(self, parent, prod=None, role='cashier', config_getter=None, user=None,
+                 edit_level='full'):
         super().__init__(parent)
-        self.setWindowTitle('Add New Product' if not prod else 'Edit Product')
+        # 'price': only the selling price is editable. 'request': the price saves
+        # at once and other changes wait for an administrator. 'full': as before.
+        self._edit_level = edit_level if prod else 'full'
+        self.setWindowTitle(
+            'Add New Product' if not prod
+            else 'Change Selling Price' if self._edit_level == 'price' else 'Edit Product')
         self.setMinimumWidth(500)
         apply_themed_dialog(self)
 
@@ -1871,6 +1893,21 @@ class _ProdDlg(QDialog):
         lay.addRow(lbl('Decimal quantities'), self.decimals)
         if self._can_remove:
             lay.addRow(lbl('Status'),        self.status)
+        if self._edit_level == 'price':
+            for _w in (self.name, self.sku, self.barcode, self.cat, self.cost, self.mins,
+                       self.unit, self.decimals, getattr(self, 'status', None),
+                       getattr(self, '_add_cat_btn', None)):
+                if _w is not None:
+                    _w.setEnabled(False)
+            note = QLabel('Your account can change the selling price only.')
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C['muted']}; font-size:12px; background:transparent;")
+            lay.addRow(note)
+        elif self._edit_level == 'request':
+            note = QLabel('The selling price saves right away. Other changes wait for an administrator.')
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C['muted']}; font-size:12px; background:transparent;")
+            lay.addRow(note)
 
         from desktop.utils.product_photo import ProductPhotoTile
         self._photo = ProductPhotoTile((prod or {}).get('image_path') or '', size=88)
@@ -1892,7 +1929,10 @@ class _ProdDlg(QDialog):
         photo_lay.setSpacing(10)
         photo_lay.addWidget(self._photo)
         photo_lay.addLayout(photo_side, 1)
-        lay.addRow(lbl('Photograph'), photo_wrap)
+        if self._edit_level == 'full':
+            lay.addRow(lbl('Photograph'), photo_wrap)
+        else:
+            photo_wrap.setVisible(False)
 
         # Stock field â€” only when adding a NEW product
         if self._is_new:
@@ -1922,10 +1962,10 @@ class _ProdDlg(QDialog):
         btn_row.setSpacing(10)
         cancel = SecondaryBtn('Cancel', 44)
         cancel.clicked.connect(self.reject)
-        save = PrimaryBtn('Save Product', 44)
+        save = PrimaryBtn('Save Price' if self._edit_level == 'price' else 'Save Product', 44)
         save.clicked.connect(self._val)
         btn_row.addWidget(cancel, 1)
-        if (not self._is_new) and self._can_remove and self._pid:
+        if (not self._is_new) and self._can_remove and self._pid and self._edit_level == 'full':
             delete = DangerBtn('Remove product', 44)
             delete.clicked.connect(self._request_delete)
             btn_row.addWidget(delete, 1)
@@ -2086,6 +2126,9 @@ class _ProdDlg(QDialog):
         self.accept()
 
     def data(self):
+        if getattr(self, '_edit_level', 'full') == 'price':
+            # Only the selling price is this account's to change.
+            return {'price': self.price.value()}
         d = {
             'name':       self.name.text().strip(),
             'sku':        self.sku.text().strip() or None,

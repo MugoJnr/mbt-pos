@@ -222,8 +222,16 @@ function Inventory() {
   const role = String(user?.role || "").toLowerCase();
   const actions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
   const canAdjust = actions ? actions.includes("inventory.adjust_stock") : role === "superadmin";
-  const canEdit = actions ? actions.includes("inventory.edit_info") : ["manager", "admin", "superadmin"].includes(role);
-  const canCreate = actions ? actions.includes("inventory.create") : ["manager", "admin", "superadmin"].includes(role);
+  // The server says how far this account may edit a product: full, request (price saves
+  // at once, the rest waits for an administrator), or price (the selling price only).
+  // An older server sends nothing, and then the permission list decides as before.
+  const productEdit = typeof user?.product_edit === "string" ? String(user.product_edit) : null;
+  const canEditCard = actions ? actions.includes("inventory.edit_info") : ["manager", "admin", "superadmin"].includes(role);
+  const canEdit = productEdit === null ? canEditCard : productEdit !== "";
+  const priceOnly = productEdit === "price";
+  const askedModes = Array.isArray(user?.request_modes) ? user.request_modes.map(String) : [];
+  // Request approval takes the right away but the person may still ask (3.1.111).
+  const canCreate = actions ? actions.includes("inventory.create") || askedModes.includes("inventory.create") : ["manager", "admin", "superadmin"].includes(role);
   const canCreateCategory = actions ? actions.includes("categories.create") : ["cashier", "manager", "admin", "superadmin"].includes(role);
   const canManageCategories = actions ? actions.includes("categories.manage") : role === "admin" || role === "superadmin";
   const canDeleteCategory = actions ? actions.includes("categories.delete") : role === "admin" || role === "superadmin";
@@ -460,18 +468,20 @@ function Inventory() {
       setEditMsg("Enter a selling price of zero or more.");
       return;
     }
-    const body: Record<string, unknown> = {
-      name: editForm.name.trim(),
-      sku: editForm.sku.trim(),
-      barcode: editForm.barcode.trim(),
-      category: editForm.category.trim(),
-      price,
-      unit: editForm.unit.trim() || "pcs",
-      allow_decimal_qty: editForm.decimal_qty === "" ? null : Number(editForm.decimal_qty),
-      min_stock: Number(editForm.min_stock || 0),
-    };
-    if (canRemove) body.is_active = editForm.is_active === "0" ? 0 : 1;
-    if (seeCost) {
+    const body: Record<string, unknown> = priceOnly
+      ? { price }
+      : {
+          name: editForm.name.trim(),
+          sku: editForm.sku.trim(),
+          barcode: editForm.barcode.trim(),
+          category: editForm.category.trim(),
+          price,
+          unit: editForm.unit.trim() || "pcs",
+          allow_decimal_qty: editForm.decimal_qty === "" ? null : Number(editForm.decimal_qty),
+          min_stock: Number(editForm.min_stock || 0),
+        };
+    if (canRemove && !priceOnly) body.is_active = editForm.is_active === "0" ? 0 : 1;
+    if (seeCost && !priceOnly) {
       const rawCost = editForm.cost_price.trim();
       if (!rawCost) {
         body.cost_price = null;
@@ -504,8 +514,8 @@ function Inventory() {
           ...productDetail,
           ...body,
           price,
-          cost_price: seeCost ? Number(body.cost_price) : productDetail.cost_price,
-          is_active: Number(body.is_active),
+          cost_price: seeCost && !priceOnly ? Number(body.cost_price) : productDetail.cost_price,
+          is_active: priceOnly || body.is_active === undefined ? productDetail.is_active : Number(body.is_active),
         } as Product);
       }
     } finally {
@@ -534,44 +544,46 @@ function Inventory() {
   const adjustFields = (
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
       <label className="text-xs font-semibold text-text2 md:col-span-2">Name
-        <Input aria-label="Product name" className="mt-1 h-11" value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} />
+        <Input aria-label="Product name" disabled={priceOnly} className="mt-1 h-11" value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} />
       </label>
       <label className="text-xs font-semibold text-text2">Selling price
         <Input aria-label="Selling price" className="mt-1 h-11" type="number" min={0} step="0.01" value={editForm.price} onChange={(e) => setEditForm({ ...editForm, price: e.target.value })} />
       </label>
       {seeCost ? (
         <label className="text-xs font-semibold text-text2">Cost
-          <Input aria-label="Cost price" className="mt-1 h-11" type="number" min={0} step="0.01" value={editForm.cost_price} onChange={(e) => setEditForm({ ...editForm, cost_price: e.target.value })} />
+          <Input aria-label="Cost price" disabled={priceOnly} className="mt-1 h-11" type="number" min={0} step="0.01" value={editForm.cost_price} onChange={(e) => setEditForm({ ...editForm, cost_price: e.target.value })} />
           <span className="mt-1 block text-[11px] text-text2">Leave blank if the buying price is unknown. Type 0 only for free stock.</span>
         </label>
       ) : null}
       <label className="text-xs font-semibold text-text2">SKU
-        <Input aria-label="SKU" className="mt-1 h-11" value={editForm.sku} onChange={(e) => setEditForm({ ...editForm, sku: e.target.value })} />
+        <Input aria-label="SKU" disabled={priceOnly} className="mt-1 h-11" value={editForm.sku} onChange={(e) => setEditForm({ ...editForm, sku: e.target.value })} />
       </label>
       <label className="text-xs font-semibold text-text2">Barcode
-        <Input aria-label="Barcode" className="mt-1 h-11" value={editForm.barcode} onChange={(e) => setEditForm({ ...editForm, barcode: e.target.value })} />
+        <Input aria-label="Barcode" disabled={priceOnly} className="mt-1 h-11" value={editForm.barcode} onChange={(e) => setEditForm({ ...editForm, barcode: e.target.value })} />
       </label>
       <label className="text-xs font-semibold text-text2">Category
-        <CategoryField
-          value={editForm.category}
-          canCreate={canCreateCategory}
-          onChange={(category) => setEditForm({ ...editForm, category })}
-        />
+        <fieldset disabled={priceOnly} className="m-0 min-w-0 border-0 p-0">
+          <CategoryField
+            value={editForm.category}
+            canCreate={canCreateCategory && !priceOnly}
+            onChange={(category) => setEditForm({ ...editForm, category })}
+          />
+        </fieldset>
       </label>
       <label className="text-xs font-semibold text-text2">Unit
-        <Input aria-label="Unit" className="mt-1 h-11" value={editForm.unit} onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })} />
+        <Input aria-label="Unit" disabled={priceOnly} className="mt-1 h-11" value={editForm.unit} onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })} />
       </label>
       <label className="text-xs font-semibold text-text2">Decimal quantities
-        <select aria-label="Decimal quantities" className="mt-1 h-11 w-full rounded-xl border border-border bg-input px-3 text-sm text-text" value={editForm.decimal_qty} onChange={(e) => setEditForm({ ...editForm, decimal_qty: e.target.value })}>
+        <select aria-label="Decimal quantities" disabled={priceOnly} className="mt-1 h-11 w-full rounded-xl border border-border bg-input px-3 text-sm text-text" value={editForm.decimal_qty} onChange={(e) => setEditForm({ ...editForm, decimal_qty: e.target.value })}>
           <option value="">Follow the unit</option>
           <option value="1">Allow decimal quantities</option>
           <option value="0">Whole quantities only</option>
         </select>
       </label>
       <label className="text-xs font-semibold text-text2">Low-stock alert
-        <Input aria-label="Low-stock alert" className="mt-1 h-11" type="number" min={0} value={editForm.min_stock} onChange={(e) => setEditForm({ ...editForm, min_stock: e.target.value })} />
+        <Input aria-label="Low-stock alert" disabled={priceOnly} className="mt-1 h-11" type="number" min={0} value={editForm.min_stock} onChange={(e) => setEditForm({ ...editForm, min_stock: e.target.value })} />
       </label>
-      {canRemove ? (
+      {canRemove && !priceOnly ? (
       <label className="text-xs font-semibold text-text2">Status
         <select
           aria-label="Product status"
@@ -709,15 +721,18 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
           <div className="space-y-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-sm font-extrabold text-text">Adjust product</div>
-              {canRemove ? (
+              {canRemove && !priceOnly ? (
                 <Button variant="danger" disabled={!editId} onClick={() => archiveProduct()}>
                   Remove product
                 </Button>
               ) : null}
             </div>
             <div className="text-xs text-text2">
-              Change the selling price, cost, name, barcode, category, unit, or low-stock alert.
-              Stock quantity is not changed here. Use Adjust stock for the quantity.
+              {priceOnly
+                ? "Your account can change the selling price only. Older sales, receipts, and stock are not changed."
+                : productEdit === "request"
+                  ? "The selling price saves right away. Other changes wait for an administrator. Stock quantity is not changed here."
+                  : "Change the selling price, cost, name, barcode, category, unit, or low-stock alert. Stock quantity is not changed here. Use Adjust stock for the quantity."}
             </div>
             <label className="text-xs font-semibold text-text2">
               Product
@@ -746,7 +761,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 <Button onClick={saveEdit} disabled={editBusy}>
                   {editBusy ? "Saving…" : "Save product details"}
                 </Button>
-                {canRemove ? (
+                {canRemove && !priceOnly ? (
                   <Button variant="danger" onClick={() => archiveProduct()}>Remove product</Button>
                 ) : null}
                 </div>
@@ -2169,7 +2184,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                                 setPanel("edit");
                               }}
                             >
-                              Edit
+                              {priceOnly ? "Edit price" : "Edit"}
                             </Button>
                           ) : null}
                           {canRemove ? (
@@ -2345,7 +2360,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 <div className="flex gap-2">
                   {canEdit ? (
                     <Button variant="secondary" onClick={() => { setProductDetail(null); setPanel("edit"); }}>
-                      Edit product details
+                      {priceOnly ? "Change selling price" : "Edit product details"}
                     </Button>
                   ) : null}
                   <Button variant="ghost" onClick={() => setProductDetail(null)}>
@@ -2357,7 +2372,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 <ProductPhoto
                   src={productDetail.image_path}
                   size="lg"
-                  onFile={canEdit ? async (file) => {
+                  onFile={canEditCard ? async (file) => {
                     const body = new FormData();
                     body.append("image", file);
                     const response = await fetch(`/api/products/${productDetail.id}/image`, {
@@ -2375,7 +2390,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     qc.invalidateQueries({ queryKey: ["products"] });
                     toast.success("Photograph saved.");
                   } : undefined}
-                  onRemove={canEdit && productDetail.image_path ? async () => {
+                  onRemove={canEditCard && productDetail.image_path ? async () => {
                     const response = await fetch(`/api/products/${productDetail.id}/image`, {
                       method: "DELETE",
                       headers: { Authorization: `Bearer ${getToken()}` },
@@ -2398,7 +2413,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 </div>
                 <div className="rounded-xl border border-border p-3">
                   <div className="text-xs font-semibold uppercase tracking-wide text-text2">Purchase batches, oldest first</div>
-                  <p className="mt-1 text-sm text-text2">FIFO sells the batch marked Sells next. Product name, price, and barcode are changed with Edit product details. That does not change these quantities.</p>
+                  <p className="mt-1 text-sm text-text2">FIFO sells the batch marked Sells next. {priceOnly ? "The selling price is changed with Change selling price." : "Product name, price, and barcode are changed with Edit product details."} That does not change these quantities.</p>
                   {historyQ.data?.batch_summary ? (
                     <p className="mt-1 text-sm text-text">
                       {historyQ.data.batch_summary.active_batches || 0} open

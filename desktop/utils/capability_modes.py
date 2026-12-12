@@ -88,6 +88,25 @@ def _parse_map(value) -> dict:
     return out
 
 
+def requested_actions(user: dict) -> list:
+    """Activities this person has on Request approval (3.1.111).
+
+    Choosing Request takes the standing right away, so the activity is missing
+    from the held rights even though the person may still ask. A screen shows
+    the control for these so the request can be sent. The server decides again.
+    Super Admin and a viewer never ask through this list.
+    """
+    source = (user or {}).get('user') or user or {}
+    role = str(source.get('role') or '').strip().lower()
+    if role in ('superadmin', 'viewer', ''):
+        return []
+    if 'permission_modes' in source:
+        modes = _parse_map(source.get('permission_modes'))
+    else:
+        modes = load_modes(source.get('id'))
+    return sorted(action for action, mode in modes.items() if mode == 'request')
+
+
 def tab_for(action: str) -> str:
     action = str(action or '').strip()
     for tab, actions in TAB_ACTIONS.items():

@@ -1159,6 +1159,8 @@ def login():
 
     perms = json.loads(user['tab_permissions'] or '[]')
     from desktop.utils.security import discount_limit_pct, effective_actions
+    from backend.product_requests import product_edit_level
+    from desktop.utils.capability_modes import requested_actions
     from desktop.utils.user_identity import public_name
     shown = public_name(dict(user))
     return jsonify({
@@ -1174,6 +1176,8 @@ def login():
             'permission_grants': user['permission_grants'] if 'permission_grants' in user.keys() else '[]',
             'permission_denials': user['permission_denials'] if 'permission_denials' in user.keys() else '[]',
             'effective_permissions': sorted(effective_actions(dict(user))),
+            'product_edit': product_edit_level(dict(user)),
+            'request_modes': requested_actions(dict(user)),
             'discount_max_pct': discount_limit_pct(dict(user)),
         }
     })
@@ -1201,6 +1205,8 @@ def me():
         except (TypeError, ValueError):
             perms = []
     from desktop.utils.security import discount_limit_pct, effective_actions
+    from backend.product_requests import product_edit_level
+    from desktop.utils.capability_modes import requested_actions
     return jsonify({
         'id': user.get('id'),
         'username': user.get('username'),
@@ -1212,6 +1218,8 @@ def me():
         'permission_grants': user.get('permission_grants') or '[]',
         'permission_denials': user.get('permission_denials') or '[]',
         'effective_permissions': sorted(effective_actions(user)),
+        'product_edit': product_edit_level(user),
+        'request_modes': requested_actions(user),
         'discount_max_pct': discount_limit_pct(user),
         'is_active': user.get('is_active', 1),
         'tab_permissions': perms,

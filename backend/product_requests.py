@@ -36,6 +36,90 @@ def _direct_price(api) -> bool:
     return publishes_now(actor) or has_permission(actor, "inventory.direct_price")
 
 
+def product_edit_level(user: dict) -> str:
+    """How far this account may go in the product edit screen.
+
+    'full'    holds Edit product details; the screen is the normal one.
+    'request' has Edit product details on Request approval. A Request choice
+              takes the standing right away, so the right is not in the list
+              of held permissions, yet the person must still reach the screen:
+              the selling price saves at once (with inventory.direct_price)
+              and every other change waits for an administrator.
+    'price'   holds only inventory.direct_price: the selling price and nothing
+              else.
+    ''        no product edit at all (a viewer, or no price right).
+    The server decides every write again in update_product. This only tells a
+    screen whether to show the control.
+    """
+    from desktop.utils.security import effective_actions
+    source = (user or {}).get("user") or user or {}
+    role = str(source.get("role") or "").strip().lower()
+    if role == "viewer":
+        return ""
+    actions = effective_actions(user or {})
+    if "inventory.edit_info" in actions:
+        return "full"
+    from desktop.utils.capability_modes import _parse_map, load_modes
+    if "permission_modes" in source:
+        modes = _parse_map(source.get("permission_modes"))
+    else:
+        modes = load_modes(source.get("id"))
+    if modes.get("inventory.edit_info") == "request":
+        return "request"
+    if "inventory.direct_price" in actions:
+        return "price"
+    return ""
+
+
+def _audit_price(api, old, new_price) -> None:
+    try:
+        from desktop.utils.api_client import _audit
+        before = old["price"] if "price" in old.keys() else ""
+        _audit(
+            getattr(api, "_user_id", None), getattr(api, "_username", "") or "",
+            "UPDATE_PRODUCT", "inventory",
+            f"pid={int(old['id'])} price {before}->{new_price}",
+        )
+    except Exception:
+        pass
+
+
+def apply_price_only(api, db, old, data: dict):
+    """A person with inventory.direct_price and no product-edit right.
+
+    Only the selling price may differ from the saved product. Sending the
+    other fields unchanged (the edit forms always do) is fine; changing any of
+    them is refused, and nothing is queued, because this account has no
+    product-edit right to ask with. Stock, cost, history and batches are not
+    touched.
+    """
+    changed = _changed(old, data)
+    others = sorted(key for key in changed if key != "price")
+    if others:
+        return {
+            "error": "Your account can change the selling price only. "
+                     "Ask a manager to change the other product details.",
+            "status": 403,
+        }
+    if "price" not in changed:
+        return {"success": True, "pending_approval": False, "unchanged": True}
+    new_price = _number(changed["price"])
+    if new_price is None or new_price < 0:
+        return {"error": "Enter a valid price.", "status": 400}
+    db.execute(
+        "UPDATE products SET price=?, updated_at=? WHERE id=?",
+        (new_price, datetime.now().isoformat(timespec="seconds"), int(old["id"])),
+    )
+    db.commit()
+    _audit_price(api, old, new_price)
+    return {
+        "success": True,
+        "pending_approval": False,
+        "price_applied": True,
+        "message": "Selling price saved. Older sales, receipts, and stock were not changed.",
+    }
+
+
 def _name_key(value) -> str:
     return str(value or "").strip().casefold()
 
@@ -201,10 +285,12 @@ def hold_update(api, db, old, data: dict):
     if not changed:
         return {"success": True, "pending_approval": False, "unchanged": True}
     price_applied = False
+    price_value = None
     if "price" in changed and _direct_price(api):
+        price_value = _number(changed.pop("price"))
         db.execute(
             "UPDATE products SET price=?, updated_at=? WHERE id=?",
-            (_number(changed.pop("price")), datetime.now().isoformat(timespec="seconds"), int(old["id"])),
+            (price_value, datetime.now().isoformat(timespec="seconds"), int(old["id"])),
         )
         price_applied = True
     api._ensure_approval_table(db)
@@ -221,6 +307,7 @@ def hold_update(api, db, old, data: dict):
                 ),
             )
         db.commit()
+        _audit_price(api, old, price_value)
         return {
             "success": True,
             "pending_approval": False,
@@ -244,6 +331,8 @@ def hold_update(api, db, old, data: dict):
         existing,
     )
     db.commit()
+    if price_applied:
+        _audit_price(api, old, price_value)
     message = "Waiting for an administrator. The live product was not changed."
     if price_applied:
         message = "Selling price saved. The other changes wait for an administrator."

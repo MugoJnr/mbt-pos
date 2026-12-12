@@ -50,9 +50,12 @@ function ConsumptionPage() {
   const canReport = actions
     ? actions.includes("consumption.view_report")
     : ["viewer", "manager", "admin", "superadmin"].includes(role);
-  const canVoid = ["admin", "superadmin"].includes(role);
-  const canEdit = ["admin", "superadmin"].includes(role);
-  const canRequestVoid = ["cashier", "manager"].includes(role);
+  // The person's own rights decide, not the role name (3.1.111). An older API sends no list.
+  const canVoid = actions ? actions.includes("consumption.void") : ["admin", "superadmin"].includes(role);
+  const canEdit = actions ? actions.includes("consumption.edit") : ["admin", "superadmin"].includes(role);
+  const canRequestVoid = actions
+    ? actions.includes("consumption.request_void") && !canVoid
+    : ["cashier", "manager"].includes(role);
   const [pane, setPane] = useState<"record" | "history" | "report">(canRecord ? "record" : "history");
   const [viewId, setViewId] = useState<number | null>(null);
   const [editId, setEditId] = useState<number | null>(null);

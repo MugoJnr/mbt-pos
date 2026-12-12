@@ -89,7 +89,8 @@ export function SaleReceiptDialog({
   const [pinUser, setPinUser] = useState("");
   const [pin, setPin] = useState("");
   const role = String(user?.role || "").toLowerCase();
-  const canReturnDirect = ["admin", "superadmin", "manager"].includes(role);
+  const heldActions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
+  const canReturnDirect = heldActions ? heldActions.includes("sales.refund") : ["admin", "superadmin", "manager"].includes(role);
   const canReturn = canReturnDirect || role === "cashier";
   const canVoidNow = role === "superadmin";
   const detailQ = useQuery({
