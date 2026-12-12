@@ -552,7 +552,8 @@ class _CapabilityDialog(QDialog):
         lay.addWidget(title)
         note = QLabel(
             'Tick a tab to show it. Inside an open tab, each activity is Direct, '
-            'Admin PIN, or Request approval. Saving changes this person only. '
+            'Admin PIN, Request approval, or Admin PIN or Request (enter a Super Admin PIN '
+            'to run now, or send to Requests for approval). Saving changes this person only. '
             'Other people in the same role are not changed, and the role default stays in place.'
         )
         note.setWordWrap(True)
@@ -575,6 +576,11 @@ class _CapabilityDialog(QDialog):
                 choice.addItem('Direct', 'direct')
                 choice.addItem('Admin PIN', 'admin_pin')
                 choice.addItem('Request approval', 'request')
+                choice.addItem('Admin PIN or Request', 'pin_or_request')
+                choice.setItemData(
+                    3, 'Enter a Super Admin PIN to run now, or send to Requests for approval',
+                    Qt.ToolTipRole,
+                )
                 current = choice.findData(item.get('mode') or 'request')
                 if current >= 0:
                     choice.setCurrentIndex(current)

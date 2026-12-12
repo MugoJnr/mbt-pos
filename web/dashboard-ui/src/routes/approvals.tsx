@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, X, Plus, Filter } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
+import { BulkApproveBar } from "@/components/bulk-approve";
 import { Badge, Button, Card, EmptyState, Input, PageHeader, Select } from "@/components/ui-kit";
 import { POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -190,6 +191,11 @@ function ApprovalsPage() {
         }
       />
 
+      <BulkApproveBar
+        baseFilters={{ source: "approval" }}
+        filters={status === "escalated" ? { status: "escalated" } : {}}
+        filterLabel={status === "escalated" ? "Escalated" : ""}
+      />
       <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-text">
         Approving a void or stock change runs that action once. A missing or incorrect
         Super-Admin PIN does not change the sale or the stock. The server checks the PIN.

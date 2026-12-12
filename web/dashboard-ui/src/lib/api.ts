@@ -34,14 +34,30 @@ export function clearSession() {
   localStorage.removeItem(USER_KEY);
 }
 
+/** Admin PIN or Request (3.1.113): what the person chose when the server asked. */
+export type CapabilityChoice = { pin: string; pin_username: string } | { queue: true };
+export type CapabilityPromptInfo = { message: string; action?: string; error?: string };
+type ChoiceHandler = (info: CapabilityPromptInfo) => Promise<CapabilityChoice | null>;
+let choiceHandler: ChoiceHandler | null = null;
+
+/** The app mounts one prompt and registers it here. */
+export function registerCapabilityChoiceHandler(handler: ChoiceHandler | null) {
+  choiceHandler = handler;
+}
+
+export function isChoiceRequired(data: unknown): boolean {
+  return Boolean(data && typeof data === "object" && (data as { choice_required?: string }).choice_required === "pin_or_request");
+}
+
 export async function api<T = any>(
   method: string,
   path: string,
   body?: unknown,
   noAuth = false,
   timeoutMs?: number,
+  extraHeaders?: Record<string, string>,
 ): Promise<T | null> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...(extraHeaders || {}) };
   const token = getToken();
   if (!noAuth && token) headers.Authorization = `Bearer ${token}`;
   const opts: RequestInit = { method, headers };
@@ -53,6 +69,30 @@ export async function api<T = any>(
     clearSession();
     if (typeof window !== "undefined") window.location.reload();
     return null;
+  }
+  // Admin PIN or Request: nothing ran and nothing was queued. Ask, then send the
+  // same request once more with the PIN or with Send to Requests (3.1.113).
+  if (!noAuth && isChoiceRequired(data) && choiceHandler) {
+    let info: CapabilityPromptInfo = {
+      message: String((data as { error?: string }).error || "Enter a Super Admin PIN or send this to Requests."),
+      action: String((data as { action?: string }).action || ""),
+    };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const choice = await choiceHandler(info);
+      if (!choice) return data;
+      const retryHeaders: Record<string, string> = "queue" in choice
+        ? { "X-MBT-Capability-Choice": "request" }
+        : { "X-MBT-Admin-Pin": choice.pin, "X-MBT-Admin-Pin-User": choice.pin_username };
+      const again = await api<T>(method, path, body, noAuth, timeoutMs, { ...(extraHeaders || {}), ...retryHeaders });
+      const failed = again as (T & { error?: string; status?: number }) | null;
+      // A wrong PIN never becomes a request; let the person try again or send it.
+      if (failed && !("queue" in choice) && failed.error && !isChoiceRequired(failed) && /pin/i.test(String(failed.error))) {
+        info = { ...info, error: String(failed.error) };
+        continue;
+      }
+      return again;
+    }
+    return data;
   }
   return data;
 }

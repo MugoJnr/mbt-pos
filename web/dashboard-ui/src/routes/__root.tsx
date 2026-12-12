@@ -1,6 +1,7 @@
 import { Outlet, Link, createRootRouteWithContext } from "@tanstack/react-router";
 import type { QueryClient } from "@tanstack/react-query";
 import { AuthGate } from "@/lib/auth";
+import { PinOrRequestPrompt } from "@/components/pin-or-request-prompt";
 
 function NotFound() {
   return (
@@ -23,6 +24,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
   component: () => (
     <AuthGate>
       <Outlet />
+      <PinOrRequestPrompt />
     </AuthGate>
   ),
   notFoundComponent: NotFound,

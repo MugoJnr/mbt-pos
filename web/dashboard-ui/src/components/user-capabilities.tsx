@@ -3,14 +3,15 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@/components/ui-kit";
 import { GET, PUT, getUser } from "@/lib/api";
 
-type Activity = { key: string; label: string; mode: "direct" | "admin_pin" | "request"; locked_direct?: boolean; lock_reason?: string; override?: boolean };
+type Activity = { key: string; label: string; mode: "direct" | "admin_pin" | "request" | "pin_or_request"; locked_direct?: boolean; lock_reason?: string; override?: boolean };
 type Section = { tab: string; enabled: boolean; activities: Activity[] };
 type Screen = { tabs?: Section[]; accessible_tabs?: string[]; error?: string };
 
-const MODES: { id: Activity["mode"]; label: string }[] = [
-  { id: "direct", label: "Direct" },
-  { id: "admin_pin", label: "Admin PIN" },
-  { id: "request", label: "Request approval" },
+const MODES: { id: Activity["mode"]; label: string; help: string }[] = [
+  { id: "direct", label: "Direct", help: "Runs right away." },
+  { id: "admin_pin", label: "Admin PIN", help: "A Super Admin PIN is needed on the spot." },
+  { id: "request", label: "Request approval", help: "Goes to Requests for approval." },
+  { id: "pin_or_request", label: "Admin PIN or Request", help: "Enter a Super Admin PIN to run now, or send to Requests for approval" },
 ];
 
 export function UserCapabilities({ account, onClose }: { account: any; onClose: () => void }) {
@@ -54,7 +55,7 @@ export function UserCapabilities({ account, onClose }: { account: any; onClose: 
   return (
     <div className="space-y-3">
       <p className="text-sm text-text2">
-        A ticked tab is on this person's menu. Inside it, each activity is Direct, Admin PIN, or Request approval. Turning a permission on or off below changes only this person. Other people in the same role keep their own settings, and the role default is not rewritten.
+        A ticked tab is on this person's menu. Inside it, each activity is Direct, Admin PIN, Request approval, or Admin PIN or Request (enter a Super Admin PIN to run now, or send to Requests for approval). Turning a permission on or off below changes only this person. Other people in the same role keep their own settings, and the role default is not rewritten.
       </p>
       <UserPermissionOverrides account={account} />
       <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search activities" aria-label="Search activities" />
@@ -92,7 +93,7 @@ export function UserCapabilities({ account, onClose }: { account: any; onClose: 
                             key={mode.id}
                             type="button"
                             aria-pressed={item.mode === mode.id}
-                            title={mode.id === "direct" && item.lock_reason ? item.lock_reason : mode.label}
+                            title={mode.id === "direct" && item.lock_reason ? item.lock_reason : `${mode.label}: ${mode.help}`}
                             disabled={saving === item.key || (mode.id === "direct" && item.locked_direct)}
                             className={`rounded-lg border px-2 py-1 text-xs ${item.mode === mode.id ? "border-gold bg-gold/15 font-semibold text-text" : "border-border text-text2"}`}
                             onClick={() => void save({ permission_modes: { [item.key]: mode.id } }, item.key)}

@@ -1,4 +1,5 @@
-"""One activity has one method: direct, admin PIN, or request approval.
+"""One activity has one method: direct, admin PIN, request approval, or
+admin PIN or request (3.1.113: the person chooses on the spot).
 
 Tab access stays on the user. A missing tab hides the activity. A stored
 mode is shared by the till and the web dashboard. When no mode is stored,
@@ -8,7 +9,26 @@ from __future__ import annotations
 
 import json
 
-MODES = ('direct', 'admin_pin', 'request')
+MODES = ('direct', 'admin_pin', 'request', 'pin_or_request')
+
+# Plain names a screen shows for each method (3.1.113).
+MODE_LABELS = {
+    'direct': 'Direct',
+    'admin_pin': 'Admin PIN',
+    'request': 'Request approval',
+    'pin_or_request': 'Admin PIN or Request',
+}
+MODE_HELP = {
+    'direct': 'Runs right away.',
+    'admin_pin': 'A Super Admin PIN is needed on the spot.',
+    'request': 'Goes to Requests for approval.',
+    'pin_or_request': 'Enter a Super Admin PIN to run now, or send to Requests for approval.',
+}
+
+# Modes that take the standing right away: the person may still ask (3.1.113).
+ASKING_MODES = ('request', 'pin_or_request')
+
+CHOICE_MESSAGE = 'Enter a Super Admin PIN to do this now, or send it to Requests for approval.'
 
 # Real permission keys, grouped by the navigation tab that owns them.
 TAB_ACTIONS = {
@@ -104,7 +124,138 @@ def requested_actions(user: dict) -> list:
         modes = _parse_map(source.get('permission_modes'))
     else:
         modes = load_modes(source.get('id'))
-    return sorted(action for action, mode in modes.items() if mode == 'request')
+    return sorted(action for action, mode in modes.items() if mode in ASKING_MODES)
+
+
+def pin_or_request_actions(user: dict) -> list:
+    """Activities on Admin PIN or Request (3.1.113). A subset of requested_actions."""
+    source = (user or {}).get('user') or user or {}
+    role = str(source.get('role') or '').strip().lower()
+    if role in ('superadmin', 'viewer', ''):
+        return []
+    if 'permission_modes' in source:
+        modes = _parse_map(source.get('permission_modes'))
+    else:
+        modes = load_modes(source.get('id'))
+    return sorted(action for action, mode in modes.items() if mode == 'pin_or_request')
+
+
+def _choice_from_request() -> dict:
+    """PIN or queue choice sent by the web dashboard prompt as headers.
+
+    Only read inside a web request. The till sets api attributes instead.
+    """
+    try:
+        from flask import has_request_context, request
+    except Exception:
+        return {}
+    try:
+        if not has_request_context():
+            return {}
+        headers = request.headers
+        body = request.get_json(silent=True) if request.is_json else None
+    except Exception:
+        return {}
+    body = body if isinstance(body, dict) else {}
+    out = {}
+    pin = headers.get('X-MBT-Admin-Pin') or ''
+    if pin:
+        out['pin'] = pin
+        out['pin_username'] = headers.get('X-MBT-Admin-Pin-User') or ''
+    choice = str(headers.get('X-MBT-Capability-Choice') or '').strip().lower()
+    if choice == 'request' or body.get('submit_as_request') or body.get('queue_request'):
+        out['queue'] = True
+    return out
+
+
+def capability_choice(api, data: dict | None = None, pin: str = '', pin_username: str = '') -> dict:
+    """The PIN or the Send to Requests choice for a pin_or_request activity."""
+    data = data or {}
+    pin = str(pin or data.get('pin') or data.get('superadmin_pin') or '').strip()
+    pin_username = str(pin_username or data.get('pin_username') or '').strip()
+    queue = bool(data.get('submit_as_request') or data.get('queue_request'))
+    if not pin:
+        pin = str(getattr(api, '_capability_pin', '') or '').strip()
+        if pin:
+            pin_username = pin_username or str(getattr(api, '_capability_pin_username', '') or '')
+    if getattr(api, '_capability_queue', False):
+        queue = True
+    if not pin and not queue:
+        sent = _choice_from_request()
+        pin = str(sent.get('pin') or '').strip()
+        pin_username = pin_username or str(sent.get('pin_username') or '')
+        queue = bool(sent.get('queue'))
+    return {'pin': pin, 'pin_username': pin_username, 'queue': queue}
+
+
+def _choice_required(action: str) -> dict:
+    return {
+        'error': CHOICE_MESSAGE,
+        'status': 428,
+        'choice_required': 'pin_or_request',
+        'mode': 'pin_or_request',
+        'action': action,
+        'can_queue': True,
+        'can_pin_override': True,
+        'executed': False,
+    }
+
+
+def pin_cleared(api, action: str) -> bool:
+    """True after a Super Admin PIN was accepted for this activity on this client."""
+    return str(action or '') in (getattr(api, '_pin_cleared_actions', None) or set())
+
+
+def queue_chosen(api, action: str) -> bool:
+    return str(action or '') in (getattr(api, '_queue_chosen_actions', None) or set())
+
+
+def _mark(api, attr: str, action: str) -> None:
+    try:
+        current = set(getattr(api, attr, None) or set())
+        current.add(str(action or ''))
+        setattr(api, attr, current)
+    except Exception:
+        pass
+
+
+def decide_pin_or_request(api, action: str, data: dict | None = None, pin: str = '',
+                          pin_username: str = '', reason: str = '') -> dict:
+    """Admin PIN or Request: a valid PIN runs now, Send to Requests queues.
+
+    With neither, nothing runs and nothing is queued; the screen asks.
+    A wrong PIN is refused and is never turned into a request.
+    """
+    # Forget an earlier call's choice on a long-lived till client.
+    for attr in ('_pin_cleared_actions', '_queue_chosen_actions'):
+        try:
+            current = set(getattr(api, attr, None) or set())
+            current.discard(str(action or ''))
+            setattr(api, attr, current)
+        except Exception:
+            pass
+    choice = capability_choice(api, data, pin, pin_username)
+    if choice['pin']:
+        pin_error = require_pin(api, choice['pin'], choice['pin_username'], reason or action)
+        if pin_error:
+            pin_error = dict(pin_error)
+            pin_error['executed'] = False
+            pin_error['mode'] = 'pin_or_request'
+            return pin_error
+        _mark(api, '_pin_cleared_actions', action)
+        return {
+            'proceed': True,
+            'mode': 'pin_or_request',
+            'pin_used': True,
+            'authoriser': choice['pin_username'] or getattr(api, '_username', '') or '',
+        }
+    if choice['queue']:
+        _mark(api, '_queue_chosen_actions', action)
+        return {
+            'proceed': False, 'queue': True, 'mode': 'pin_or_request',
+            'can_pin_override': True, 'executed': False,
+        }
+    return _choice_required(action)
 
 
 def tab_for(action: str) -> str:
@@ -160,7 +311,7 @@ def load_modes(user_id) -> dict:
 
 
 def resolve_mode(api, action: str) -> str:
-    """direct, admin_pin, request, hidden, or legacy_deny."""
+    """direct, admin_pin, request, pin_or_request, hidden, or legacy_deny."""
     from desktop.utils.security import (
         ROLE_SUPERADMIN, client_actor, has_permission, role_actions,
     )
@@ -246,6 +397,10 @@ def open_activity(api, action: str, data: dict | None = None, *, reason: str = '
         return {'error': 'You cannot do that.', 'status': 403}
     if mode == 'request':
         return {'proceed': False, 'queue': True, 'mode': mode}
+    if mode == 'pin_or_request':
+        if getattr(api, '_capability_replay', False):
+            return {'proceed': True, 'mode': mode, 'replay': True}
+        return decide_pin_or_request(api, action, data, reason=reason or action)
     if mode == 'admin_pin':
         pin_error = require_pin(
             api, data.get('pin') or data.get('superadmin_pin'),
@@ -281,6 +436,8 @@ def saved_mode_decision(api, action: str, pin: str = '', pin_username: str = '',
         }
     if mode == 'request':
         return {'queue': True, 'mode': 'request', 'executed': False}
+    if mode == 'pin_or_request':
+        return decide_pin_or_request(api, action, None, pin, pin_username, reason or action)
     if mode == 'admin_pin':
         pin_error = require_pin(api, pin, pin_username, reason or action)
         if pin_error:
@@ -324,18 +481,18 @@ def apply_mode_change(role: str, grants, denials, modes: dict, action: str, mode
     if action not in _known_actions():
         return {'error': 'That activity is not on this till.', 'status': 400}
     if mode not in MODES:
-        return {'error': 'Choose Direct, Admin PIN, or Request approval.', 'status': 400}
+        return {'error': 'Choose Direct, Admin PIN, Request approval, or Admin PIN or Request.', 'status': 400}
     if role == 'superadmin':
         return {'error': 'Super Admin access follows that role.', 'status': 400}
     locks = direct_locks()
     if mode == 'direct' and action in locks and action not in role_actions(role):
         return {
-            'error': locks[action] or 'Direct is locked for this activity. Choose Admin PIN or Request approval.',
+            'error': locks[action] or 'Direct is locked for this activity. Choose Admin PIN, Request approval, or Admin PIN or Request.',
             'status': 400,
         }
     if role == 'viewer' and mode == 'direct' and action not in role_actions('viewer'):
         return {
-            'error': 'A viewer stays read-only. Choose Admin PIN or Request approval.',
+            'error': 'A viewer stays read-only. Choose Admin PIN, Request approval, or Admin PIN or Request.',
             'status': 400,
         }
     grants = set(grants or ())
@@ -425,6 +582,8 @@ def screen_for(user: dict) -> dict:
         'direct': sum(1 for s in sections for a in s['activities'] if a['mode'] == 'direct'),
         'admin_pin': sum(1 for s in sections for a in s['activities'] if a['mode'] == 'admin_pin'),
         'request': sum(1 for s in sections for a in s['activities'] if a['mode'] == 'request'),
+        'pin_or_request': sum(1 for s in sections for a in s['activities'] if a['mode'] == 'pin_or_request'),
+        'modes': [{'id': key, 'label': MODE_LABELS[key], 'help': MODE_HELP[key]} for key in MODES],
         'customized': bool(int((user or {}).get('capability_customized') or 0)),
     }
 
