@@ -184,6 +184,11 @@ class StateResetManager:
         if wf.get(AFTER_SALE_RESET_NOTES, '1') == '1':
             _safe_clear_text(getattr(tab, '_note', None))
         _safe_clear_text(getattr(tab, '_mpesa_ref', None))
+        try:
+            from desktop.pos.mpesa_prompt import reset_mpesa_prompt
+            reset_mpesa_prompt(tab)  # next customer never inherits this prompt
+        except Exception:
+            pass
 
         # Optional future fields (salesperson / delivery / split refs)
         for attr in (

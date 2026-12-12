@@ -11,6 +11,8 @@ import { useAuth } from "@/lib/auth";
 import { DEFAULT_PREFS, loadPrefs, savePrefs, type DashboardPrefs } from "@/lib/prefs";
 import { WHEEL_DEFAULTS } from "@/lib/wheel-steps";
 import { WheelScrollPreference } from "@/components/wheel-scroll-preference";
+import { MpesaStatusBanner } from "@/components/mpesa/status-banner";
+import type { MpesaStatus } from "@/lib/mpesa";
 
 export const Route = createFileRoute("/settings")({
   component: Settings,
@@ -38,40 +40,6 @@ const NAV = [
   ["visuals", "Category visuals"],
   ["history", "History"],
 ] as const;
-
-function darajaReadiness(url: string): string {
-  const head = url.trim()
-    ? "Gateway URL: saved. This is not a connection."
-    : "Gateway URL: configuration incomplete.";
-  return [
-    head,
-    "Checkout uses manual M-Pesa. STK Push is not implemented.",
-    "Production is disabled.",
-    "Consumer secrets and the passkey stay on the gateway, not in this browser.",
-    "A health check is not a completed payment.",
-  ].join("\n");
-}
-
-async function testDaraja(url: string) {
-  const trimmed = url.trim().replace(/\/$/, "");
-  let host = "";
-  try {
-    host = new URL(trimmed).hostname.toLowerCase();
-  } catch {
-    toast.error("Enter the lab gateway URL");
-    return;
-  }
-  if (!host || host.includes("safaricom")) {
-    toast.error("The dashboard must not call Safaricom directly");
-    return;
-  }
-  try {
-    const response = await fetch(`${trimmed}/api/v1/health`, { signal: AbortSignal.timeout(3000) });
-    toast.success(`Gateway health HTTP ${response.status}. Checkout is still manual.`);
-  } catch {
-    toast.error("Gateway unavailable");
-  }
-}
 
 function Section({
   id,
@@ -177,6 +145,11 @@ function Settings() {
   const settingsQ = useQuery({
     queryKey: ["settings"],
     queryFn: () => GET<Record<string, string>>("/settings"),
+  });
+  const mpesaStatusQ = useQuery({
+    queryKey: ["mpesa-status"],
+    queryFn: () => GET<MpesaStatus>("/mpesa/status"),
+    enabled: !["cashier", "viewer"].includes(String(user?.role || "")),
   });
   const metaQ = useQuery({
     queryKey: ["settings-meta"],
@@ -305,12 +278,10 @@ function Settings() {
         show_document_preview: form.show_document_preview || "0",
         allow_cashier_doc_override: form.allow_cashier_doc_override || "0",
         allow_reprint: "1",
-        mpesa_mode: "manual",
         mpesa_till: form.mpesa_till || "",
         mpesa_paybill: form.mpesa_paybill || "",
         mpesa_business_name: form.mpesa_business_name || "",
         daraja_gateway_url: (form.daraja_gateway_url || "").trim(),
-        daraja_environment: "sandbox",
         variance_enabled: form.variance_enabled || "0",
         variance_enable_deposits: form.variance_enable_deposits || "0",
         variance_enable_tips: form.variance_enable_tips || "0",
@@ -641,28 +612,30 @@ function Settings() {
             ) : null}
           </Section>
 
-          <Section id="mpesa" icon={<Store className="h-5 w-5" />} title="M-Pesa Payments" desc="Printed on the receipt. This does not take the payment.">
-            <Field label="Till number">
+          <Section id="mpesa" icon={<Store className="h-5 w-5" />} title="M-Pesa Payments" desc="Receipt numbers and the live M-Pesa connection">
+            <div className="sm:col-span-2" data-testid="settings-mpesa-status">
+              <MpesaStatusBanner status={mpesaStatusQ.data} loading={mpesaStatusQ.isLoading} compact />
+            </div>
+            <Field label="Till number (printed on receipts)">
               <Input value={form.mpesa_till || ""} onChange={(e) => set("mpesa_till", e.target.value)} />
             </Field>
             <Field label="Paybill (optional)">
               <Input value={form.mpesa_paybill || ""} onChange={(e) => set("mpesa_paybill", e.target.value)} />
             </Field>
-            <Field label="Business name">
+            <Field label="Business name on receipts">
               <Input value={form.mpesa_business_name || ""} onChange={(e) => set("mpesa_business_name", e.target.value)} />
             </Field>
-            <Field label="Gateway URL">
-              <Input value={form.daraja_gateway_url || ""} placeholder="http://127.0.0.1:8080"
-                onChange={(e) => set("daraja_gateway_url", e.target.value)} />
-            </Field>
-            <Field label="Environment">
-              <Input value="Sandbox (production disabled)" readOnly />
-            </Field>
-            <p className="text-sm text-text2 whitespace-pre-line sm:col-span-2">{darajaReadiness(form.daraja_gateway_url || "")}</p>
-            <p className="text-sm sm:col-span-2"><Link to="/mpesa" className="text-gold font-semibold">Open M-Pesa profiles, prompts, and incoming payments</Link></p>
-            <Button type="button" variant="secondary" onClick={() => void testDaraja(form.daraja_gateway_url || "")}>
-              Test gateway health
-            </Button>
+            <p className="text-sm text-text2 sm:col-span-2">Manual M-Pesa always works: the customer pays this Till/Paybill and the cashier types the code. To send the PIN prompt to the customer's phone, connect Safaricom Daraja in the M-Pesa setup wizard.</p>
+            <p className="text-sm sm:col-span-2"><Link to="/mpesa" className="text-gold font-semibold">Open M-Pesa Setup Wizard</Link></p>
+            <details className="sm:col-span-2 text-sm">
+              <summary className="cursor-pointer text-text2">Advanced: legacy gateway URL</summary>
+              <div className="mt-2">
+                <Field label="Legacy gateway URL (only for shops already on the separate payment gateway; leave empty)">
+                  <Input value={form.daraja_gateway_url || ""} placeholder="Leave empty"
+                    onChange={(e) => set("daraja_gateway_url", e.target.value)} />
+                </Field>
+              </div>
+            </details>
           </Section>
 
           <Section id="variance" icon={<SlidersHorizontal className="h-5 w-5" />} title="Payment Variance" desc="What a cashier may do with money paid above the sale total">

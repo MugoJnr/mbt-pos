@@ -101,10 +101,9 @@ WIRED_SETTINGS_MATRIX = {
 INTENTIONALLY_UNUSED = {
     # Hidden sync interval spin; always persist 30 — no scheduler reader yet.
     'sync_interval': 'forced default 30; sync interval UI not wired',
-    # STK Push deferred (V05); mode combo hidden and forced to manual.
-    'mpesa_mode': 'forced manual; STK/Paybill push not implemented',
-    'daraja_gateway_url': 'saved for a future gateway; checkout does not read it',
-    'daraja_environment': 'forced sandbox; production is disabled in the till',
+    # 3.1.114: mpesa_mode / daraja_environment are no longer sent by Settings; each
+    # M-Pesa profile owns its environment (backend.mpesa_service._sync_default_settings).
+    'daraja_gateway_url': 'legacy gateway only (Advanced); direct Daraja profiles do not read it',
     # Post-finalize refund checkbox hidden; always persist 0 (P11 returns).
     'variance_allow_refund_after_finalize': (
         'forced 0; post-finalize refund deferred with P11'

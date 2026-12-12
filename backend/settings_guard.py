@@ -8,6 +8,13 @@ BLOCKED_SETTING_KEYS = frozenset({
     "mpesa_passkey",
     "initiator_password",
     "security_credential",
+    "consumer_key",
+    "consumer_secret",
+    "passkey",
+    "mpesa_consumer_key",
+    "daraja_access_token",
+    "callback_token",
+    "mpesa_callback_token",
 })
 
 # Returned by the shop API only as a yes/no, never as the stored secret.

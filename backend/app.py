@@ -154,6 +154,7 @@ _LICENSE_WRITE_EXEMPT_PREFIXES = (
     '/api/public/licenses/lease',   # Portal lease issue (MBT-033); signs nothing for this host
     '/api/cloud/mbt-pos/recovery/',
     '/api/daraja/stk/callback',
+    '/api/payments/mobile/',      # Safaricom STK / C2B callbacks (token in path)
 )
 
 

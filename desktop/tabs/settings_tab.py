@@ -313,7 +313,7 @@ class SettingsTab(QWidget):
         mg, mf_body = section_card('$', 'M-Pesa Payments', 'Till / Paybill shown on receipts')
         self._section_anchors['mpesa'] = mg
         mf = make_form(); mf_w = QWidget(); mf_w.setLayout(mf)
-        # STK Push is not implemented — keep mode fixed to manual (no dead UI control).
+        # Receipt numbers for manual M-Pesa. Phone prompts are set up in the M-Pesa setup dialog.
         self.mpesa_mode = QComboBox()
         self.mpesa_mode.addItems(['Manual (Till / Paybill on receipt)'])
         self.mpesa_mode.hide()
@@ -321,31 +321,38 @@ class SettingsTab(QWidget):
         self.mpesa_paybill = Field('e.g. 400200')
         self.mpesa_business = Field('Name shown on receipt')
         mpesa_hint = QLabel(
-            'Manual M-Pesa stays available and is not checked with Safaricom. '
-            'A phone prompt is a separate step. It is not a payment until a status query '
-            'matches the amount and the receipt. Production stays locked until go-live is confirmed. '
-            'Do not type a customer PIN into this till.')
+            'Manual M-Pesa always works: the customer pays this Till/Paybill and the cashier types the code. '
+            'To send the PIN prompt to the customer\'s phone, open M-Pesa Setup & Profiles below. '
+            'A prompt is only paid once Safaricom confirms it. Do not type a customer PIN into this till.')
         mpesa_hint.setWordWrap(True)
         mpesa_hint.setStyleSheet(f"color:{C['text2']}; font-size:12px; background:transparent;")
         for lbl, w in [('Till Number', self.mpesa_till),
                        ('Paybill (optional)', self.mpesa_paybill), ('Business Name', self.mpesa_business)]:
             FormRow(lbl, w, mf)
         mf.addRow(mpesa_hint)
-        self.daraja_gateway_url = Field('http://127.0.0.1:8080')
+        from desktop.pos.mpesa_setup_dialog import MpesaStatusPanel
+        self.mpesa_status_panel = MpesaStatusPanel(self.user, self, on_open=self._open_mpesa_setup)
+        mf.addRow(self.mpesa_status_panel)
+        self.daraja_gateway_url = Field('Leave empty')
         self.daraja_env = QComboBox()
-        self.daraja_env.addItem('Sandbox (not connected to checkout)')
-        self.daraja_env.addItem('Production (disabled)')
-        self.daraja_env.model().item(1).setEnabled(False)
+        self.daraja_env.addItem('Set per profile in M-Pesa Setup')
+        self.daraja_env.hide()  # the environment lives on each M-Pesa profile now
         self.daraja_status = QLabel('')
         self.daraja_status.setWordWrap(True)
         self.daraja_status.setStyleSheet(f"color:{C['text2']}; font-size:12px; background:transparent;")
-        FormRow('Legacy gateway URL (leave empty)', self.daraja_gateway_url, mf)
-        FormRow('Environment', self.daraja_env, mf)
+        self.mpesa_advanced_toggle = QCheckBox('Show advanced (legacy payment gateway)')
+        mf.addRow(self.mpesa_advanced_toggle)
+        self.mpesa_advanced = QWidget()
+        adv = make_form(); self.mpesa_advanced.setLayout(adv)
+        FormRow('Advanced: legacy gateway URL', self.daraja_gateway_url, adv)
         test_gateway = SecondaryBtn('Test gateway health', 40)
         test_gateway.setFixedWidth(200)
         test_gateway.clicked.connect(self._test_daraja_gateway)
-        mf.addRow(QLabel(''), test_gateway)
-        mf.addRow(self.daraja_status)
+        adv.addRow(QLabel(''), test_gateway)
+        adv.addRow(self.daraja_status)
+        self.mpesa_advanced.setVisible(False)
+        self.mpesa_advanced_toggle.toggled.connect(self.mpesa_advanced.setVisible)
+        mf.addRow(self.mpesa_advanced)
         self.daraja_gateway_url.textChanged.connect(lambda _t: self._refresh_daraja_readiness())
         self._refresh_daraja_readiness()
         mf_body.addWidget(mf_w)
@@ -1046,10 +1053,14 @@ class SettingsTab(QWidget):
         self.mpesa_till.setText(cfg.get('mpesa_till', ''))
         self.mpesa_paybill.setText(cfg.get('mpesa_paybill', ''))
         self.mpesa_business.setText(cfg.get('mpesa_business_name', '') or cfg.get('shop_name', ''))
-        self.mpesa_mode.setCurrentIndex(0)  # STK not available — always manual
+        self.mpesa_mode.setCurrentIndex(0)  # receipt numbers only; prompts live on M-Pesa profiles
         if hasattr(self, 'daraja_gateway_url'):
             self.daraja_gateway_url.setText(cfg.get('daraja_gateway_url', ''))
             self._refresh_daraja_readiness()
+            if cfg.get('daraja_gateway_url', '').strip():
+                self.mpesa_advanced_toggle.setChecked(True)
+        if hasattr(self, 'mpesa_status_panel'):
+            self.mpesa_status_panel.refresh()
         self.auto_report_daily.setChecked(cfg.get('auto_report_daily', '1') == '1')
         self.auto_report_weekly.setChecked(cfg.get('auto_report_weekly', '0') == '1')
         self.auto_db_backup.setChecked(cfg.get('auto_db_backup', '1') == '1')
@@ -1801,14 +1812,21 @@ class SettingsTab(QWidget):
     def _refresh_daraja_readiness(self):
         url = self.daraja_gateway_url.text().strip() if hasattr(self, 'daraja_gateway_url') else ''
         lines = [
-            'Manual M-Pesa stays available. It is not checked with Safaricom.',
-            'Phone prompt calls Safaricom only after an admin saves a Daraja profile on this till.',
-            'Production stays locked until go-live is confirmed.',
-            'Consumer secrets and the passkey are not shown again after they are saved.',
-            'A saved URL or a health check is not a payment.',
+            'Only for shops already on the separate payment gateway. New shops: leave empty and use',
+            'M-Pesa Setup & Profiles (direct Safaricom Daraja). A health check is not a payment.',
         ]
-        head = 'Gateway URL: configuration incomplete.' if not url else 'Gateway URL: saved. Not verified.'
+        head = 'Legacy gateway: not used.' if not url else 'Legacy gateway URL: saved. Not verified.'
         self.daraja_status.setText(head + '\n' + '\n'.join(lines))
+
+    def _open_mpesa_setup(self):
+        role = (self.user.get('user') or self.user or {}).get('role', '')
+        if role not in ('admin', 'superadmin'):
+            QMessageBox.information(self, 'M-Pesa setup', 'Only an admin can set up M-Pesa.')
+            return
+        from desktop.pos.mpesa_setup_dialog import MpesaSetupDialog
+        MpesaSetupDialog(self.user, self).exec_()
+        if hasattr(self, 'mpesa_status_panel'):
+            self.mpesa_status_panel.refresh()
 
     def _test_daraja_gateway(self):
         from urllib.parse import urlparse
@@ -1868,14 +1886,13 @@ class SettingsTab(QWidget):
             'show_document_preview': '1' if self.show_document_preview.isChecked() else '0',
             'allow_cashier_doc_override': '1' if self.allow_cashier_doc_override.isChecked() else '0',
             'allow_reprint':       '1',
-            # sync_interval / STK / post-finalize refund are not wired — persist safe defaults only.
+            # sync_interval / post-finalize refund are not wired — persist safe defaults only.
+            # mpesa_mode / daraja_environment are not sent: the M-Pesa profile owns them (3.1.114).
             'sync_interval':       '30',
-            'mpesa_mode':          'manual',
             'mpesa_till':          self.mpesa_till.text().strip(),
             'mpesa_paybill':       self.mpesa_paybill.text().strip(),
             'mpesa_business_name': self.mpesa_business.text().strip(),
             'daraja_gateway_url':  self.daraja_gateway_url.text().strip(),
-            'daraja_environment':  'sandbox',
             'auto_report_daily':   '1' if self.auto_report_daily.isChecked() else '0',
             'auto_report_weekly':  '1' if self.auto_report_weekly.isChecked() else '0',
             'auto_db_backup':      '1' if self.auto_db_backup.isChecked() else '0',

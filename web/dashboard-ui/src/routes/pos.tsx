@@ -34,6 +34,7 @@ import { CopySaleDialog, type CopiedLine } from "@/components/copy-sale-dialog";
 import { SaleDocumentPanel } from "@/components/sale-document-panel";
 import { GET, POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { PENDING_STATES, checkKenyanPhone, pollDelayMs } from "@/lib/mpesa";
 import { BackdateReasonPicker, backdateWarning, normalizeBackdateReason } from "@/components/business-date-field";
 import { KES, saleDayCaption, shopTodayISO } from "@/lib/format";
 import { splitBatchName } from "@/lib/batch-name";
@@ -251,16 +252,37 @@ function POS() {
     }) || active[0];
     if (chosen?.id) setMpesaProfile(String(chosen.id));
   }, [mpesaProfilesQ.data, mpesaProfile]);
+  const mpesaTimer = useRef<number | undefined>(undefined);
+  const mpesaGen = useRef(0);
+  const [mpesaError, setMpesaError] = useState("");
+  // One place that forgets the previous customer's prompt, so the next sale never reuses it.
+  const resetMpesa = () => {
+    window.clearTimeout(mpesaTimer.current);
+    mpesaTimer.current = undefined;
+    mpesaGen.current += 1;
+    mpesaKey.current = "";
+    setMpesaPayment(null);
+    setMpesaCode("");
+    setMpesaPhone("");
+    setMpesaError("");
+  };
   useEffect(() => {
+    window.clearTimeout(mpesaTimer.current);
     const id = mpesaPayment?.id;
     const state = String(mpesaPayment?.state || "");
-    if (!id || ["verified", "failed", "cancelled", "timeout", "rejected", "recorded"].includes(state)) return;
-    const timer = window.setInterval(async () => {
+    const pending = mpesaPayment?.pending ?? PENDING_STATES.includes(state);
+    if (!id || !pending) return;
+    const gen = mpesaGen.current;
+    // Wait as long as the server asks (next_poll_after_sec), not a fixed 3 s.
+    mpesaTimer.current = window.setTimeout(async () => {
       const next = await POST<Record<string, any>>(`/mpesa/payments/${id}/poll`, {});
+      if (gen !== mpesaGen.current) return; // the sale was reset meanwhile
       if (next && !next.error) setMpesaPayment(next);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [mpesaPayment?.id, mpesaPayment?.state]);
+      else setMpesaPayment((cur) => (cur ? { ...cur, next_poll_after_sec: 5, _tick: Date.now() } : cur));
+    }, pollDelayMs(mpesaPayment));
+    return () => window.clearTimeout(mpesaTimer.current);
+  }, [mpesaPayment]);
+  useEffect(() => () => window.clearTimeout(mpesaTimer.current), []);
   const customersQ = useQuery({
     queryKey: ["customers"],
     queryFn: () => GET<Customer[]>("/customers"),
@@ -577,6 +599,7 @@ function POS() {
     setHeld(cart);
     localStorage.setItem(HELD_KEY, JSON.stringify(cart));
     setCart([]);
+    resetMpesa();
     toast.success("Sale held");
   };
 
@@ -597,6 +620,7 @@ function POS() {
   };
 
   const clearCart = () => {
+    resetMpesa();
     setCart([]);
     setDiscount(0);
     setAmount("");
@@ -1436,7 +1460,11 @@ function POS() {
                     type="button"
                     disabled={!m.enabled}
                     title={m.enabled ? m.k : "Gift cards are not available. This button does not take payment."}
-                    onClick={() => m.enabled && setPayment(m.k)}
+                    onClick={() => {
+                      if (!m.enabled) return;
+                      if (m.k !== payment) resetMpesa();
+                      setPayment(m.k);
+                    }}
                     className={cn(
                       "h-8 rounded-lg border text-[10px] font-bold inline-flex items-center justify-center gap-1 px-1 transition-ui",
                       !m.enabled && "border-dashed border-border text-muted-fg opacity-60 cursor-not-allowed",
@@ -1482,8 +1510,20 @@ function POS() {
                     <button
                       type="button"
                       className="h-8 shrink-0 px-2 rounded-lg border border-border text-[11px] font-bold"
+                      disabled={!!mpesaPayment?.pending}
                       onClick={() => {
-                      if (!mpesaKey.current) mpesaKey.current = crypto.randomUUID();
+                      const phoneCheck = checkKenyanPhone(mpesaPhone);
+                      if (!phoneCheck.ok) {
+                        setMpesaError(phoneCheck.error);
+                        toast.error(phoneCheck.error);
+                        return;
+                      }
+                      if (!mpesaProfile) {
+                        toast.error("Choose an active M-Pesa profile, or type the code manually.");
+                        return;
+                      }
+                      const retryOf = mpesaPayment?.retry_allowed ? String(mpesaPayment.id || "") : "";
+                      if (retryOf || !mpesaKey.current) mpesaKey.current = crypto.randomUUID();
                       const mpesaDue = payment === "Split"
                         ? splitLines.reduce((sum, row) => (
                           String(row.method || "").toLowerCase().replace(/[-\s]/g, "").includes("mpesa")
@@ -1491,14 +1531,19 @@ function POS() {
                             : sum
                         ), 0)
                         : Number(amount || total);
+                      setMpesaError("");
+                      const gen = mpesaGen.current;
                       void POST<Record<string, any>>("/mpesa/stk", {
-                        phone: mpesaPhone,
+                        phone: phoneCheck.msisdn,
                         amount: mpesaDue,
                         profile_id: mpesaProfile,
                         sale_reference: "",
                         idempotency_key: mpesaKey.current,
+                        ...(retryOf ? { new_attempt_of: retryOf } : {}),
                       }).then((result) => {
+                        if (gen !== mpesaGen.current) return;
                         if (!result || result.error) {
+                          setMpesaError(result?.error || "The prompt was not sent");
                           toast.error(result?.error || "The prompt was not sent");
                           return;
                         }
@@ -1507,7 +1552,7 @@ function POS() {
                       });
                     }}
                   >
-                    Send phone prompt
+                    {mpesaPayment?.retry_allowed ? "Retry prompt" : mpesaPayment?.pending ? "Waiting…" : "Send phone prompt"}
                   </button>
                   </div>
                 </div>
@@ -1518,10 +1563,14 @@ function POS() {
                   aria-label="Manual M-Pesa code"
                   className="h-8 min-h-0 text-xs"
                 />
-                <p className="text-[11px] text-text2">
-                  {mpesaPayment?.customer_message
+                <p className="text-[11px] text-text2" data-testid="pos-mpesa-message">
+                  {mpesaPayment?.state === "verified" ? "Paid ✓ " : ""}
+                  {mpesaError || mpesaPayment?.customer_message
                     || "A phone prompt is not payment. Manual codes stay unverified until they are matched."}
                 </p>
+                {mpesaPayment && !mpesaPayment.pending && mpesaPayment.state !== "verified" ? (
+                  <button type="button" className="text-[11px] text-gold underline" onClick={resetMpesa}>Clear prompt</button>
+                ) : null}
               </div>
             ) : null}
 
