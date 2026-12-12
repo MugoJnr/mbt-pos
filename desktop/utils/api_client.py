@@ -2966,6 +2966,18 @@ class APIClient:
         name = (data.get('name') or '').strip()
         if not name:
             return {'error': 'Product name is required.'}
+        raw_price = data.get('price', None)
+        if raw_price not in (None, ''):
+            # A negative price hit the database CHECK and was reported as a
+            # duplicate (3.1.112). Say what is actually wrong.
+            try:
+                price_value = float(raw_price)
+            except (TypeError, ValueError):
+                return {'error': 'Enter a valid selling price.', 'status': 400}
+            if price_value != price_value or price_value in (float('inf'), float('-inf')):
+                return {'error': 'Enter a valid selling price.', 'status': 400}
+            if price_value < 0:
+                return {'error': 'Selling price cannot be negative.', 'status': 400}
         resolved = self.resolve_product_category(data.get('category'))
         if resolved.get('error'):
             return resolved
@@ -6767,6 +6779,7 @@ class APIClient:
                     (sale_id, pid, line['product_name'], line['sku'], line['quantity'],
                      line['unit_price'], line['discount'], line['total'])
                 )
+                sale_item_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
                 # Stock enforcement — block sale if insufficient stock
                 if pid:
                     prod_row = db.execute(
@@ -6799,7 +6812,7 @@ class APIClient:
                         from desktop.utils.stock_layers import record_sale_cost
                         layer = record_sale_cost(
                             db, pid, qty_requested, sale_id=sale_id, reference=rn,
-                            layer_id=item.get('layer_id'),
+                            layer_id=item.get('layer_id'), sale_item_id=sale_item_id,
                         )
                         if item.get('layer_id'):
                             _audit(
@@ -6912,7 +6925,11 @@ class APIClient:
                 }, conn=db)
                 if debt_out.get('error') or not (debt_out.get('success') or debt_out.get('invoice_id')):
                     db.rollback()
-                    return {'error': debt_out.get('error') or 'Debt invoice was not created. The sale was not saved.'}
+                    failed = {'error': debt_out.get('error') or 'Debt invoice was not created. The sale was not saved.'}
+                    if debt_out.get('code') == 'credit_limit':
+                        for key in ('code', 'status', 'credit_limit', 'current_debt', 'new_credit'):
+                            failed[key] = debt_out.get(key)
+                    return failed
 
             db.commit()
             _audit(self._user_id, self._username or 'staff',
@@ -7389,12 +7406,19 @@ class APIClient:
             "LEFT JOIN products p ON p.id=si.product_id WHERE si.sale_id=?",
             (sale_id,)
         ).fetchall()
+        def _unreturned(row):
+            # Goods already returned went back on the shelf (or were written off)
+            # at the return. Only what the customer kept comes back (3.1.112).
+            sold = float(row['quantity'] or 0)
+            back = float(row['returned_qty'] or 0) if 'returned_qty' in row.keys() else 0.0
+            return round(sold - back, 4)
+
         preview = []
         for item in items:
             pid = item['product_id']
             if not pid:
                 continue
-            qty = float(item['quantity'] or 0)
+            qty = _unreturned(item)
             if qty <= 0:
                 continue
             name = (item['live_name'] or item['product_name'] or '') or f'#{pid}'
@@ -7425,7 +7449,7 @@ class APIClient:
             pid = item['product_id']
             if not pid:
                 continue
-            qty = float(item['quantity'] or 0)
+            qty = _unreturned(item)
             if qty <= 0:
                 continue
             prod = db.execute(
@@ -7466,7 +7490,7 @@ class APIClient:
             pid = item.get('product_id')
             if not pid:
                 continue
-            qty = float(item.get('quantity') or 0)
+            qty = round(float(item.get('quantity') or 0) - float(item.get('returned_qty') or 0), 4)
             if qty <= 0:
                 continue
             prod = db.execute(
@@ -7495,7 +7519,10 @@ class APIClient:
                  self._user_id, self._username or 'admin')
             )
             from desktop.utils.stock_layers import record_sale_cost
-            layer = record_sale_cost(db, int(pid), qty, sale_id=sale_id, reference=rn)
+            layer = record_sale_cost(
+                db, int(pid), qty, sale_id=sale_id, reference=rn,
+                sale_item_id=item.get('sale_item_id'),
+            )
             if layer.get('error'):
                 raise ValueError(layer['error'])
 
@@ -7595,8 +7622,8 @@ class APIClient:
                 movement_type='VOID_RESTORE',
                 skip_if_restored=True,
             )
-            from desktop.utils.stock_layers import restore_sale_layers
-            restore_sale_layers(db, sale_id)
+            from desktop.utils.stock_layers import restore_sale_unreturned_layers
+            restore_sale_unreturned_layers(db, sale_id)
 
             # Cancel linked debt invoices for this sale (keep payment history)
             debt_rows = db.execute(
@@ -7755,14 +7782,16 @@ class APIClient:
                 return {'error': 'Only a voided sale can be restored.', 'status': 409}
 
             items = db.execute(
-                "SELECT product_id, product_name, quantity FROM sale_items WHERE sale_id=?",
+                "SELECT product_id, product_name, quantity, COALESCE(returned_qty,0) AS returned_qty "
+                "FROM sale_items WHERE sale_id=?",
                 (int(sale_id),),
             ).fetchall()
             now = datetime.now().isoformat()
             stock_changes = []
             for item in items:
                 pid = item['product_id']
-                qty = round(float(item['quantity'] or 0), 4)
+                # The void put back only what was not returned (3.1.112).
+                qty = round(float(item['quantity'] or 0) - float(item['returned_qty'] or 0), 4)
                 if not pid or qty <= 0:
                     continue
                 prod = db.execute(
@@ -7921,33 +7950,73 @@ class APIClient:
     def _reapply_voided_layers(self, db, sale_id: int) -> None:
         try:
             uses = db.execute(
-                "SELECT id, layer_id, quantity FROM cost_layer_uses "
-                "WHERE sale_id=? AND reversed=1",
+                "SELECT id, layer_id, product_id, quantity FROM cost_layer_uses "
+                "WHERE sale_id=? AND reversed=1 ORDER BY id",
                 (int(sale_id),),
             ).fetchall()
         except Exception:
             return
+        # Never take back more than the receipt still holds after returns
+        # (3.1.112). Older data marked returned uses reversed=1 too.
+        caps = {}
+        for row in db.execute(
+            "SELECT product_id, quantity, COALESCE(returned_qty,0) FROM sale_items WHERE sale_id=?",
+            (int(sale_id),),
+        ).fetchall():
+            if row[0] is None:
+                continue
+            caps[int(row[0])] = round(
+                caps.get(int(row[0]), 0.0) + max(0.0, float(row[1] or 0) - float(row[2] or 0)), 4)
+        plan = []
         for use in uses:
+            qty = round(float(use['quantity'] or 0), 4)
+            pid = int(use['product_id']) if use['product_id'] is not None else None
+            cap = caps.get(pid, 0.0)
+            take = round(min(qty, cap), 4)
+            if take <= 0.0001:
+                continue
+            caps[pid] = round(cap - take, 4)
+            plan.append((use, take, qty))
+        for use, take, _qty in plan:
             layer = db.execute(
                 "SELECT remaining_qty FROM cost_layers WHERE id=?", (use['layer_id'],)
             ).fetchone()
-            if not layer or float(layer['remaining_qty'] or 0) + 1e-9 < float(use['quantity'] or 0):
+            if not layer or float(layer['remaining_qty'] or 0) + 1e-9 < take:
                 raise ValueError(
                     'A later stock movement used the quantity this void returned. '
                     'The receipt was not restored.'
                 )
-        for use in uses:
+        for use, take, qty in plan:
             changed = db.execute(
                 "UPDATE cost_layers SET remaining_qty=remaining_qty-? "
                 "WHERE id=? AND remaining_qty>=?",
-                (float(use['quantity'] or 0), use['layer_id'], float(use['quantity'] or 0)),
+                (take, use['layer_id'], take),
             )
             if changed.rowcount != 1:
                 raise ValueError(
                     'A later stock movement used the quantity this void returned. '
                     'The receipt was not restored.'
                 )
-            db.execute("UPDATE cost_layer_uses SET reversed=0 WHERE id=?", (use['id'],))
+            if take + 0.0001 >= qty:
+                db.execute("UPDATE cost_layer_uses SET reversed=0 WHERE id=?", (use['id'],))
+            else:
+                db.execute(
+                    "UPDATE cost_layer_uses SET quantity=quantity-? WHERE id=?",
+                    (take, use['id']),
+                )
+                db.execute(
+                    "INSERT INTO cost_layer_uses "
+                    "(layer_id, product_id, sale_id, quantity, unit_cost, reference, "
+                    "sale_item_id, reversed) "
+                    "SELECT layer_id, product_id, sale_id, ?, unit_cost, reference, "
+                    "sale_item_id, 0 FROM cost_layer_uses WHERE id=?",
+                    (take, use['id']),
+                )
+        try:
+            from desktop.utils.stock_layers import stamp_sale_costs
+            stamp_sale_costs(db, int(sale_id))
+        except Exception:
+            logger.warning('unvoid restamp failed', exc_info=True)
 
     def _reverse_void_journal(self, db, sale_id: int, reason: str) -> None:
         try:
@@ -8393,7 +8462,10 @@ class APIClient:
                          self._user_id, self._username or 'staff'),
                     )
                     from desktop.utils.stock_layers import restore_sale_product_qty
-                    restored = restore_sale_product_qty(db, sale_id, pid, qty)
+                    restored = restore_sale_product_qty(
+                        db, sale_id, pid, qty,
+                        sale_item_id=rl['sale_item_id'], reversed_value=2,
+                    )
                     if restored.get('error'):
                         db.rollback()
                         return {'error': restored['error']}
@@ -8624,6 +8696,38 @@ class APIClient:
                 db.rollback()
                 return {'error': 'Sale must have at least one line item.'}
 
+            # Goods already returned stay returned (3.1.112). Their quantity is
+            # carried to the edited lines so the stock and the refund are not
+            # counted twice, and a line cannot drop below what was returned.
+            def _line_key(row):
+                pid_k = row.get('product_id')
+                return ('p', int(pid_k)) if pid_k else ('n', (row.get('product_name') or '').strip().lower())
+            returned_left = {}
+            returned_name = {}
+            for it in old_items:
+                back = round(float(it.get('returned_qty') or 0), 4)
+                if back > 0.0001:
+                    k = _line_key(it)
+                    returned_left[k] = round(returned_left.get(k, 0.0) + back, 4)
+                    returned_name[k] = it.get('product_name') or 'An item'
+            for it in normalized:
+                k = _line_key(it)
+                give = round(min(it['quantity'], returned_left.get(k, 0.0)), 4)
+                it['returned_qty'] = give
+                if give > 0:
+                    returned_left[k] = round(returned_left[k] - give, 4)
+            for k, left_back in returned_left.items():
+                if left_back > 0.0001:
+                    db.rollback()
+                    return {
+                        'error': (
+                            f"{returned_name.get(k) or 'An item'}: {left_back:g} more were already "
+                            f"returned and refunded on this receipt. Keep at least the returned "
+                            f"quantity on the receipt."
+                        ),
+                        'status': 409,
+                    }
+
             subtotal = round(sum(i['quantity'] * i['unit_price'] for i in normalized), 2)
             item_disc = round(sum(i['discount'] for i in normalized), 2)
             header_disc = data.get('discount')
@@ -8677,9 +8781,18 @@ class APIClient:
                     movement_type='SALE_EDIT_RESTORE',
                     skip_if_restored=False,
                 )
-                from desktop.utils.stock_layers import restore_sale_layers
-                restore_sale_layers(db, sale_id)
+                from desktop.utils.stock_layers import restore_sale_unreturned_layers
+                # 3 = put back by an edit, so a later restore of a void never
+                # takes these old uses again.
+                restore_sale_unreturned_layers(db, sale_id, reversed_value=3)
             db.execute("DELETE FROM sale_items WHERE sale_id=?", (sale_id,))
+            # Uses still live belong to goods written off on a damaged return;
+            # their old line is gone, so they go back to the shared pool.
+            db.execute(
+                "UPDATE cost_layer_uses SET sale_item_id=NULL "
+                "WHERE sale_id=? AND sale_item_id IS NOT NULL",
+                (sale_id,),
+            )
             for it in normalized:
                 db.execute(
                     "INSERT INTO sale_items "
@@ -8688,6 +8801,12 @@ class APIClient:
                     (sale_id, it['product_id'], it['product_name'], it['sku'],
                      it['quantity'], it['unit_price'], it['discount'], it['total'])
                 )
+                it['sale_item_id'] = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                if it.get('returned_qty'):
+                    db.execute(
+                        "UPDATE sale_items SET returned_qty=? WHERE id=?",
+                        (it['returned_qty'], it['sale_item_id']),
+                    )
             self._deduct_sale_items_stock(
                 db, sale_id, normalized, receipt=rn,
                 movement_type='SALE_REINSTATE' if reinstate else 'SALE_EDIT',
@@ -9656,6 +9775,54 @@ class APIClient:
                 highest = max(highest, int(suffix))
         return f"{prefix}-{today}-{highest + 1:04d}"
 
+    def _credit_limit_error(self, db, cust: dict, new_credit: float):
+        """Refuse new credit past a customer's limit (3.1.112).
+
+        Only a limit above zero is enforced. 0 or empty means no limit was set,
+        so existing customers keep working exactly as before.
+        """
+        try:
+            limit = float((cust or {}).get('credit_limit') or 0)
+        except (TypeError, ValueError):
+            limit = 0.0
+        new_credit = round(float(new_credit or 0), 2)
+        if limit <= 0.009 or new_credit <= 0.009:
+            return None
+        owed_row = db.execute(
+            "SELECT COALESCE(SUM(balance),0) FROM debt_invoices "
+            "WHERE customer_id=? AND status NOT IN ('paid','cancelled')",
+            (int(cust['id']),),
+        ).fetchone()
+        owed = round(float((owed_row[0] if owed_row else 0) or 0), 2)
+        if owed + new_credit <= limit + 0.009:
+            return None
+        currency = 'KES'
+        try:
+            row = db.execute(
+                "SELECT value FROM system_settings WHERE key IN ('currency_symbol','currency') "
+                "AND COALESCE(value,'')!='' LIMIT 1"
+            ).fetchone()
+            if row and row[0]:
+                currency = str(row[0]).strip() or currency
+        except Exception:
+            pass
+        room = round(max(0.0, limit - owed), 2)
+        name = (cust.get('name') or 'This customer').strip()
+        return {
+            'error': (
+                f"Credit limit reached for {name}. They already owe {currency} {owed:,.2f}, "
+                f"this sale adds {currency} {new_credit:,.2f} on credit, and their limit is "
+                f"{currency} {limit:,.2f} (room left {currency} {room:,.2f}). "
+                f"Take more payment now or raise the limit on the customer. "
+                f"The sale was not recorded."
+            ),
+            'code': 'credit_limit',
+            'status': 409,
+            'credit_limit': round(limit, 2),
+            'current_debt': owed,
+            'new_credit': new_credit,
+        }
+
     def create_debt_invoice(self, data: dict, conn=None) -> dict:
         """
         Create a debt invoice linked to a completed sale.
@@ -9727,6 +9894,9 @@ class APIClient:
 
             if balance < 0:
                 return {'error': 'Amount paid exceeds total — no debt to record.'}
+            limit_error = self._credit_limit_error(db, cust, balance)
+            if limit_error:
+                return limit_error
             if balance == 0 and paid > 0:
                 # Fully paid at sale — still record as paid invoice for history
                 pass

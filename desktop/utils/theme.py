@@ -845,7 +845,7 @@ QMessageBox QPushButton {{
 QMessageBox QPushButton:hover {{ border-color: {p['gold']}; color: {p['gold']}; }}
 QMessageBox QPushButton:default {{
     background: {p['gold']}; color: {gold_fg}; border: none;
-}}; }}
+}}
 
 QDialogButtonBox QPushButton {{
     background: {p['card2']}; color: {p['text']};

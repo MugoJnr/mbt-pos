@@ -2326,6 +2326,7 @@ def create_sale():
                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                        (sale_id, pid, line['product_name'], line['sku'],
                         line['quantity'], line['unit_price'], line['discount'], line['total']))
+            sale_item_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
 
             if pid:
                 prod_row = db.execute(
@@ -2360,7 +2361,7 @@ def create_sale():
                     from desktop.utils.stock_layers import record_sale_cost
                     layer = record_sale_cost(
                         db, pid, qty_requested, sale_id=sale_id, reference=receipt_number,
-                        layer_id=item.get('layer_id'),
+                        layer_id=item.get('layer_id'), sale_item_id=sale_item_id,
                     )
                     if item.get('layer_id'):
                         from desktop.utils.api_client import _audit
@@ -2410,9 +2411,14 @@ def create_sale():
             }, conn=db)
             if debt.get('error') or not (debt.get('success') or debt.get('invoice_id')):
                 db.rollback()
-                return jsonify({
+                body = {
                     'error': debt.get('error') or 'Debt invoice was not created. The sale was not saved.',
-                }), 400
+                }
+                if debt.get('code') == 'credit_limit':
+                    for key in ('code', 'credit_limit', 'current_debt', 'new_credit'):
+                        body[key] = debt.get(key)
+                    return jsonify(body), 409
+                return jsonify(body), 400
         try:
             from desktop.utils.accounting_hooks import post_sale_journal
             post_sale_journal(
