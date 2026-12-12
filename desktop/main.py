@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-12-v3.1.112"
-APP_VERSION   = "3.1.112"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-12-v3.1.113"
+APP_VERSION   = "3.1.113"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -3535,6 +3535,12 @@ def _show_login(api: APIClient = None):
     icon = _load_icon()
     if api is None:
         api = APIClient(BACKEND_URL)
+    try:
+        # Admin PIN or Request (3.1.113): ask on the till, then run once more.
+        from desktop.dialogs.pin_or_request_dialog import till_choice_prompt
+        api._choice_prompt = till_choice_prompt
+    except Exception:
+        pass
 
     dlg = LoginDialog(api, icon)
     # Centre it

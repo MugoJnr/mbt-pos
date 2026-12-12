@@ -156,6 +156,19 @@ class RequestsCentreDialog(QDialog):
         tools.addWidget(new_btn)
         root.addLayout(tools)
 
+        # Bulk approve (3.1.113): every request still goes through its own approval.
+        bulk = QHBoxLayout()
+        self.approve_all_btn = QPushButton("Approve all pending (0)")
+        self.approve_filtered_btn = QPushButton("Approve filtered (0)")
+        self.approve_all_btn.clicked.connect(lambda: self._bulk_approve("all"))
+        self.approve_filtered_btn.clicked.connect(lambda: self._bulk_approve("filtered"))
+        self.approve_all_btn.setVisible(False)
+        self.approve_filtered_btn.setVisible(False)
+        bulk.addWidget(self.approve_all_btn)
+        bulk.addWidget(self.approve_filtered_btn)
+        bulk.addStretch(1)
+        root.addLayout(bulk)
+
         body = QHBoxLayout()
         self.table = QTableWidget(0, 7)
         from desktop.utils.widgets import install_batched_headers
@@ -224,6 +237,10 @@ class RequestsCentreDialog(QDialog):
                 self.receipt.setPlainText(result["error"])
             return
         self.freshness.setText("Updated just now.")
+        try:
+            self._paint_bulk()
+        except Exception:
+            pass
         open_key = None
         if self._current_item:
             open_key = (self._current_item.get("source"), self._current_item.get("source_id"), self._current_item.get("status_label"))
@@ -265,6 +282,90 @@ class RequestsCentreDialog(QDialog):
 
     def _role(self):
         return str(self.user.get("role") or "").lower()
+
+    # ── Bulk approve (3.1.113) ────────────────────────────────────────────
+    def _bulk_filters(self):
+        return {
+            "type": self.kind.currentData() or "",
+            "q": self.search.text().strip(),
+        }
+
+    def _bulk_previews(self):
+        if self._role() not in ("manager", "admin", "superadmin"):
+            return None, None
+        preview = getattr(self.api, "preview_bulk_approve", None)
+        if not callable(preview):
+            return None, None
+        everything = preview({}) or {}
+        filters = self._bulk_filters()
+        narrowed = any(str(value or "").strip() for value in filters.values())
+        filtered = preview({"filters": filters}) if narrowed else None
+        return everything, filtered
+
+    def _paint_bulk(self):
+        everything, filtered = self._bulk_previews()
+        if everything is None or everything.get("error"):
+            self.approve_all_btn.setVisible(False)
+            self.approve_filtered_btn.setVisible(False)
+            return
+        total = int(everything.get("total") or 0)
+        self.approve_all_btn.setText(f"Approve all pending ({total})")
+        self.approve_all_btn.setVisible(True)
+        self.approve_all_btn.setEnabled(total > 0)
+        count = int((filtered or {}).get("total") or 0)
+        show = filtered is not None and not filtered.get("error") and 0 < count < total
+        self.approve_filtered_btn.setText(f"Approve filtered ({count})")
+        self.approve_filtered_btn.setVisible(show)
+        self.approve_filtered_btn.setEnabled(show)
+
+    @staticmethod
+    def bulk_confirm_text(preview: dict, scope: str) -> str:
+        total = int((preview or {}).get("total") or 0)
+        head = f"Approve all pending ({total})?" if scope == "all" else f"Approve filtered ({total})?"
+        parts = [f"{row['count']} {row['label']}" for row in (preview or {}).get("by_type") or []]
+        lines = [head, "", ", ".join(parts) or "Nothing to approve."]
+        risky = (preview or {}).get("high_risk") or []
+        if risky:
+            lines += ["", "HIGH RISK: this batch includes " + ", ".join(risky)
+                      + ". Each one posts or reverses money, stock, or sales once approved."]
+        lines += ["", "Each request is approved on its own with the same checks as the single "
+                  "Approve button. One failure does not undo the others."]
+        return "\n".join(lines)
+
+    @staticmethod
+    def bulk_result_text(result: dict) -> str:
+        if not result or result.get("error"):
+            return (result or {}).get("error") or "Nothing was approved."
+        lines = [f"Approved {result.get('approved_count') or 0} of {result.get('total') or 0}."]
+        for item in result.get("failed") or []:
+            lines.append(f"• {item.get('label')}: {item.get('error')}")
+        return "\n".join(lines)
+
+    def _bulk_approve(self, scope):
+        everything, filtered = self._bulk_previews()
+        preview = everything if scope == "all" else filtered
+        if not preview or preview.get("error") or not int(preview.get("total") or 0):
+            QMessageBox.information(self, "Bulk approve", "Nothing is waiting for your approval in this list.")
+            self._paint_bulk()
+            return
+        if QMessageBox.question(self, "Bulk approve", self.bulk_confirm_text(preview, scope)) != QMessageBox.Yes:
+            return
+        pin = ""
+        pin_types = {"void", "stock_adjust", "stock_adjustment", "supplier_void"}
+        if self._role() != "superadmin" and any(
+            item.get("type") in pin_types or item.get("source") == "stock" for item in preview.get("items") or []
+        ):
+            pin = self._ask_pin() or ""
+        body = {"items": [{"source": item["source"], "id": item["id"]} for item in preview.get("items") or []]}
+        if pin:
+            body["pin"] = pin
+        result = self.api.bulk_approve_requests(body) or {}
+        self._current_item = None
+        self._current_detail = None
+        self._reload()
+        self._paint_decisions()
+        box = QMessageBox.warning if (result.get("error") or result.get("failed_count")) else QMessageBox.information
+        box(self, "Bulk approve", self.bulk_result_text(result))
 
     def _user_id(self):
         try:

@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader, Select } from "@/components/ui-kit";
 import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
+import { BulkApproveBar } from "@/components/bulk-approve";
 import { GET, POST, getUser } from "@/lib/api";
 import { loadQueue, queueStatusLine, requestQueueQuery, useQueueNotice } from "@/lib/queue-sync";
 import { KES } from "@/lib/format";
@@ -260,6 +261,7 @@ function RequestsCentrePage() {
       await qc.invalidateQueries({ queryKey: ["sale-detail"] });
       await qc.invalidateQueries({ queryKey: ["consumption-detail"] });
       await qc.invalidateQueries({ queryKey: ["products"] });
+      await qc.invalidateQueries({ queryKey: ["pending-requests"] });
     } finally {
       setBusy(false);
     }
@@ -310,6 +312,10 @@ function RequestsCentrePage() {
             ) : null}
           </div>
         }
+      />
+      <BulkApproveBar
+        filters={{ type, q: q.trim() }}
+        filterLabel={[TYPES.find(([value]) => value === type)?.[1], q.trim() ? `"${q.trim()}"` : ""].filter((part) => part && part !== "All types").join(" · ")}
       />
       <div className="mb-4 grid gap-3 sm:grid-cols-4">
         <Card><div className="p-3 text-sm">All <span className="font-semibold">{listQ.isSuccess ? counts.all ?? 0 : "—"}</span></div></Card>

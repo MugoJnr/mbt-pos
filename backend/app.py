@@ -1160,7 +1160,7 @@ def login():
     perms = json.loads(user['tab_permissions'] or '[]')
     from desktop.utils.security import discount_limit_pct, effective_actions
     from backend.product_requests import product_edit_level
-    from desktop.utils.capability_modes import requested_actions
+    from desktop.utils.capability_modes import pin_or_request_actions, requested_actions
     from desktop.utils.user_identity import public_name
     shown = public_name(dict(user))
     return jsonify({
@@ -1178,6 +1178,7 @@ def login():
             'effective_permissions': sorted(effective_actions(dict(user))),
             'product_edit': product_edit_level(dict(user)),
             'request_modes': requested_actions(dict(user)),
+            'pin_or_request_modes': pin_or_request_actions(dict(user)),
             'discount_max_pct': discount_limit_pct(dict(user)),
         }
     })
@@ -1206,7 +1207,7 @@ def me():
             perms = []
     from desktop.utils.security import discount_limit_pct, effective_actions
     from backend.product_requests import product_edit_level
-    from desktop.utils.capability_modes import requested_actions
+    from desktop.utils.capability_modes import pin_or_request_actions, requested_actions
     return jsonify({
         'id': user.get('id'),
         'username': user.get('username'),
@@ -1220,6 +1221,7 @@ def me():
         'effective_permissions': sorted(effective_actions(user)),
         'product_edit': product_edit_level(user),
         'request_modes': requested_actions(user),
+        'pin_or_request_modes': pin_or_request_actions(user),
         'discount_max_pct': discount_limit_pct(user),
         'is_active': user.get('is_active', 1),
         'tab_permissions': perms,
@@ -3339,6 +3341,33 @@ def list_requests_centre_http():
         'status': request.args.get('status') or '',
         'q': request.args.get('q') or '',
     }))
+
+
+def _bulk_api():
+    api = _dated_api()
+    user = g.current_user or {}
+    api._username = user.get('username') or user.get('full_name') or ''
+    return api
+
+
+@app.route('/api/requests-centre/bulk-preview', methods=['POST'])
+@token_required
+def bulk_preview_requests_http():
+    """Counts by type and high-risk warnings before a bulk approve. Changes nothing (3.1.113)."""
+    result = _bulk_api().preview_bulk_approve(request.json or {})
+    if result.get('error'):
+        return jsonify(result), int(result.get('status') or 400)
+    return jsonify(result)
+
+
+@app.route('/api/requests-centre/bulk-approve', methods=['POST'])
+@token_required
+def bulk_approve_requests_http():
+    """Approve every chosen pending request through its own single-approval path (3.1.113)."""
+    result = _bulk_api().bulk_approve_requests(request.json or {})
+    if result.get('error'):
+        return jsonify(result), int(result.get('status') or 400)
+    return jsonify(result)
 
 
 @app.route('/api/requests-centre/<source>/<int:source_id>', methods=['GET'])

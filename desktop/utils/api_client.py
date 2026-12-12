@@ -3210,6 +3210,11 @@ class APIClient:
             return {'error': 'You cannot change this product.', 'status': 403}
         opened = open_activity(self, 'inventory.edit_info', data, reason='Edit product')
         price_only = False
+        if opened.get('choice_required') and not getattr(self, '_approved_product_write', False):
+            # Admin PIN or Request (3.1.113): decide after looking at the change.
+            # A selling-price-only change with the price right saves at once; any
+            # other change asks for the PIN or Send to Requests in hold_update.
+            opened = {'proceed': False, 'mode': 'pin_or_request', 'deferred_choice': True}
         if opened.get('error'):
             if (opened.get('error') == 'You cannot do that.'
                     and has_permission(client_actor(self), 'inventory.direct_price')):
@@ -3370,6 +3375,28 @@ class APIClient:
         from desktop.utils.capability_modes import resolve_mode, require_pin
         from desktop.utils.security import client_actor, has_permission
         mode = resolve_mode(self, 'inventory.adjust_stock')
+        if mode == 'pin_or_request':
+            from desktop.utils.capability_modes import decide_pin_or_request
+            choice = decide_pin_or_request(
+                self, 'inventory.adjust_stock', None, pin or '', pin_username or '', 'Adjust stock',
+            )
+            if choice.get('error'):
+                return choice
+            if choice.get('queue'):
+                target = new_qty
+                if isinstance(new_qty, str):
+                    target = self._stock_target_for_request(pid, new_qty, reason)
+                    if isinstance(target, dict):
+                        return target
+                    asked_reason = '' if fourth is None else fourth
+                else:
+                    asked_reason = reason
+                asked = self.request_stock_adjustment(
+                    int(pid), target, str(asked_reason or 'Stock adjustment'),
+                )
+                asked['pending_approval'] = True
+                asked['executed'] = False
+                return asked
         if mode == 'request' and not isinstance(new_qty, str):
             asked = self.request_stock_adjustment(int(pid), new_qty, str(reason or 'Stock adjustment'))
             asked['pending_approval'] = True
@@ -3379,6 +3406,8 @@ class APIClient:
             pin_error = require_pin(self, pin, pin_username, 'Adjust stock')
             if pin_error:
                 return pin_error
+        elif mode == 'pin_or_request':
+            pass  # the Super Admin PIN was accepted above (3.1.113)
         elif mode != 'direct' and not has_permission(client_actor(self), 'inventory.adjust_stock'):
             return {
                 'error': 'Only Super-Admin can adjust stock quantities.',
@@ -3402,6 +3431,31 @@ class APIClient:
             business_date=business_date, offline=offline,
             backdate_reason=backdate_reason,
         )
+
+    def _stock_target_for_request(self, pid, direction, quantity):
+        """The new quantity a direction-form change asks for (3.1.113 Send to Requests)."""
+        try:
+            amount = round(float(quantity), 4)
+        except (TypeError, ValueError):
+            return {'error': 'Enter a valid quantity.', 'status': 400}
+        if amount < 0:
+            return {'error': 'Enter a valid quantity.', 'status': 400}
+        db = _db()
+        try:
+            row = db.execute("SELECT stock FROM products WHERE id=?", (int(pid),)).fetchone()
+        finally:
+            db.close()
+        if not row:
+            return {'error': 'Product not found.', 'status': 404}
+        current = float(row['stock'] or 0)
+        way = str(direction or '').strip().lower()
+        if way == 'add':
+            return round(current + amount, 4)
+        if way == 'remove':
+            return round(current - amount, 4)
+        if way == 'set':
+            return amount
+        return {'error': 'Choose add, remove, or set.', 'status': 400}
 
     def _apply_stock_adjustment(self, pid, direction, quantity, absolute, reason, *,
                                 pin, pin_username='', expected_stock, idempotency_key='',
@@ -5610,6 +5664,17 @@ class APIClient:
     def disapprove_backdate_request(self, request_id: int, reason: str, version=None) -> dict:
         from backend.backdate_requests import disapprove_request
         return self._backdate(disapprove_request, int(request_id), {'reason': reason, 'version': version})
+
+    def bulk_approve_requests(self, data: dict | None = None) -> dict:
+        """Approve all pending or the filtered/chosen requests, each on its own (3.1.113)."""
+        from backend.bulk_approve import bulk_approve
+        from desktop.utils.security import client_actor
+        return bulk_approve(self, client_actor(self), data or {})
+
+    def preview_bulk_approve(self, data: dict | None = None) -> dict:
+        from backend.bulk_approve import preview
+        from desktop.utils.security import client_actor
+        return preview(self, client_actor(self), data or {})
 
     def list_requests_centre(self, filters=None) -> dict:
         from backend.requests_centre import list_centre
@@ -9608,7 +9673,7 @@ class APIClient:
             )
         # MBT-003 role check still applies unless an admin PIN or an approved
         # request already authorised this exact action.
-        if not (decision.get('mode') == 'admin_pin' or decision.get('replay')):
+        if not (decision.get('mode') in ('admin_pin', 'pin_or_request') or decision.get('replay')):
             denied = self._customer_write_denied(data, creating=True)
             if denied:
                 return denied
@@ -13640,3 +13705,69 @@ for _shop_write_name in _SHOP_LICENCE_WRITES:
         raise AttributeError(f'APIClient is missing protected write {_shop_write_name}')
     setattr(APIClient, _shop_write_name, _requires_shop_licence(_shop_write))
 del _shop_write_name, _shop_write
+
+
+# ── Admin PIN or Request (3.1.113) ──────────────────────────────────────────
+# A pin_or_request activity answers {'choice_required': 'pin_or_request'} when
+# neither a PIN nor Send to Requests was given. On the till, a prompt can be set
+# on the client (api._choice_prompt); the same call then runs once more with the
+# PIN or with Send to Requests. The web server never sets a prompt.
+_CHOICE_PROMPT_METHODS = (
+    'accounting_create_expense', 'adjust_stock', 'create_customer', 'create_product',
+    'create_sale', 'delete_product', 'receive_delivery', 'record_debt_payment',
+    'return_sale', 'update_product', 'update_settings', 'void_consumption', 'void_sale',
+)
+
+
+def _with_choice_prompt(method):
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        depth = getattr(self, '_choice_depth', 0)
+        self._choice_depth = depth + 1
+        try:
+            result = method(self, *args, **kwargs)
+            prompt = getattr(self, '_choice_prompt', None)
+            if (depth or not callable(prompt) or not isinstance(result, dict)
+                    or result.get('choice_required') != 'pin_or_request'):
+                return result
+            info = dict(result)
+            for _attempt in range(3):
+                try:
+                    choice = prompt(info)
+                except Exception:
+                    logger.exception('Admin PIN or Request prompt failed')
+                    return result
+                if not choice:
+                    return result
+                try:
+                    if choice.get('queue'):
+                        self._capability_queue = True
+                    else:
+                        self._capability_pin = str(choice.get('pin') or '')
+                        self._capability_pin_username = str(choice.get('pin_username') or '')
+                    again = method(self, *args, **kwargs)
+                finally:
+                    self._capability_queue = False
+                    self._capability_pin = ''
+                    self._capability_pin_username = ''
+                if (isinstance(again, dict) and not choice.get('queue') and again.get('error')
+                        and again.get('choice_required') != 'pin_or_request'
+                        and 'pin' in str(again.get('error')).lower()):
+                    info = dict(result)
+                    info['pin_error'] = str(again.get('error'))
+                    continue
+                return again
+            return result
+        finally:
+            self._choice_depth = depth
+
+    wrapper._choice_prompt_wrapped = True
+    return wrapper
+
+
+for _choice_name in _CHOICE_PROMPT_METHODS:
+    _choice_method = getattr(APIClient, _choice_name, None)
+    if callable(_choice_method) and not getattr(_choice_method, '_choice_prompt_wrapped', False):
+        setattr(APIClient, _choice_name, _with_choice_prompt(_choice_method))

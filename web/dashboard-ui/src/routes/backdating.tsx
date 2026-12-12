@@ -104,6 +104,7 @@ function BackdatingPage() {
   const [draftReason, setDraftReason] = useState("");
   const [draftSales, setDraftSales] = useState<Sale[]>([]);
   const [correcting, setCorrecting] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   const listQ = useQuery({
     queryKey: ["backdate", status, query, dateMode, day],
@@ -235,10 +236,10 @@ function BackdatingPage() {
           </div>
           {canReview ? (
             <div className="flex flex-wrap gap-2 px-3 pb-3">
-              <Button size="sm" disabled={!pending || run.isPending} onClick={() => bulk("all")}>
-                Approve all pending ({pending}, {pendingTotal})
+              <Button size="sm" disabled={!pending || run.isPending || bulkBusy} onClick={() => void bulk("all")}>
+                {bulkBusy ? "Approving…" : `Approve all pending (${pending}, ${pendingTotal})`}
               </Button>
-              <Button size="sm" variant="secondary" disabled={!dayGroup?.eligible_count || run.isPending} onClick={() => bulk("day")}>
+              <Button size="sm" variant="secondary" disabled={!dayGroup?.eligible_count || run.isPending || bulkBusy} onClick={() => void bulk("day")}>
                 Approve all for {selectedDay || "selected day"}
               </Button>
             </div>
@@ -473,19 +474,41 @@ function BackdatingPage() {
     const count = scope === "all" ? pending : (dayGroup?.eligible_count || 0);
     const total = scope === "all" ? pendingTotal : (dayGroup?.eligible_total || 0);
     const when = scope === "day" ? ` for ${selectedDay}` : "";
-    if (!count) return;
-    if (!window.confirm(`Approve ${count} pending request(s)${when} totalling ${total}? Each request posts on its own. A failure does not undo the ones that already posted.`)) return;
-    const result = await POST<{ error?: string; approved?: number; failed?: number; skipped?: number; approved_total?: number }>(
-      "/backdate-requests/bulk-approve",
-      { scope, business_date: scope === "day" ? selectedDay : "" },
-    );
-    if (!result || result.error) {
-      setMessage(result?.error || "Nothing was approved.");
-      await refresh();
-      return;
+    if (!count || bulkBusy) return;
+    if (!window.confirm(`High risk: approving posts ${count} backdated sale request(s)${when} totalling ${total} into sales, stock, and debt. Each request posts on its own. A failure does not undo the ones that already posted. Continue?`)) return;
+    setBulkBusy(true);
+    try {
+      const result = await POST<{
+        error?: string; approved?: number; failed?: number; skipped?: number; approved_total?: number;
+        results?: { id: number; reference?: string; outcome: string; reason?: string }[];
+      }>(
+        "/backdate-requests/bulk-approve",
+        { scope, business_date: scope === "day" ? selectedDay : "" },
+      );
+      if (!result || result.error) {
+        setMessage(result?.error || "Nothing was approved.");
+        return;
+      }
+      const approved = result.approved || 0;
+      const failedRows = (result.results || []).filter((row) => row.outcome === "failed");
+      const tried = approved + (result.failed || 0) + (result.skipped || 0);
+      const reasons = failedRows.map((row) => `${row.reference || row.id}: ${row.reason || "not approved"}`).join(" · ");
+      setMessage(
+        `Approved ${approved} of ${tried}. Failed ${result.failed || 0}. Skipped ${result.skipped || 0}. Posted ${result.approved_total || 0}.`
+        + (reasons ? ` Not approved: ${reasons}` : ""),
+      );
+      setSelected(null);
+    } finally {
+      setBulkBusy(false);
+      // Reload the list, the open request, and the pending badges right away (3.1.113),
+      // even when some requests failed.
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["backdate"], refetchType: "all" }),
+        qc.invalidateQueries({ queryKey: ["requests-centre"], refetchType: "all" }),
+        qc.invalidateQueries({ queryKey: ["pending-requests"], refetchType: "all" }),
+      ]);
+      await listQ.refetch();
     }
-    setMessage(`Approved ${result.approved || 0}. Failed ${result.failed || 0}. Skipped ${result.skipped || 0}. Posted ${result.approved_total || 0}.`);
-    await refresh();
   }
   function disapprove() {
     if (!detail) return;

@@ -64,7 +64,9 @@ def product_edit_level(user: dict) -> str:
         modes = _parse_map(source.get("permission_modes"))
     else:
         modes = load_modes(source.get("id"))
-    if modes.get("inventory.edit_info") == "request":
+    if modes.get("inventory.edit_info") in ("request", "pin_or_request"):
+        # Admin PIN or Request (3.1.113) reaches the same screen: the price
+        # saves at once, other changes ask for a PIN or go to Requests.
         return "request"
     if "inventory.direct_price" in actions:
         return "price"
@@ -219,11 +221,15 @@ def _save_request(db, api, kind: str, title: str, details: str, amount, meta: di
 
 def hold_create(api, product: dict, db=None):
     """Queue a new product. None means the caller publishes it now."""
-    from desktop.utils.capability_modes import resolve_mode
+    from desktop.utils.capability_modes import pin_cleared, resolve_mode
     actor = _actor(api)
     mode = resolve_mode(api, "inventory.create")
     if mode in ("direct", "admin_pin"):
         return None
+    if mode == "pin_or_request":
+        if pin_cleared(api, "inventory.create"):
+            return None  # a Super Admin PIN was accepted for this add (3.1.113)
+        mode = "request"
     if mode != "request" and publishes_now(actor):
         return None
     if mode != "request" and _role(actor) != "manager":
@@ -270,11 +276,25 @@ def hold_update(api, db, old, data: dict):
     A direct-price grant writes only products.price. Every other change,
     including unit and decimal precision, stays pending.
     """
-    from desktop.utils.capability_modes import resolve_mode
+    from desktop.utils.capability_modes import (
+        _choice_required, pin_cleared, queue_chosen, resolve_mode,
+    )
     actor = _actor(api)
     mode = resolve_mode(api, "inventory.edit_info")
     if mode in ("direct", "admin_pin"):
         return None
+    if mode == "pin_or_request":
+        if pin_cleared(api, "inventory.edit_info"):
+            return None  # a Super Admin PIN was accepted for this edit (3.1.113)
+        if not queue_chosen(api, "inventory.edit_info"):
+            # No choice yet. A price-only change with the price right saves now;
+            # anything else asks before a single field is written.
+            pending = _changed(old, data)
+            if "price" in pending and _direct_price(api):
+                pending.pop("price")
+            if pending:
+                return _choice_required("inventory.edit_info")
+        mode = "request"
     if mode != "request" and publishes_now(actor):
         return None
     if mode != "request" and _role(actor) != "manager":

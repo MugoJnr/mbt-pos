@@ -346,6 +346,47 @@ def list_centre(db, actor: dict, filters: dict | None = None) -> dict:
     return {"requests": queued[:limit], "counts": counts, "total": len(queued)}
 
 
+def actionable_pending(db, actor: dict, filters: dict | None = None) -> list[dict]:
+    """Every pending request this person may decide now, with the list filters.
+
+    No row limit (3.1.113 bulk approve). Own requests and request types this
+    role cannot review are left out, the same as "Awaiting my action".
+    """
+    filters = dict(filters or {})
+    only_source = str(filters.pop("source", "") or "").strip()
+    only_status = str(filters.pop("status", "") or "").strip().lower()
+    if _role(actor) not in _REVIEW_ROLES:
+        return []
+    tables = _tables(db)
+    items: list[dict] = []
+    if "backdate_requests" in tables:
+        items.extend(_backdates(db, actor))
+    if "cc_approvals" in tables:
+        items.extend(_approvals(db, actor))
+    if "stock_adjustment_requests" in tables:
+        items.extend(_stock(db, actor))
+    if "supplier_delivery_requests" in tables:
+        items.extend(_deliveries(db, actor))
+    if "dated_action_requests" in tables:
+        items.extend(_dated(db, actor))
+    wanted = {**filters, "queue": "action", "status": ""}
+    out = []
+    for item in items:
+        if item["status"] not in _AWAITING:
+            continue
+        if only_source and item["source"] != only_source:
+            continue
+        if only_status and item["status"] != only_status:
+            continue
+        if item["source"] == "stock" and _role(actor) != "superadmin":
+            continue
+        if not _matches(item, wanted, actor):
+            continue
+        out.append(item)
+    out.sort(key=lambda item: (str(item.get("submitted_at") or ""), str(item.get("source")), int(item.get("source_id") or 0)))
+    return out
+
+
 def get_centre_item(db, actor: dict, source: str, source_id: int) -> dict:
     if _role(actor) not in _STAFF_ROLES:
         return {"error": "You cannot view requests."}
