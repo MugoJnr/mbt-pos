@@ -483,16 +483,35 @@ function POS() {
       return;
     }
     const next = parsed.quantity <= 0 ? 0 : parsed.quantity;
-    const others = cart
+    // Every other line of this product counts toward the stock check, but a
+    // chosen-batch line and the normal FIFO line stay separate lines (3.1.112).
+    const allOthers = cart
       .filter((l) => lineKey(l) !== key && l.product_id === productId)
       .reduce((sum, l) => sum + l.quantity, 0);
-    if (stock != null && others + next > Number(stock) + 0.0001) {
+    if (stock != null && allOthers + next > Number(stock) + 0.0001) {
       toast.error(`Only ${stock} in stock`);
       return;
     }
+    if (line?.fifo_override) {
+      if (next <= 0) {
+        setCart((c) => c.filter((l) => lineKey(l) !== key));
+        return;
+      }
+      setCart((c) =>
+        c.map((l) => {
+          if (lineKey(l) !== key) return l;
+          const discountAmt = Math.max(0, Math.min(l.discount || 0, l.unit_price * next));
+          return { ...l, quantity: next, discount: discountAmt, total: lineTotal(l.unit_price, next, discountAmt) };
+        }),
+      );
+      return;
+    }
+    const others = cart
+      .filter((l) => lineKey(l) !== key && l.product_id === productId && !l.fifo_override)
+      .reduce((sum, l) => sum + l.quantity, 0);
     const total = others + next;
     if (total <= 0) {
-      setCart((c) => c.filter((l) => l.product_id !== productId));
+      setCart((c) => c.filter((l) => l.product_id !== productId || l.fifo_override));
       return;
     }
     const baseName = (line?.product_name || "Product").split(" · B")[0];

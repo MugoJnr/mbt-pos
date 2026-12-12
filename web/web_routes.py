@@ -7194,6 +7194,51 @@ def _report_filters_from_request():
     }
 
 
+# Saved payment names differ by screen: the web till saves "Credit Sale",
+# "Bank Transfer" and "Part Payment", the Main Till saves "Credit", and refunds
+# save lowercase "cash". Reports group them without changing old rows (3.1.112).
+_PAYMENT_GROUPS = (
+    ('Cash', ('cash',)),
+    ('Credit', ('credit', 'credit sale', 'credit account', 'on account')),
+    ('Bank', ('bank', 'bank transfer', 'bank payment')),
+    ('Part Payment', ('part payment', 'part pay', 'part-payment', 'part_payment')),
+    ('M-Pesa', ('m-pesa', 'mpesa', 'm pesa', 'mobile money')),
+    ('Card', ('card',)),
+)
+
+
+def _payment_group(name):
+    key = ' '.join(str(name or '').strip().lower().split())
+    for label, names in _PAYMENT_GROUPS:
+        if key in names:
+            return label, names
+    return None, None
+
+
+def _payment_filter_names(name):
+    """Every saved spelling that means the chosen payment method."""
+    _label, names = _payment_group(name)
+    if names:
+        return list(names)
+    return [' '.join(str(name or '').strip().lower().split())]
+
+
+def _payment_dropdown(raw_names):
+    """One dropdown entry per payment method, whatever spelling was saved."""
+    out = []
+    seen = set()
+    for raw in raw_names:
+        if raw is None or str(raw).strip() == '':
+            continue
+        label, _names = _payment_group(raw)
+        shown = label or str(raw).strip()
+        if shown.lower() in seen:
+            continue
+        seen.add(shown.lower())
+        out.append(shown)
+    return sorted(out, key=lambda x: x.lower())
+
+
 def _sales_where(filt, alias='s'):
     """Build WHERE for completed sales with optional filters. Returns (sql, params)."""
     p = alias + '.' if alias else ''
@@ -7216,8 +7261,10 @@ def _sales_where(filt, alias='s'):
         clauses.append(f"({p}cashier_name LIKE ? OR CAST({p}cashier_id AS TEXT)=?)")
         params.extend([f"%{filt['employee']}%", filt['employee']])
     if filt.get('payment'):
-        clauses.append(f"LOWER(COALESCE({p}payment_method,'')) = LOWER(?)")
-        params.append(filt['payment'])
+        names = _payment_filter_names(filt['payment'])
+        marks = ','.join('?' for _ in names)
+        clauses.append(f"LOWER(TRIM(COALESCE({p}payment_method,''))) IN ({marks})")
+        params.extend(names)
     if filt.get('q'):
         clauses.append(f"({p}receipt_number LIKE ? OR {p}cashier_name LIKE ?)")
         like = f"%{filt['q']}%"
@@ -7354,10 +7401,10 @@ def _query_report_bundle(db, filt):
         "SELECT DISTINCT cashier_name FROM sales WHERE cashier_name IS NOT NULL "
         "AND cashier_name!='' ORDER BY cashier_name"
     ).fetchall()]
-    payments = [r[0] for r in db.execute(
+    payments = _payment_dropdown([r[0] for r in db.execute(
         "SELECT DISTINCT payment_method FROM sales WHERE payment_method IS NOT NULL "
         "ORDER BY payment_method"
-    ).fetchall()]
+    ).fetchall()])
     categories = []
     try:
         categories = [r[0] for r in db.execute(

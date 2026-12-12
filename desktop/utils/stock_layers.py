@@ -63,6 +63,11 @@ def ensure_cost_layers(db) -> None:
         "CREATE INDEX IF NOT EXISTS idx_cost_layer_uses_sale "
         "ON cost_layer_uses(sale_id, product_id)"
     )
+    # 3.1.112: each use remembers the sale line that took it, so a return puts
+    # back that line's own batch and line costs are not blended across lines.
+    use_cols = {row[1] for row in db.execute("PRAGMA table_info(cost_layer_uses)").fetchall()}
+    if 'sale_item_id' not in use_cols:
+        db.execute("ALTER TABLE cost_layer_uses ADD COLUMN sale_item_id INTEGER")
 
 
 def add_layer(db, product_id: int, qty: float, unit_cost: float,
@@ -117,7 +122,8 @@ def add_layer(db, product_id: int, qty: float, unit_cost: float,
     return {'success': True, 'id': layer_id, 'duplicate': False}
 
 
-def consume_fifo(db, product_id: int, qty: float, sale_id=None, reference: str = '') -> dict:
+def consume_fifo(db, product_id: int, qty: float, sale_id=None, reference: str = '',
+                 sale_item_id=None) -> dict:
     ensure_cost_layers(db)
     need = round(float(qty), 4)
     if need <= 0:
@@ -147,9 +153,10 @@ def consume_fifo(db, product_id: int, qty: float, sale_id=None, reference: str =
             return {'error': 'That batch was already used by another sale.'}
         db.execute(
             "INSERT INTO cost_layer_uses "
-            "(layer_id, product_id, sale_id, quantity, unit_cost, reference) "
-            "VALUES (?,?,?,?,?,?)",
-            (row[0], int(product_id), sale_id, take, float(row[3]), reference or None),
+            "(layer_id, product_id, sale_id, quantity, unit_cost, reference, sale_item_id) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (row[0], int(product_id), sale_id, take, float(row[3]), reference or None,
+             sale_item_id),
         )
         uses.append({'layer_id': row[0], 'quantity': take, 'unit_cost': float(row[3])})
         cogs = round(cogs + take * float(row[3]), 4)
@@ -159,7 +166,8 @@ def consume_fifo(db, product_id: int, qty: float, sale_id=None, reference: str =
     return {'success': True, 'cogs': cogs, 'uses': uses}
 
 
-def consume_available_cost(db, product_id: int, qty: float, sale_id=None, reference: str = '') -> dict:
+def consume_available_cost(db, product_id: int, qty: float, sale_id=None, reference: str = '',
+                           sale_item_id=None) -> dict:
     """Consume the oldest remaining batches first.
 
     Quantity with no batch stays uncosted. The product-card buying price is
@@ -204,9 +212,10 @@ def consume_available_cost(db, product_id: int, qty: float, sale_id=None, refere
             continue
         db.execute(
             "INSERT INTO cost_layer_uses "
-            "(layer_id, product_id, sale_id, quantity, unit_cost, reference) "
-            "VALUES (?,?,?,?,?,?)",
-            (row[0], int(product_id), sale_id, take, float(row[2]), reference or None),
+            "(layer_id, product_id, sale_id, quantity, unit_cost, reference, sale_item_id) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (row[0], int(product_id), sale_id, take, float(row[2]), reference or None,
+             sale_item_id),
         )
         uses.append({'layer_id': row[0], 'quantity': take, 'unit_cost': float(row[2])})
         cogs = round(cogs + take * float(row[2]), 4)
@@ -253,22 +262,30 @@ def quote_available_cost(db, product_id: int, qty: float) -> dict:
     }
 
 
-def record_sale_cost(db, product_id: int, qty: float, sale_id=None, reference: str = '', layer_id=None) -> dict:
-    """Record the FIFO cost that exists. A chosen batch is used only when named."""
+def record_sale_cost(db, product_id: int, qty: float, sale_id=None, reference: str = '', layer_id=None,
+                     sale_item_id=None) -> dict:
+    """Record the FIFO cost that exists. A chosen batch is used only when named.
+
+    sale_item_id ties the uses to the sale line (3.1.112) so returns and
+    line costs follow that line's own batch.
+    """
     if layer_id:
         result = consume_layer(
             db, int(layer_id), qty, sale_id=sale_id, reference=reference,
+            sale_item_id=sale_item_id,
         )
     else:
         result = consume_available_cost(
             db, product_id, qty, sale_id=sale_id, reference=reference,
+            sale_item_id=sale_item_id,
         )
     if sale_id and not result.get('error'):
         stamp_sale_costs(db, sale_id)
     return result
 
 
-def consume_layer(db, layer_id: int, qty: float, sale_id=None, reference: str = '') -> dict:
+def consume_layer(db, layer_id: int, qty: float, sale_id=None, reference: str = '',
+                  sale_item_id=None) -> dict:
     """Use one named batch. Other batches for the same product stay untouched."""
     ensure_cost_layers(db)
     need = round(float(qty), 4)
@@ -289,9 +306,10 @@ def consume_layer(db, layer_id: int, qty: float, sale_id=None, reference: str = 
         return {'error': 'That batch was already used by another sale.'}
     db.execute(
         "INSERT INTO cost_layer_uses "
-        "(layer_id, product_id, sale_id, quantity, unit_cost, reference) "
-        "VALUES (?,?,?,?,?,?)",
-        (int(layer_id), int(layer[1]), sale_id, need, unit_cost, reference or None),
+        "(layer_id, product_id, sale_id, quantity, unit_cost, reference, sale_item_id) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (int(layer_id), int(layer[1]), sale_id, need, unit_cost, reference or None,
+         sale_item_id),
     )
     return {'success': True, 'cogs': round(need * unit_cost, 4), 'unit_cost': unit_cost}
 
@@ -332,17 +350,42 @@ def restore_reference_layers(db, reference: str) -> dict:
     return {'success': True, 'restored': restored}
 
 
-def restore_reference_quantity(db, reference: str, qty: float) -> dict:
+def _reference_scope(reference: str, product_id=None):
+    """SQL and params for one exact consumption reference and its ':REV:' corrections.
+
+    'CONSUMPTION:7:1' must not match 'CONSUMPTION:7:12' or 'CONSUMPTION:7:100'
+    (3.1.112). A plain LIKE prefix did, and an edit put stock back on other
+    products' batches.
+    """
+    ref = (reference or '').strip()
+    pre = ref + ':'
+    sql = "(reference=? OR substr(reference, 1, ?)=?)"
+    params = [ref, len(pre), pre]
+    if product_id is None:
+        parts = ref.split(':')
+        if len(parts) >= 3 and parts[0] == 'CONSUMPTION':
+            try:
+                product_id = int(parts[2])
+            except (TypeError, ValueError):
+                product_id = None
+    if product_id is not None:
+        sql += " AND product_id=?"
+        params.append(int(product_id))
+    return sql, params
+
+
+def restore_reference_quantity(db, reference: str, qty: float, product_id=None) -> dict:
     """Put back part of one consumption product. Newer uses are reversed first."""
     ensure_cost_layers(db)
     need = round(float(qty), 4)
     prefix = (reference or '').strip()
     if need <= 0 or not prefix:
         return {'error': 'Quantity must be greater than zero'}
+    scope_sql, scope_params = _reference_scope(prefix, product_id)
     uses = db.execute(
         "SELECT id, layer_id, quantity, unit_cost FROM cost_layer_uses "
-        "WHERE reference LIKE ? AND reversed=0 ORDER BY id DESC",
-        (prefix + '%',),
+        "WHERE " + scope_sql + " AND reversed=0 ORDER BY id DESC",
+        tuple(scope_params),
     ).fetchall()
     if not uses:
         return {'success': True, 'skipped': True, 'restored': 0, 'cogs': 0}
@@ -414,18 +457,43 @@ def restore_sale_layers(db, sale_id: int) -> dict:
     return {'success': True, 'restored': restored}
 
 
-def restore_sale_product_qty(db, sale_id: int, product_id: int, qty: float) -> dict:
-    """Put back the newest FIFO uses for one product on one sale, up to qty."""
+def _sale_line_uses(db, sale_id: int, product_id: int, sale_item_id=None):
+    """Live uses for one sale line: its own uses first, then unlinked older uses."""
+    if sale_item_id is None:
+        return db.execute(
+            "SELECT id, layer_id, quantity, unit_cost FROM cost_layer_uses "
+            "WHERE sale_id=? AND product_id=? AND COALESCE(reversed,0)=0 "
+            "ORDER BY id DESC",
+            (int(sale_id), int(product_id)),
+        ).fetchall()
+    own = db.execute(
+        "SELECT id, layer_id, quantity, unit_cost FROM cost_layer_uses "
+        "WHERE sale_id=? AND sale_item_id=? AND COALESCE(reversed,0)=0 "
+        "ORDER BY id DESC",
+        (int(sale_id), int(sale_item_id)),
+    ).fetchall()
+    legacy = db.execute(
+        "SELECT id, layer_id, quantity, unit_cost FROM cost_layer_uses "
+        "WHERE sale_id=? AND product_id=? AND sale_item_id IS NULL "
+        "AND COALESCE(reversed,0)=0 ORDER BY id DESC",
+        (int(sale_id), int(product_id)),
+    ).fetchall()
+    return list(own) + list(legacy)
+
+
+def restore_sale_product_qty(db, sale_id: int, product_id: int, qty: float,
+                             sale_item_id=None, reversed_value: int = 1) -> dict:
+    """Put back the newest FIFO uses for one product on one sale, up to qty.
+
+    With sale_item_id only that line's batches (then older unlinked uses)
+    go back (3.1.112). A return passes reversed_value=2 so restoring a
+    voided receipt later does not take the returned goods again.
+    """
     ensure_cost_layers(db)
     need = round(float(qty), 4)
     if need <= 0:
         return {'error': 'Quantity must be greater than zero'}
-    uses = db.execute(
-        "SELECT id, layer_id, quantity, unit_cost FROM cost_layer_uses "
-        "WHERE sale_id=? AND product_id=? AND COALESCE(reversed,0)=0 "
-        "ORDER BY id DESC",
-        (int(sale_id), int(product_id)),
-    ).fetchall()
+    uses = _sale_line_uses(db, sale_id, product_id, sale_item_id)
     if not uses:
         return {'skipped': True, 'restored': 0, 'cost': 0}
     left = need
@@ -454,7 +522,8 @@ def restore_sale_product_qty(db, sale_id: int, product_id: int, qty: float) -> d
             restored = round(restored + put, 4)
             restored_cost = round(restored_cost + put * float(use[3] or 0), 2)
         if take + 0.0001 >= available:
-            db.execute("UPDATE cost_layer_uses SET reversed=1 WHERE id=?", (use[0],))
+            db.execute("UPDATE cost_layer_uses SET reversed=? WHERE id=?",
+                       (int(reversed_value), use[0]))
         else:
             db.execute(
                 "UPDATE cost_layer_uses SET quantity=quantity-? WHERE id=?",
@@ -469,6 +538,70 @@ def restore_sale_product_qty(db, sale_id: int, product_id: int, qty: float) -> d
     }
     stamp_sale_costs(db, sale_id)
     return result
+
+
+def restore_sale_unreturned_layers(db, sale_id: int, reversed_value: int = 1) -> dict:
+    """Void: put back batches only for the quantity still sold on each line.
+
+    Goods already returned were restocked by the return (3.1.112). Uses that
+    go back are marked reversed=1 (split when only part goes back) so restoring
+    the receipt can take exactly them again.
+    """
+    ensure_cost_layers(db)
+    ensure_sale_item_cost_columns(db)
+    items = db.execute(
+        "SELECT id, product_id, quantity, COALESCE(returned_qty, 0) "
+        "FROM sale_items WHERE sale_id=? ORDER BY id",
+        (int(sale_id),),
+    ).fetchall()
+    restored = 0.0
+    for item in items:
+        pid = item[1]
+        if not pid:
+            continue
+        left = round(float(item[2] or 0) - float(item[3] or 0), 4)
+        if left <= 0.0001:
+            continue
+        for use in _sale_line_uses(db, sale_id, pid, item[0]):
+            if left <= 0.0001:
+                break
+            available = round(float(use[2] or 0), 4)
+            take = round(min(left, available), 4)
+            if take <= 0:
+                continue
+            layer = db.execute(
+                "SELECT remaining_qty, original_qty FROM cost_layers WHERE id=?",
+                (use[1],),
+            ).fetchone()
+            if not layer:
+                continue
+            room = round(float(layer[1]) - float(layer[0]), 4)
+            put = min(take, max(room, 0))
+            if put > 0:
+                db.execute(
+                    "UPDATE cost_layers SET remaining_qty=remaining_qty+? WHERE id=?",
+                    (put, use[1]),
+                )
+                restored = round(restored + put, 4)
+            if take + 0.0001 >= available:
+                db.execute("UPDATE cost_layer_uses SET reversed=? WHERE id=?",
+                           (int(reversed_value), use[0]))
+            else:
+                db.execute(
+                    "UPDATE cost_layer_uses SET quantity=quantity-? WHERE id=?",
+                    (take, use[0]),
+                )
+                db.execute(
+                    "INSERT INTO cost_layer_uses "
+                    "(layer_id, product_id, sale_id, quantity, unit_cost, reference, "
+                    "sale_item_id, reversed) "
+                    "SELECT layer_id, product_id, sale_id, ?, unit_cost, reference, "
+                    "sale_item_id, ? FROM cost_layer_uses WHERE id=?",
+                    (take, int(reversed_value), use[0]),
+                )
+            left = round(left - take, 4)
+    stamp_sale_costs(db, sale_id)
+    return {'success': True, 'restored': restored}
 
 
 def ensure_sale_item_cost_columns(db) -> None:
@@ -539,29 +672,62 @@ def stamp_sale_costs(db, sale_id) -> int:
     if not items:
         return 0
     uses = db.execute(
-        "SELECT product_id, COALESCE(SUM(quantity), 0), "
+        "SELECT sale_item_id, product_id, COALESCE(SUM(quantity), 0), "
         "COALESCE(SUM(quantity * unit_cost), 0) "
         "FROM cost_layer_uses "
         "WHERE sale_id=? AND COALESCE(reversed, 0)=0 "
-        "GROUP BY product_id",
+        "GROUP BY sale_item_id, product_id",
         (int(sale_id),),
     ).fetchall()
-    remaining = {
-        int(row[0]): [round(float(row[1] or 0), 4), round(float(row[2] or 0), 4)]
-        for row in uses
-    }
+    item_ids = {int(row[0]) for row in items}
+    remaining, linked = _split_use_pools(uses, item_ids)
     changed = 0
-    for item_id, unit, take, line_cost in _allocate_sale_lines(items, remaining):
+    for item_id, unit, take, line_cost in _allocate_sale_lines(items, remaining, linked):
         if _write_sale_item_cost(db, item_id, unit, take, line_cost):
             changed += 1
     return changed
 
 
-def _allocate_sale_lines(items, remaining):
+def _split_use_pools(rows, item_ids):
+    """Rows are (sale_item_id, product_id, qty, cost). Uses linked to a live line
+    go to that line; unlinked (older) uses stay shared per product."""
+    remaining, linked = {}, {}
+    for sale_item_id, product_id, qty, cost in rows:
+        try:
+            pid = int(product_id)
+        except (TypeError, ValueError):
+            continue
+        q = round(float(qty or 0), 4)
+        c = round(float(cost or 0), 4)
+        if sale_item_id is not None and int(sale_item_id) in item_ids:
+            pool = linked.setdefault(int(sale_item_id), [0.0, 0.0])
+        else:
+            pool = remaining.setdefault(pid, [0.0, 0.0])
+        pool[0] = round(pool[0] + q, 4)
+        pool[1] = round(pool[1] + c, 4)
+    return remaining, linked
+
+
+def _take_from_pool(pool, want):
+    take = round(min(want, pool[0]), 4)
+    if take + 0.0001 >= pool[0]:
+        part_cost = pool[1]
+        pool[0] = 0.0
+        pool[1] = 0.0
+    else:
+        part_cost = round(pool[1] * (take / pool[0]), 4)
+        pool[0] = round(pool[0] - take, 4)
+        pool[1] = round(pool[1] - part_cost, 4)
+    return take, part_cost
+
+
+def _allocate_sale_lines(items, remaining, linked=None):
     """Share each product's FIFO uses across its lines, in line order.
 
-    ``items`` rows are (id, product_id, quantity, returned_qty); ``remaining``
-    maps product_id to [qty, cost] and is used up. Yields
+    items rows are (id, product_id, quantity, returned_qty); remaining
+    maps product_id to [qty, cost] and is used up. linked maps a sale line
+    id to the [qty, cost] of uses that line took itself (3.1.112); those are
+    used first so batch-split lines keep their own cost. Yields
     (item_id, unit_cost, costed_qty, line_cost) for every line.
     """
     for item in items:
@@ -570,21 +736,24 @@ def _allocate_sale_lines(items, remaining):
         quantity = float(_cost_value(item, 2, 'quantity') or 0)
         returned = float(_cost_value(item, 3, 'returned_qty') or 0)
         net = round(quantity - returned, 4) if quantity > 0 else 0.0
+        own = (linked or {}).get(item_id)
         pool = remaining.get(int(product_id)) if product_id not in (None, '') else None
-        if net <= 0.0001 or not pool or pool[0] <= 0.0001:
+        take_total = 0.0
+        cost_total = 0.0
+        if net > 0.0001 and own and own[0] > 0.0001:
+            take, part_cost = _take_from_pool(own, net)
+            take_total = round(take_total + take, 4)
+            cost_total = round(cost_total + part_cost, 4)
+        rest = round(net - take_total, 4)
+        if rest > 0.0001 and pool and pool[0] > 0.0001:
+            take, part_cost = _take_from_pool(pool, rest)
+            take_total = round(take_total + take, 4)
+            cost_total = round(cost_total + part_cost, 4)
+        if take_total <= 0.0001:
             yield item_id, None, 0.0, None
             continue
-        take = round(min(net, pool[0]), 4)
-        if take + 0.0001 >= pool[0]:
-            part_cost = pool[1]
-            pool[0] = 0.0
-            pool[1] = 0.0
-        else:
-            part_cost = round(pool[1] * (take / pool[0]), 4)
-            pool[0] = round(pool[0] - take, 4)
-            pool[1] = round(pool[1] - part_cost, 4)
-        unit = round(part_cost / take, 4) if take else None
-        yield item_id, unit, take, round(part_cost, 4)
+        unit = round(cost_total / take_total, 4) if take_total else None
+        yield item_id, unit, take_total, round(cost_total, 4)
 
 
 def backfill_sale_line_costs(db) -> dict:
@@ -603,16 +772,15 @@ def backfill_sale_line_costs(db) -> dict:
     # sales took over a minute before the till opened (3.1.107). Same rules,
     # now two reads for the whole shop and a write only where a line differs.
     uses = {}
-    for sale_id, product_id, qty, cost in db.execute(
-        "SELECT sale_id, product_id, COALESCE(SUM(quantity), 0), "
+    for sale_id, sale_item_id, product_id, qty, cost in db.execute(
+        "SELECT sale_id, sale_item_id, product_id, COALESCE(SUM(quantity), 0), "
         "COALESCE(SUM(quantity * unit_cost), 0) "
         "FROM cost_layer_uses "
         "WHERE sale_id IS NOT NULL AND COALESCE(reversed, 0)=0 "
-        "GROUP BY sale_id, product_id"
+        "GROUP BY sale_id, sale_item_id, product_id"
     ).fetchall():
         try:
-            uses.setdefault(int(sale_id), {})[int(product_id)] = [
-                round(float(qty or 0), 4), round(float(cost or 0), 4)]
+            uses.setdefault(int(sale_id), []).append((sale_item_id, product_id, qty, cost))
         except (TypeError, ValueError):
             continue
     by_sale = {}
@@ -625,12 +793,13 @@ def backfill_sale_line_costs(db) -> dict:
     updated = 0
     for sale_id, items in by_sale.items():
         try:
-            remaining = uses.get(int(sale_id), {})
+            rows = uses.get(int(sale_id), [])
         except (TypeError, ValueError):
-            remaining = {}
+            rows = []
         current = {int(r[0]): (r[5], r[6], r[7]) for r in items}
+        remaining, linked = _split_use_pools(rows, set(current))
         for item_id, unit, take, line_cost in _allocate_sale_lines(
-                [r[:4] for r in items], remaining):
+                [r[:4] for r in items], remaining, linked):
             if _costs_match(current[item_id], unit, take, line_cost):
                 continue
             db.execute(
