@@ -137,7 +137,12 @@ function pageAllowed(user: { role?: string; tab_permissions?: unknown; effective
   if (tab && !grantedTabs(user).has(tab)) return false;
   if (["/live", "/approvals", "/notifications"].includes(path) && !["manager", "admin", "superadmin"].includes(role)) return false;
   if (["/health", "/backup", "/branches"].includes(path) && !["admin", "superadmin"].includes(role)) return false;
-  if (path === "/restock" && !["viewer", "manager", "admin", "superadmin"].includes(role)) return false;
+  if (path === "/restock") {
+    const restockOk = actions
+      ? actions.some((action) => ["restock.view", "restock.create", "restock.manage", "restock.purchase"].includes(action))
+      : ["viewer", "manager", "admin", "superadmin"].includes(role);
+    if (!restockOk) return false;
+  }
   if (path === "/mpesa" && role === "cashier") return false;
   if (path === "/reports" && actions && !actions.includes("reports.view_all")) return false;
   return true;
@@ -246,6 +251,7 @@ function SidebarContent({
             if (actions) {
               if (n.to === "/restock") return actions.some((action) => ["restock.view", "restock.create", "restock.manage", "restock.purchase"].includes(action));
               if (n.to === "/users") return actions.includes("users.view");
+              if (n.to === "/reports") return actions.includes("reports.view_all");
               if (n.to === "/finance") {
                 return actions.includes("accounting.view") || actions.includes("accounting.create_expenses") || actions.includes("reports.view_all");
               }

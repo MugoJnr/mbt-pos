@@ -20,9 +20,12 @@ function FinancePage() {
   const qc = useQueryClient();
   const { user } = useAuth();
   const role = String(user?.role || "");
-  const canRecord = ["cashier", "manager", "admin", "superadmin"].includes(role);
-  const canBooks = ["viewer", "manager", "admin", "superadmin"].includes(role);
-  const canJournal = ["manager", "admin", "superadmin"].includes(role);
+  const actions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
+  const canRecord = actions ? actions.includes("accounting.create_expenses") : ["cashier", "manager", "admin", "superadmin"].includes(role);
+  const canBooks = actions
+    ? actions.includes("accounting.view") || actions.includes("accounting.view_reports")
+    : ["viewer", "manager", "admin", "superadmin"].includes(role);
+  const canJournal = actions ? actions.includes("accounting.create_journal") : ["manager", "admin", "superadmin"].includes(role);
   const today = localToday();
   const [start, setStart] = useState(today.slice(0, 8) + "01");
   const [end, setEnd] = useState(today);

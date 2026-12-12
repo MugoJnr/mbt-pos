@@ -587,7 +587,8 @@ class _InvoicesTab(QWidget):
             view_btn.clicked.connect(
                 lambda _, inv_id=inv['id']: self._view_history(inv_id))
             cl.addWidget(view_btn)
-            if (self.p._role() or '').lower() in ('admin', 'superadmin'):
+            from desktop.utils.security import has_permission as _has_permission
+            if _has_permission(self.p.user, 'debt.cancel'):
                 resolve_btn = QPushButton('Resolve')
                 resolve_btn.setMinimumHeight(40)
                 resolve_btn.setMinimumWidth(78)

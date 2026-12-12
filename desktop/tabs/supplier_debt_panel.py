@@ -49,8 +49,8 @@ class SupplierDebtPanel(QWidget):
         statement_btn.clicked.connect(self._statement)
         row.addWidget(open_btn)
         row.addWidget(statement_btn)
-        role = (getattr(self.api, '_role', '') or '').lower()
-        if role in ('cashier', 'manager', 'admin', 'superadmin'):
+        from desktop.utils.security import client_actor, has_permission
+        if has_permission(client_actor(self.api), 'supplier.pay'):
             pay_btn = PrimaryBtn('Record payment', 40)
             pay_btn.clicked.connect(self._pay)
             row.addWidget(pay_btn)

@@ -1421,6 +1421,12 @@ def _is_privileged_action(action) -> bool:
     return any(word in name for word in _PRIVILEGED_AUDIT_WORDS)
 
 
+def _holds(api, action: str) -> bool:
+    """True when this account holds the right: role default, plus its own grants, minus its denials."""
+    from desktop.utils.security import client_actor, has_permission
+    return has_permission(client_actor(api), action)
+
+
 def _audit(user_id, username, action, module='system', details='', conn=None, source=None,
            ip_address=None, strict=None):
     """Write one audit row and chain it.
@@ -3191,11 +3197,19 @@ class APIClient:
         if role == 'viewer':
             return {'error': 'You cannot change this product.', 'status': 403}
         opened = open_activity(self, 'inventory.edit_info', data, reason='Edit product')
+        price_only = False
         if opened.get('error'):
-            if opened.get('error') == 'You cannot do that.':
-                opened['error'] = 'You cannot change this product.'
-            return opened
-        if opened.get('mode') in ('direct', 'admin_pin') and not has_permission(client_actor(self), 'inventory.edit_info'):
+            if (opened.get('error') == 'You cannot do that.'
+                    and has_permission(client_actor(self), 'inventory.direct_price')):
+                # No product-edit right, but the selling-price right is held:
+                # the price alone may change (3.1.111). Anything else is refused below.
+                price_only = True
+            else:
+                if opened.get('error') == 'You cannot do that.':
+                    opened['error'] = 'You cannot change this product.'
+                return opened
+        if (not price_only and opened.get('mode') in ('direct', 'admin_pin')
+                and not has_permission(client_actor(self), 'inventory.edit_info')):
             return {'error': 'You cannot change this product.', 'status': 403}
         if 'name' in data and not str(data.get('name') or '').strip():
             return {'error': 'Product name is required.', 'status': 400}
@@ -3278,6 +3292,9 @@ class APIClient:
                 from desktop.utils.quantities import decimal_choice
                 choice = decimal_choice(data.get('allow_decimal_qty'))
                 data['allow_decimal_qty'] = None if choice is None else (1 if choice else 0)
+            if price_only:
+                from backend.product_requests import apply_price_only
+                return apply_price_only(self, db, old, data)
             if not getattr(self, '_approved_product_write', False):
                 from backend.product_requests import hold_update
                 held = hold_update(self, db, old, data)
@@ -4574,7 +4591,7 @@ class APIClient:
                                  *, session_skip: bool = True):
         """None when this user may reduce received stock. Otherwise an error dict."""
         role = (self._role or '').lower()
-        if role not in ('admin', 'superadmin'):
+        if not _holds(self, 'supplier.manage'):
             return {
                 'error': 'Only an administrator can correct or reverse a supplier delivery.',
                 'status': 403,
@@ -4791,7 +4808,7 @@ class APIClient:
             if new_cost < 0:
                 return {'error': 'Purchase cost cannot be negative.', 'status': 400}
         role = (self._role or '').lower()
-        if role not in ('admin', 'superadmin'):
+        if not _holds(self, 'supplier.manage'):
             return {
                 'error': 'Only an administrator can correct a supplier delivery.',
                 'status': 403,
@@ -7503,7 +7520,9 @@ class APIClient:
             return asked
         if decision.get('proceed'):
             pass
-        elif self._role not in ('admin', 'superadmin', 'manager'):
+        elif not _holds(self, 'sales.void'):
+            # The person's own right decides (3.1.111): a granted cashier may, and a
+            # manager whose void right was taken away may not.
             _audit(self._user_id, self._username,
                    'VOID_SALE_DENIED', 'sales',
                    f"sale_id={sale_id} role={self._role}")
@@ -7511,7 +7530,7 @@ class APIClient:
 
         if decision.get('proceed'):
             pass
-        elif (self._role or '').lower() in ('admin', 'manager'):
+        elif (self._role or '').lower() != 'superadmin':
             pin_db = _db()
             try:
                 from desktop.utils.superadmin_pin import gate_personal_pin
@@ -11407,7 +11426,7 @@ class APIClient:
             db.close()
 
     def cancel_invoice(self, invoice_id: int, reason: str) -> dict:
-        if self._role not in ('admin', 'superadmin'):
+        if not _holds(self, 'debt.cancel'):
             return {'error': 'Insufficient permissions'}
         db = _db()
         try:

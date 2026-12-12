@@ -49,7 +49,8 @@ def _is_advanced_role(user) -> bool:
 
 def _can_see_reports(user) -> bool:
     """Financial Reports: managers and above (cashiers stay on day-to-day money pages)."""
-    return _role(user) in ('admin', 'superadmin', 'manager', 'accountant')
+    from desktop.utils.security import has_permission
+    return _role(user) in ('admin', 'superadmin', 'manager', 'accountant') or has_permission(user, 'accounting.view_reports')
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

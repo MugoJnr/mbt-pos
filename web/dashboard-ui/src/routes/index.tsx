@@ -157,7 +157,8 @@ function Dashboard() {
   const rangeLabel = d === rangeEnd ? d : `${d} to ${rangeEnd}`;
   const role = String(user?.role || "").toLowerCase();
   const isAdmin = ["admin", "superadmin", "manager"].includes(role);
-  const canRequestVoid = ["cashier", "manager", "admin"].includes(role);
+  const heldActions = Array.isArray(user?.effective_permissions) ? user.effective_permissions.map(String) : null;
+  const canRequestVoid = heldActions ? heldActions.includes("sales.request_void") : ["cashier", "manager", "admin"].includes(role);
 
   const summaryQ = useQuery({
     queryKey: ["reports-summary", d, rangeEnd],
@@ -286,7 +287,7 @@ function Dashboard() {
   const discounts = Number(s.total_discounts ?? 0);
   const tax = Number(s.total_tax ?? 0);
   const expenses = Number(cc.expenses ?? 0);
-  const showInventoryValue = ["manager", "admin", "superadmin"].includes(role) && cc.inventory_value != null;
+  const showInventoryValue = (actions ? actions.includes("inventory.view_cost") : ["manager", "admin", "superadmin"].includes(role)) && cc.inventory_value != null;
   const debts = Number(cc.outstanding_debts ?? 0);
   const cashFlow = revenue;
   const payRows = Array.isArray(wrap.by_payment) ? wrap.by_payment : [];
@@ -425,10 +426,10 @@ function Dashboard() {
   const dense = prefs.tableDensity === "compact" || prefs.layout === "dense";
 
   const quickActions = [
-    { to: "/pos", label: "New Sale", icon: Plus, need: ["sales", "dashboard"], show: role !== "viewer" },
+    { to: "/pos", label: "New Sale", icon: Plus, need: ["sales", "dashboard"], show: actions ? actions.includes("sales.create") : role !== "viewer" },
     { to: "/inventory", label: "Inventory", icon: Package, need: ["inventory"], show: true },
     { to: "/debt", label: "Debts", icon: Landmark, need: ["debt"], show: true },
-    { to: "/reports", label: "Reports", icon: FileText, need: ["reports"], show: role !== "cashier" },
+    { to: "/reports", label: "Reports", icon: FileText, need: ["reports"], show: actions ? actions.includes("reports.view_all") : role !== "cashier" },
     { to: "/backup", label: "Backup", icon: HardDrive, need: ["backup", "settings"], show: canHealth },
     { to: "/notifications", label: "Alerts", icon: Bell, need: ["dashboard"], show: canManage },
     { to: "/health", label: "Health", icon: HeartPulse, need: ["dashboard"], show: canHealth },

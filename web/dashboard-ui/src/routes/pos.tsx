@@ -154,8 +154,8 @@ function POS() {
   const rawCap = (user as any)?.discount_max_pct;
   const discountCap = rawCap === null || rawCap === undefined || rawCap === "" ? null : Number(rawCap);
   const role = String(user?.role || "");
-  const canDate = ["admin", "superadmin", "manager"].includes(role);
-  const canRequestDate = canDate || role === "cashier";
+  const canDate = actions ? actions.includes("sales.business_day") : ["admin", "superadmin", "manager"].includes(role);
+  const canRequestDate = canDate || (actions ? actions.includes("sales.request_backdate") : role === "cashier");
   const canRequestPrice = role === "cashier" || role === "manager";
   const [priceRequestOpen, setPriceRequestOpen] = useState(false);
   const [priceRequestType, setPriceRequestType] = useState("price_override");

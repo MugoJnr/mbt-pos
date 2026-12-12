@@ -1039,10 +1039,11 @@ class DeliveryReceiptDialog(QDialog):
                     f"{payment.get('method') or ''}  {payment.get('reference') or ''}"
                 )
             lay.addWidget(Body('Payments: ' + ' · '.join(bits), muted=True))
-        role = (getattr(self.api, '_role', '') or '').lower()
-        admin = role in ('admin', 'superadmin')
-        can_pay = role in ('cashier', 'manager', 'admin', 'superadmin')
-        can_request = role in ('cashier', 'manager')
+        from desktop.utils.security import client_actor, has_permission
+        held = client_actor(self.api)
+        admin = has_permission(held, 'supplier.manage')
+        can_pay = has_permission(held, 'supplier.pay')
+        can_request = has_permission(held, 'supplier.request') and not admin
         open_receipt = self.receipt.get('status') != 'reversed'
         row = QHBoxLayout()
         if can_pay and pay_status not in ('PAID', 'VOIDED') and open_receipt:
