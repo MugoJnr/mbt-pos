@@ -343,8 +343,12 @@ class BatchAwareTests(unittest.TestCase):
         self.assertEqual(costs[zero], (120, 20))
         self.assertEqual(costs[negative], (90, -5))
         self.assertEqual(db.execute("SELECT cost_price FROM products WHERE id=10").fetchone()[0], 50)
-        # Past sales are not rewritten by a batch price.
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM cost_layer_uses WHERE unit_cost=0").fetchone()[0], 2)
+        # 3.1.115 (owner, 14 Dec 2026: "if an issue is solved ... it will update the past sales"):
+        # units already sold from a batch that had no price were recorded at cost 0 and showed a
+        # full margin. They now take the batch's new price; the receipts' totals do not change.
+        uses = {r[0]: r[1] for r in db.execute("SELECT sale_id, unit_cost FROM cost_layer_uses")}
+        self.assertEqual(uses, {1: 110, 2: 120})
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM cost_layer_uses WHERE unit_cost=0").fetchone()[0], 0)
 
     def test_batch_fix_never_overwrites_a_price_and_is_idempotent(self):
         db = self.db

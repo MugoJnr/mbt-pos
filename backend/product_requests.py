@@ -86,6 +86,25 @@ def _audit_price(api, old, new_price) -> None:
         pass
 
 
+def _follow_batches(api, db, old, new_price):
+    """Batches that only copied the old price follow the new one (3.1.115)."""
+    try:
+        from desktop.utils.stock_layers import sync_batch_prices
+        return sync_batch_prices(
+            db, int(old["id"]), old["price"] if "price" in old.keys() else None,
+            new_price, getattr(api, "_username", "") or "",
+        )
+    except Exception:
+        return None
+
+
+def _saved_message(synced) -> str:
+    text = "Selling price saved. New sales use it. Older sales and receipts keep the price they were sold at."
+    if synced and synced.get("message"):
+        text += " " + synced["message"]
+    return text
+
+
 def apply_price_only(api, db, old, data: dict):
     """A person with inventory.direct_price and no product-edit right.
 
@@ -112,13 +131,15 @@ def apply_price_only(api, db, old, data: dict):
         "UPDATE products SET price=?, updated_at=? WHERE id=?",
         (new_price, datetime.now().isoformat(timespec="seconds"), int(old["id"])),
     )
+    synced = _follow_batches(api, db, old, new_price)
     db.commit()
     _audit_price(api, old, new_price)
     return {
         "success": True,
         "pending_approval": False,
         "price_applied": True,
-        "message": "Selling price saved. Older sales, receipts, and stock were not changed.",
+        "batch_prices": synced,
+        "message": _saved_message(synced),
     }
 
 
@@ -306,12 +327,14 @@ def hold_update(api, db, old, data: dict):
         return {"success": True, "pending_approval": False, "unchanged": True}
     price_applied = False
     price_value = None
+    synced = None
     if "price" in changed and _direct_price(api):
         price_value = _number(changed.pop("price"))
         db.execute(
             "UPDATE products SET price=?, updated_at=? WHERE id=?",
             (price_value, datetime.now().isoformat(timespec="seconds"), int(old["id"])),
         )
+        synced = _follow_batches(api, db, old, price_value)
         price_applied = True
     api._ensure_approval_table(db)
     if not changed:
@@ -332,7 +355,8 @@ def hold_update(api, db, old, data: dict):
             "success": True,
             "pending_approval": False,
             "price_applied": True,
-            "message": "Selling price saved. Older sales, receipts, and stock were not changed.",
+            "batch_prices": synced,
+            "message": _saved_message(synced),
         }
     product_name = str(old["name"] if "name" in old.keys() else "") or "Product"
     price = changed.get("price", old["price"] if "price" in old.keys() else 0)

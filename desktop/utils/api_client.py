@@ -3249,6 +3249,8 @@ class APIClient:
                     return {'error': 'Price and cost cannot be negative.', 'status': 400}
             except (TypeError, ValueError):
                 return {'error': 'Enter a valid price.', 'status': 400}
+        backfill = None
+        batch_sync = None
         db = _db()
         try:
             if 'stock' in data:
@@ -3323,11 +3325,30 @@ class APIClient:
                 if field in data:
                     fields.append(f"{field}=?"); values.append(data[field])
 
+            backfill = None
+            batch_sync = None
             if fields:
                 fields.append("updated_at=?"); values.append(datetime.now().isoformat())
                 values.append(pid)
                 db.execute(f"UPDATE products SET {','.join(fields)} WHERE id=?", values)
+                if 'price' in data and data.get('price') not in (None, ''):
+                    # 3.1.115: a batch whose own price was only a copy of the old
+                    # product price follows the new one, so the till charges it.
+                    from desktop.utils.stock_layers import sync_batch_prices
+                    batch_sync = sync_batch_prices(
+                        db, pid, old['price'], data.get('price'), self._username or '',
+                    )
+                backfill = self._backfill_added_cost(db, old, data)
+                if backfill is not None and backfill.get('error'):
+                    db.rollback()
+                    return {
+                        'error': 'The buying price was not saved. ' + str(backfill['error']),
+                        'status': int(backfill.get('status') or 400),
+                    }
                 db.commit()
+                if backfill is not None:
+                    from desktop.utils.cost_backfill import refresh_issues
+                    refresh_issues(db, self._username or 'system')
 
             changes = []
             if old is not None:
@@ -3347,6 +3368,11 @@ class APIClient:
                         changes.append(f"{key} {before}->{after}")
             _audit(self._user_id, self._username, 'UPDATE_PRODUCT', 'inventory',
                    f"pid={pid} " + (", ".join(changes) or f"fields={list(data.keys())}"))
+            if backfill and backfill.get('success') and (backfill.get('sales_updated') or backfill.get('stock_costed')):
+                _audit(self._user_id, self._username, 'COST_BACKFILL', 'inventory',
+                       f"pid={pid} cost={backfill.get('unit_cost')} sales={backfill.get('sales_updated')} "
+                       f"units={backfill.get('units_costed')} stock={backfill.get('stock_costed')} "
+                       f"receipts={','.join(backfill.get('receipts') or [])[:400]}")
             result_ok = True
         except sqlite3.IntegrityError as e:
             logger.warning(f"update_product integrity: {e}")
@@ -3359,7 +3385,132 @@ class APIClient:
             return {'error': f'Could not update product: {e}'}
         finally:
             db.close()
-        return {'success': True}
+        result = {'success': True}
+        notes = []
+        if batch_sync and batch_sync.get('followed'):
+            result['batch_prices'] = batch_sync
+            if batch_sync.get('message'):
+                notes.append(batch_sync['message'])
+        elif batch_sync and batch_sync.get('message'):
+            result['batch_prices'] = batch_sync
+            notes.append(batch_sync['message'])
+        if backfill:
+            result['cost_backfill'] = backfill
+            if backfill.get('message'):
+                notes.append(backfill['message'])
+        if notes:
+            result['message'] = ' '.join(notes)
+        return result
+
+    def product_cost_backfill_preview(self, product_id: int) -> dict:
+        """How many past sales and shelf units of this product have no cost (3.1.115)."""
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'inventory.view_cost'):
+            return {'error': 'You cannot view product costs.', 'status': 403}
+        from desktop.utils.cost_backfill import preview
+        db = _db()
+        try:
+            out = preview(db, int(product_id))
+            out['can_apply'] = has_permission(client_actor(self), 'accounting.reconcile_cost')
+            return out
+        finally:
+            db.close()
+
+    def apply_product_cost_backfill(self, product_id: int, unit_cost=None, reason: str = '') -> dict:
+        """Use a buying price for this product's uncosted past sales and shelf stock (3.1.115).
+
+        The explicit repair: also for a product whose card already had a price
+        (for example stock counted in before its first delivery). Blank cost
+        means the buying price on the product card. Audited; running it again
+        changes nothing.
+        """
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'accounting.reconcile_cost'):
+            return {'error': 'Only an administrator can record a missing cost.', 'status': 403}
+        from desktop.utils.cost_backfill import apply_buying_price, refresh_issues
+        db = _db()
+        try:
+            row = db.execute("SELECT id, cost_price FROM products WHERE id=?", (int(product_id),)).fetchone()
+            if row is None:
+                return {'error': 'Product not found.', 'status': 404}
+            cost = unit_cost if unit_cost not in (None, '') else row['cost_price']
+            if cost in (None, ''):
+                return {'error': 'Enter the buying price first.', 'status': 400}
+            db.execute("BEGIN IMMEDIATE")
+            result = apply_buying_price(
+                db, int(product_id), cost,
+                actor=self._username or '',
+                reason=(reason or '').strip() or 'Buying price applied to uncosted sales and stock',
+                source='product-repair',
+                user_id=self._user_id,
+            )
+            if result.get('error'):
+                db.rollback()
+                return result
+            db.commit()
+            refresh_issues(db, self._username or 'system')
+        finally:
+            db.close()
+        if result.get('sales_updated') or result.get('stock_costed'):
+            _audit(self._user_id, self._username, 'COST_BACKFILL', 'inventory',
+                   f"pid={int(product_id)} cost={result.get('unit_cost')} sales={result.get('sales_updated')} "
+                   f"units={result.get('units_costed')} stock={result.get('stock_costed')}")
+        else:
+            result['message'] = 'Nothing to update. Every sale and every unit on the shelf already has a cost.'
+        return result
+
+    def _backfill_added_cost(self, db, old, data: dict):
+        """A buying price saved for a product that had none (3.1.115).
+
+        None when this save is not that. Shelf stock without a cost batch gets
+        one at the new price (anyone allowed to save the buying price). Past
+        receipts sold without a cost get it only when this person may record a
+        missing cost (accounting.reconcile_cost); otherwise they are reported and
+        left for an administrator, and the Issues page still lists them.
+        """
+        if 'cost_price' not in data or data.get('cost_price') in (None, ''):
+            return None
+        try:
+            new_cost = float(data.get('cost_price'))
+        except (TypeError, ValueError):
+            return None
+        if new_cost <= 0:
+            return None
+        before = old['cost_price'] if 'cost_price' in old.keys() else None
+        try:
+            before_number = None if before is None else float(before)
+        except (TypeError, ValueError):
+            before_number = None
+        confirmed = 0
+        if 'cost_confirmed' in old.keys():
+            try:
+                confirmed = int(old['cost_confirmed'] or 0)
+            except (TypeError, ValueError):
+                confirmed = 0
+        had_cost = before_number is not None and (before_number > 0 or confirmed == 1)
+        if had_cost:
+            return None
+        from desktop.utils.cost_backfill import apply_buying_price, uncosted_sales
+        from desktop.utils.security import client_actor, has_permission
+        may_cost_sales = has_permission(client_actor(self), 'accounting.reconcile_cost')
+        result = apply_buying_price(
+            db, int(old['id']), new_cost,
+            actor=self._username or '',
+            reason=f"Buying price {new_cost:g} saved on the product card",
+            source='product-cost',
+            include_sales=may_cost_sales,
+            include_stock=True,
+            user_id=self._user_id,
+        )
+        if result.get('error') or may_cost_sales:
+            return result
+        waiting = len(uncosted_sales(db, int(old['id'])))
+        if waiting:
+            result['sales_waiting'] = waiting
+            extra = (f"{waiting} past sale{'s' if waiting != 1 else ''} without a cost "
+                     "need an administrator to record the cost (Issues page).")
+            result['message'] = (result.get('message', '') + ' ' + extra).strip()
+        return result
 
     def adjust_stock(self, pid: int, new_qty, reason: str = '',
                      fourth=None, *, pin=None, pin_username: str = '', expected_stock=None,

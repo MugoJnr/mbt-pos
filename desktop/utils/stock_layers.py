@@ -1119,6 +1119,67 @@ def set_batch_sell_price(db, layer_id: int, sell_price, username: str = '') -> d
     }
 
 
+def sync_batch_prices(db, product_id: int, old_price, new_price, username: str = '') -> dict:
+    """After a product price change, batches that only copied the old price follow it (3.1.115).
+
+    A delivery that registers a new product stores the selling price typed on
+    the delivery as that batch's own price, which is the product price. When a
+    cashier later changed the product price the till kept charging that batch
+    at the old price and split the cart ("This sale uses batches with their
+    own selling prices"). Such a batch is reset to the normal price (blank), so
+    it follows the product price from now on. A batch with a genuinely
+    different price is left as it is and named in the message. Finished
+    batches and past sales are not touched.
+    """
+    ensure_cost_layers(db)
+    try:
+        before = None if old_price in (None, '') else round(float(old_price), 4)
+        after = round(float(new_price), 4)
+    except (TypeError, ValueError):
+        return {'followed': 0, 'kept': []}
+    if before is None or abs(before - after) < 0.00005:
+        return {'followed': 0, 'kept': []}
+    rows = db.execute(
+        "SELECT id, sell_price FROM cost_layers "
+        "WHERE product_id=? AND remaining_qty>0.0001 AND sell_price IS NOT NULL "
+        "ORDER BY created_at, id",
+        (int(product_id),),
+    ).fetchall()
+    refs = {
+        int(_cost_value(row, 0, 'id')): f"B{index:03d}"
+        for index, row in enumerate(db.execute(
+            "SELECT id FROM cost_layers WHERE product_id=? ORDER BY created_at, id",
+            (int(product_id),),
+        ).fetchall(), start=1)
+    }
+    followed, kept = [], []
+    for row in rows:
+        layer_id = int(_cost_value(row, 0, 'id'))
+        custom = _cost_value(row, 1, 'sell_price')
+        try:
+            custom_price = round(float(custom), 4)
+        except (TypeError, ValueError):
+            continue
+        if abs(custom_price - before) < 0.005:
+            db.execute("UPDATE cost_layers SET sell_price=NULL WHERE id=?", (layer_id,))
+            followed.append(refs.get(layer_id, f"B{layer_id}"))
+        else:
+            kept.append({'batch_ref': refs.get(layer_id, f"B{layer_id}"), 'sell_price': custom_price})
+    if followed:
+        try:
+            from desktop.utils.api_client import _audit
+            _audit(None, username or '', 'BATCH_PRICE_FOLLOW', 'inventory',
+                   f"pid={int(product_id)} batches={','.join(followed)} {before}->{after}")
+        except Exception:
+            pass
+    message = ''
+    if kept:
+        message = 'Batches with their own price keep it: ' + ', '.join(
+            f"{item['batch_ref']} at {item['sell_price']:,.2f}" for item in kept
+        ) + '.'
+    return {'followed': len(followed), 'followed_batches': followed, 'kept': kept, 'message': message}
+
+
 def quote_fifo_sell_prices(db, product_id: int, qty: float, product_price: float) -> dict:
     """The prices a FIFO sale would charge. Does not consume stock."""
     ensure_cost_layers(db)

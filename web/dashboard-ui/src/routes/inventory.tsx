@@ -319,6 +319,37 @@ function Inventory() {
     queryFn: () => GET<any>(`/products/${productDetail?.id}/history`),
     enabled: Boolean(productDetail?.id),
   });
+  // 3.1.115: past sales and shelf stock of this product that have no cost yet.
+  const costFixQ = useQuery({
+    queryKey: ["product-cost-backfill", productDetail?.id],
+    queryFn: () => GET<{ uncosted_sales?: number; uncosted_units?: number; uncosted_revenue?: number; stock_without_cost?: number; card_cost?: number | null; can_apply?: boolean; receipts?: string[] }>(`/products/${productDetail?.id}/cost-backfill`),
+    enabled: Boolean(productDetail?.id) && seeCost,
+  });
+  const [costFixValue, setCostFixValue] = useState("");
+  const [costFixBusy, setCostFixBusy] = useState(false);
+  async function applyCostFix() {
+    if (!productDetail) return;
+    const typed = costFixValue.trim();
+    const cost = typed === "" ? costFixQ.data?.card_cost ?? null : Number(typed);
+    if (cost == null || !Number.isFinite(Number(cost)) || Number(cost) <= 0) {
+      toast.error("Enter the buying price above zero.");
+      return;
+    }
+    setCostFixBusy(true);
+    try {
+      const res = await POST<{ success?: boolean; error?: string; message?: string }>(`/products/${productDetail.id}/cost-backfill`, { unit_cost: Number(cost) });
+      if (!res?.success) {
+        toast.error(res?.error || "Nothing was changed.");
+        return;
+      }
+      toast.success(res.message || "Costs updated.");
+      setCostFixValue("");
+      qc.invalidateQueries();
+    } finally {
+      setCostFixBusy(false);
+    }
+  }
+
   const [editId, setEditId] = useState("");
   const [editForm, setEditForm] = useState({
     name: "", sku: "", barcode: "", category: "", price: "", cost_price: "",
@@ -509,6 +540,11 @@ function Inventory() {
       }
       setEditMsg(res.message || "Product details saved. Stock quantity was not changed.");
       qc.invalidateQueries({ queryKey: ["products"] });
+      // 3.1.115: a buying price can fix past sales and warnings; refresh what shows them.
+      qc.invalidateQueries({ queryKey: ["issues"] });
+      qc.invalidateQueries({ queryKey: ["product-cost-backfill"] });
+      qc.invalidateQueries({ queryKey: ["product-history"] });
+      if (res.message) toast.success(res.message);
       if (productDetail && String(productDetail.id) === editId) {
         setProductDetail({
           ...productDetail,
@@ -2411,6 +2447,32 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                   On hand {Number(productDetail.stock || 0)} {productDetail.unit || "pcs"}.
                   Change the quantity under Adjust stock. It is not changed here.
                 </div>
+                {seeCost && costFixQ.data && (Number(costFixQ.data.uncosted_sales || 0) > 0 || Number(costFixQ.data.stock_without_cost || 0) > 0) ? (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" data-testid="cost-fix-box">
+                    <div className="font-semibold">Missing buying price</div>
+                    <p className="mt-1">
+                      {Number(costFixQ.data.uncosted_sales || 0) > 0
+                        ? `${costFixQ.data.uncosted_sales} past sale(s), ${Number(costFixQ.data.uncosted_units || 0)} units, KES ${Number(costFixQ.data.uncosted_revenue || 0).toFixed(2)}, have no cost and are left out of profit. `
+                        : ""}
+                      {Number(costFixQ.data.stock_without_cost || 0) > 0
+                        ? `${Number(costFixQ.data.stock_without_cost)} units on the shelf have no buying price, so their sales would not be costed either.`
+                        : ""}
+                    </p>
+                    {costFixQ.data.can_apply ? (
+                      <div className="mt-2 flex flex-wrap items-end gap-2">
+                        <label className="text-xs font-semibold">Buying price
+                          <Input aria-label="Buying price for uncosted sales" className="mt-1 h-10 w-36" type="number" min={0} step="0.01"
+                            placeholder={costFixQ.data.card_cost ? String(costFixQ.data.card_cost) : "e.g. 90"}
+                            value={costFixValue} onChange={(e) => setCostFixValue(e.target.value)} />
+                        </label>
+                        <Button disabled={costFixBusy} onClick={applyCostFix}>{costFixBusy ? "Updating…" : "Use this buying price"}</Button>
+                        <span className="text-[11px]">Sale totals and stock quantities do not change. Lines that already have a cost are not touched.</span>
+                      </div>
+                    ) : (
+                      <p className="mt-1 text-[11px]">An administrator can record the cost here or on the Issues page.</p>
+                    )}
+                  </div>
+                ) : null}
                 <div className="rounded-xl border border-border p-3">
                   <div className="text-xs font-semibold uppercase tracking-wide text-text2">Purchase batches, oldest first</div>
                   <p className="mt-1 text-sm text-text2">FIFO sells the batch marked Sells next. {priceOnly ? "The selling price is changed with Change selling price." : "Product name, price, and barcode are changed with Edit product details."} That does not change these quantities.</p>

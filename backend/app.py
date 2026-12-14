@@ -1920,6 +1920,27 @@ def update_product(pid):
     return jsonify(result), code
 
 
+@app.route('/api/products/<int:pid>/cost-backfill', methods=['GET', 'POST'])
+@token_required
+def product_cost_backfill(pid):
+    """3.1.115: past sales and shelf stock without a cost get the buying price."""
+    if not _tab_open('inventory'):
+        return jsonify({'error': 'Inventory access required'}), 403
+    user = g.current_user or {}
+    from desktop.utils.api_client import APIClient
+    api = APIClient()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or 'web'
+    api._role = (user.get('role') or '').lower()
+    if request.method == 'GET':
+        result = api.product_cost_backfill_preview(pid)
+    else:
+        body = request.json or {}
+        result = api.apply_product_cost_backfill(pid, body.get('unit_cost'), body.get('reason') or '')
+    code = 200 if not result.get('error') else int(result.get('status') or 400)
+    return jsonify(result), code
+
+
 def _category_api():
     from desktop.utils.api_client import APIClient
     user = g.current_user or {}
@@ -2756,6 +2777,8 @@ def sales_summary():
     summary['inventory_cost_value'] = figures['inventory_cost_value']
     summary['cogs'] = figures['cogs']
     summary['uncosted_sales'] = figures['uncosted_sales']
+    # The Reports page reads uncosted_revenue, as web_routes already sends (3.1.115).
+    summary['uncosted_revenue'] = figures['uncosted_sales']
     summary['uncosted_lines'] = figures['uncosted_lines']
     summary['uncosted_units'] = figures.get('uncosted_units', 0)
     summary['uncosted_products'] = figures.get('uncosted_products', 0)

@@ -1696,6 +1696,12 @@ class InventoryTab(QWidget):
                     if saved.get('error'):
                         QMessageBox.warning(self, 'Photograph', saved['error'])
                 self.refresh()
+                # 3.1.115: say what a buying price fixed (past sales, shelf stock)
+                # and which batches keep their own selling price.
+                if res.get('cost_backfill') or (res.get('batch_prices') or {}).get('kept'):
+                    if res.get('message'):
+                        QMessageBox.information(self, 'Product saved', res['message'])
+                self._offer_cost_fix(pid)
             else:
                 QMessageBox.critical(
                     self, 'Could Not Update Product',
@@ -1705,6 +1711,44 @@ class InventoryTab(QWidget):
             QMessageBox.critical(
                 self, 'Error',
                 f'Could not update product:\n\n{e}')
+
+    def _offer_cost_fix(self, pid):
+        """Past sales or shelf stock still without a cost: offer the buying price (3.1.115)."""
+        from desktop.utils.security import has_permission
+        if not has_permission(self.user, 'accounting.reconcile_cost'):
+            return
+        try:
+            info = self.api.product_cost_backfill_preview(int(pid)) or {}
+        except Exception:
+            _log.exception('cost backfill preview')
+            return
+        if info.get('error') or not info.get('can_apply'):
+            return
+        sales = int(info.get('uncosted_sales') or 0)
+        shelf = float(info.get('stock_without_cost') or 0)
+        card = info.get('card_cost')
+        if (sales <= 0 and shelf <= 0) or not card:
+            return
+        parts = []
+        if sales:
+            parts.append(f"{sales} past sale(s), {float(info.get('uncosted_units') or 0):g} units, "
+                         f"KES {float(info.get('uncosted_revenue') or 0):,.2f}, have no cost and are left out of profit.")
+        if shelf:
+            parts.append(f"{shelf:g} units on the shelf have no buying price.")
+        ask = QMessageBox.question(
+            self, 'Missing buying price',
+            "\n\n".join(parts) + f"\n\nUse the buying price KES {float(card):,.2f} for them?\n"
+            "Sale totals and stock quantities do not change. Lines that already have a cost are not touched.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.api.apply_product_cost_backfill(int(pid), card)
+        if done.get('error'):
+            QMessageBox.warning(self, 'Missing buying price', done['error'])
+            return
+        QMessageBox.information(self, 'Missing buying price', done.get('message') or 'Costs updated.')
+        self.refresh()
 
     def _delete(self, pid):
         if not require_permission(self.user, 'inventory.delete', self): return
