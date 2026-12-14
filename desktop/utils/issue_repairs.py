@@ -102,6 +102,11 @@ def repair_issue(db, user: dict, issue_id: int, payload: dict | None = None, *,
     payload = dict(payload)
     payload["_actor"] = _actor(user)
     try:
+        from desktop.utils.security import has_permission
+        payload["_may_cost_sales"] = bool(has_permission(user or {}, "accounting.reconcile_cost"))
+    except Exception:
+        payload["_may_cost_sales"] = False
+    try:
         changed = _apply(db, code, row, evidence, payload)
     except sqlite3.Error as exc:
         if not bulk:
@@ -122,13 +127,16 @@ def repair_issue(db, user: dict, issue_id: int, payload: dict | None = None, *,
         "SELECT status, resolution FROM business_issues WHERE id=?", (int(row["id"]),)
     ).fetchone()
     resolved = fresh is not None and fresh["status"] == "resolved"
-    return {
+    out = {
         "success": True,
         "resolved": resolved,
         "issue_status": fresh["status"] if fresh else "open",
         "note": note,
         "unchanged": changed.get("unchanged") or [],
     }
+    if changed.get("cost_backfill"):
+        out["cost_backfill"] = changed["cost_backfill"]
+    return out
 
 
 def uncosted_gaps(db, sale_id: int) -> list:
@@ -239,7 +247,24 @@ def _apply(db, code: str, row, evidence: dict, payload: dict) -> dict:
         if current is None:
             return {"error": "That product was not found.", "status": 404}
         db.execute("UPDATE products SET cost_price=? WHERE id=?", (cost, product_id))
-        return {"note": f"Product {product_id} buying price set to {cost}. Other products and batches were not changed."}
+        if "cost_confirmed" in _columns(db, "products"):
+            db.execute("UPDATE products SET cost_confirmed=1 WHERE id=?", (product_id,))
+        # 3.1.115: the same backfill as saving the price on the product card.
+        from desktop.utils.cost_backfill import apply_buying_price
+        filled = apply_buying_price(
+            db, product_id, cost,
+            actor=str(payload.get("_actor") or ""),
+            reason=f"Buying price {cost:g} added from the Issues page",
+            source=f"issue:{int(row['id'])}",
+            include_sales=bool(payload.get("_may_cost_sales")),
+            include_stock=True,
+        )
+        if filled.get("error"):
+            return filled
+        note = f"Product {product_id} buying price set to {cost}. Other products were not changed."
+        if filled.get("message"):
+            note += " " + filled["message"]
+        return {"note": note, "cost_backfill": filled}
     if code == "INV-SELL-BELOW-COST":
         price, error = _number(payload.get("price"), "selling price")
         if error:
@@ -283,8 +308,14 @@ def _apply(db, code: str, row, evidence: dict, payload: dict) -> dict:
         }
         card = db.execute("SELECT cost_price FROM products WHERE id=?", (product_id,)).fetchone()
         db.execute("UPDATE cost_layers SET unit_cost=? WHERE id=?", (cost, layer_id))
+        note = f"Batch {layer_id} buying price set to {cost}."
+        if payload.get("_may_cost_sales"):
+            from desktop.utils.cost_backfill import cost_batch_sales
+            sold = cost_batch_sales(db, layer_id, cost, actor=str(payload.get("_actor") or ""))
+            if sold.get("message"):
+                note += " " + sold["message"]
         return {
-            "note": f"Batch {layer_id} buying price set to {cost}.",
+            "note": note,
             "unchanged": {"other_batches": before, "product_cost_price": None if card is None else card["cost_price"]},
         }
     if code == "DEBT-BALANCE":

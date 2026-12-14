@@ -151,6 +151,46 @@ def list_uncosted(db, start: str, end: str, sample_limit: int = 100) -> dict:
     }
 
 
+def _post_cost_journal(db, recon_id, sale_id: int, receipt: str, name: str, qty: float,
+                       cost: float, username: str) -> None:
+    """Dr Cost of goods sold, Cr Opening Balance Equity for a cost recorded later (3.1.115).
+
+    The sale journal posted no COGS for these units because no cost existed.
+    They were never booked as inventory either (no delivery cost), so the
+    offset is opening balance equity, the same account opening stock uses.
+    A later return reverses COGS back into inventory as usual. Idempotent per
+    correction row. The books never block the correction itself.
+    """
+    db.execute("SAVEPOINT cost_journal")
+    try:
+        from desktop.utils.accounting_engine import D, post_journal, seed_chart_of_accounts
+        seed_chart_of_accounts(db)
+        amount = D(D(qty) * D(cost))
+        if amount <= 0:
+            db.execute("RELEASE cost_journal")
+            return
+        label = receipt or f"sale #{int(sale_id)}"
+        post_journal(
+            db,
+            [
+                {"account_code": "5000", "debit": amount, "memo": f"COGS added later {label} {name}"},
+                {"account_code": "3200", "credit": amount, "memo": f"Cost recorded for {name}"},
+            ],
+            description=f"Cost recorded later for {label}",
+            source_module="sales",
+            source_id=f"cost_recon:{int(recon_id)}",
+            entry_type="cost_correction",
+            username=username or "",
+        )
+        db.execute("RELEASE cost_journal")
+    except Exception:
+        # A half-written journal never stays behind; the cost record itself does.
+        db.execute("ROLLBACK TO cost_journal")
+        db.execute("RELEASE cost_journal")
+        import logging
+        logging.getLogger(__name__).warning("cost correction journal skipped", exc_info=True)
+
+
 def apply_cost(db, sale_id: int, product_id: int, unit_cost, reason: str,
                username: str, evidence: str = "") -> dict:
     """Record a cost for one product on one completed sale. Revenue stays as sold."""
@@ -234,6 +274,8 @@ def apply_cost(db, sale_id: int, product_id: int, unit_cost, reason: str,
         (int(sale_id), int(product_id), name, qty, None, cost, revenue,
          reason, evidence, username or "", now),
     )
+    recon_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    _post_cost_journal(db, recon_id, int(sale_id), receipt or "", name, qty, cost, username or "")
     fresh_total = db.execute("SELECT total FROM sales WHERE id=?", (int(sale_id),)).fetchone()
     return {
         "success": True,
