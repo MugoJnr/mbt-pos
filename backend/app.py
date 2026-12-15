@@ -894,6 +894,11 @@ def init_db():
         logger.exception('sale line cost backfill')
 
     db.commit()
+    try:
+        from desktop.utils.perf_indexes import ensure_perf_indexes
+        ensure_perf_indexes(db)
+    except Exception:
+        logger.exception('performance indexes')
     db.close()
     logger.info("Database initialized")
 

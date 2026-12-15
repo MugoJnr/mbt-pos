@@ -662,7 +662,7 @@ class AiAssistantPanel(QFrame):
 
     def refresh_theme(self):
         p = _copilot_colors()
-        self.setStyleSheet(
+        qss = (
             f"""
             QFrame#mbtCopilot {{ background:{p['bg']}; border-left:1px solid {p['border']}; }}
             QFrame#copilotHdr {{ background:{p['bg2']}; border-bottom:1px solid {p['border']}; }}
@@ -736,6 +736,10 @@ class AiAssistantPanel(QFrame):
             QScrollArea {{ background:transparent; border:none; }}
             """
         )
+        # Tab switches call this often. Re-applying an identical sheet re-polishes the
+        # whole panel (a visible stall on a big shop), so only apply it when it changed.
+        if self.styleSheet() != qss:
+            self.setStyleSheet(qss)
         for i in range(self._chat_lay.count()):
             w = self._chat_lay.itemAt(i).widget()
             if w and hasattr(w, 'refresh_theme'):

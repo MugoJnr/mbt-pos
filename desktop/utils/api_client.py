@@ -1351,6 +1351,13 @@ def _protect_audit_log(conn: sqlite3.Connection):
         audit_chain.startup_check(conn)
     except Exception:
         logger.warning('audit chain start-up check failed', exc_info=True)
+    try:
+        from desktop.utils.perf_indexes import ensure_perf_indexes
+        ensure_perf_indexes(conn)
+    except Exception:
+        logger.warning('performance indexes failed', exc_info=True)
+
+
 def _sale_day_expr(alias: str = '') -> str:
     """SQL: business/reporting day for a sale (sale_date or date(created_at))."""
     from desktop.utils.shop_time import sale_day_sql

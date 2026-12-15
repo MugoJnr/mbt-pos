@@ -88,6 +88,7 @@ from PyQt5.QtCore    import *
 from PyQt5.QtGui     import *
 
 from desktop.utils.api_client       import APIClient
+from desktop.utils.responsive import install_screen_fit, refresh_when_visible
 from desktop.utils.theme            import (
     MBT_STYLESHEET, C, ThemeManager, is_light_mode, ensure_fonts, qss_alpha,
     PADDING, RADIUS,
@@ -151,6 +152,17 @@ def _make_logo_label(max_w: int = 280, max_h: int = 140) -> QLabel:
     return lbl
 
 
+def _login_screen_height() -> int:
+    """Usable height of the screen the sign-in window opens on (0 if unknown)."""
+    try:
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            return int(screen.availableGeometry().height())
+    except Exception:
+        pass
+    return 0
+
+
 def _screen_for_widget(widget=None):
     """Screen the window is on, so sidebar width clamps to that monitor."""
     try:
@@ -183,7 +195,11 @@ class LoginDialog(QDialog):
         self.user_data = None
         self.setWindowTitle("MBT POS")
         self.setWindowIcon(icon)
-        self.setFixedSize(460, 630)
+        # 630 px tall does not fit a 600 px screen, or a 768 px laptop at 150%
+        # scaling (about 512 px). On a short screen the banner and spacing shrink.
+        avail_h = _login_screen_height()
+        self._compact = 0 < avail_h < 700
+        self.setFixedSize(460, 630 if not self._compact else max(440, min(630, avail_h - 48)))
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         # Inherit live QApplication ThemeManager sheet ? do NOT freeze a copy
         # (stale DARK QSS on the dialog caused light-mode hybrid on login).
@@ -198,7 +214,7 @@ class LoginDialog(QDialog):
         # Brand banner ? gradient wash + crisp logo
         banner = QWidget()
         banner.setObjectName("loginBrand")
-        banner.setFixedHeight(200)
+        banner.setFixedHeight(120 if self._compact else 200)
         banner.setStyleSheet(
             f"QWidget#loginBrand {{"
             f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
@@ -208,10 +224,10 @@ class LoginDialog(QDialog):
         )
         bl = QVBoxLayout(banner)
         bl.setAlignment(Qt.AlignCenter)
-        bl.setContentsMargins(24, 18, 24, 14)
-        bl.setSpacing(4)
+        bl.setContentsMargins(24, 8 if self._compact else 18, 24, 8 if self._compact else 14)
+        bl.setSpacing(2 if self._compact else 4)
 
-        logo = _make_logo_label(280, 130)
+        logo = _make_logo_label(*((200, 70) if self._compact else (280, 130)))
         brand = QLabel("MugoByte Technologies")
         brand.setObjectName("loginSubtitle")
         brand.setAlignment(Qt.AlignCenter)
@@ -233,8 +249,8 @@ class LoginDialog(QDialog):
         form.setObjectName("loginForm")
         form.setStyleSheet(f"QWidget#loginForm {{ background:{C['surface']}; }}")
         fl = QVBoxLayout(form)
-        fl.setContentsMargins(40, 28, 40, 28)
-        fl.setSpacing(14)
+        fl.setContentsMargins(40, 12 if self._compact else 28, 40, 12 if self._compact else 28)
+        fl.setSpacing(8 if self._compact else 14)
 
         self._msg = QLabel("Sign in to continue")
         self._msg.setObjectName("loginStatus")
@@ -1130,21 +1146,23 @@ class MainWindow(QMainWindow):
             sales = self._tabs['sales']
             if hasattr(sales, 'sale_completed') and hasattr(w, 'refresh'):
                 try:
-                    sales.sale_completed.connect(w.refresh)
+                    # Rebuilding the whole report after every sale froze the till for
+                    # 1 to 2 s on a big shop. Reports reloads itself in on_show().
+                    sales.sale_completed.connect(refresh_when_visible(w))
                 except Exception:
                     pass
         if tid == 'receipts' and 'sales' in self._tabs:
             sales = self._tabs['sales']
             if hasattr(sales, 'sale_completed') and hasattr(w, 'refresh'):
                 try:
-                    sales.sale_completed.connect(w.refresh)
+                    sales.sale_completed.connect(refresh_when_visible(w))   # reloads in on_show()
                 except Exception:
                     pass
         if tid == 'sales' and 'receipts' in self._tabs:
             receipts = self._tabs['receipts']
             if hasattr(w, 'sale_completed') and hasattr(receipts, 'refresh'):
                 try:
-                    w.sale_completed.connect(receipts.refresh)
+                    w.sale_completed.connect(refresh_when_visible(receipts))   # reloads in on_show()
                 except Exception:
                     pass
         return w
@@ -1243,10 +1261,13 @@ class MainWindow(QMainWindow):
         screen = _screen_for_widget(self)
         if screen is not None:
             available = screen.availableGeometry()
+            # Leave room for the title bar and borders. Without it a 600 px
+            # screen gets a 600 px minimum plus a title bar, so the window can
+            # neither maximize nor fit.
             if available.width() > 0:
-                want_w = min(want_w, available.width())
+                want_w = min(want_w, available.width() - 16)
             if available.height() > 0:
-                want_h = min(want_h, available.height())
+                want_h = min(want_h, available.height() - 40)
         return QSize(max(640, want_w), max(480, want_h))
 
     def _start_services(self):
@@ -3671,6 +3692,10 @@ def main():
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+    try:
+        install_screen_fit(app)
+    except Exception:
+        log.exception('screen fit not installed')
     try:
         from desktop.utils.qt_dispatch import install_ui_dispatcher
         install_ui_dispatcher(app)
