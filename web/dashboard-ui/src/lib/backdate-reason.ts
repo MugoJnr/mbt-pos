@@ -33,6 +33,12 @@ export function normalizeBackdateReason(reason: string) {
   return detail ? `Other: ${detail}` : "Other";
 }
 
+/** 3.1.116: "Other:" with nothing after it is still no reason. */
+export function backdateReasonMissing(reason: string) {
+  const text = normalizeBackdateReason(reason);
+  return text.length < 3 || text === "Other";
+}
+
 export function showsOtherReasonField(reason: string) {
   return catalogReasonValue(reason) === "Other" && Boolean(reason);
 }

@@ -48,7 +48,9 @@ class SaleLineTests(unittest.TestCase):
                 'total': 0,
             })
 
-    def test_supplied_name_is_not_replaced(self):
+    def test_supplied_name_follows_the_product(self):
+        # 3.1.116: a client-typed name no longer replaces the product's name on
+        # the receipt (QA sweep: "Fake Name" was stored). A batch label kept.
         line = fill_sale_line(self.db, {
             'product_id': 1,
             'product_name': 'Receipt name',
@@ -56,8 +58,16 @@ class SaleLineTests(unittest.TestCase):
             'unit_price': 10,
             'total': 10,
         })
-        self.assertEqual(line['product_name'], 'Receipt name')
+        self.assertEqual(line['product_name'], 'Audit Candle')
         self.assertEqual(line['sku'], 'QA-CANDLE')
+        batch = fill_sale_line(self.db, {
+            'product_id': 1,
+            'product_name': 'Audit Candle · B-001',
+            'quantity': 1,
+            'unit_price': 10,
+            'total': 10,
+        })
+        self.assertEqual(batch['product_name'], 'Audit Candle · B-001')
 
 
 if __name__ == '__main__':

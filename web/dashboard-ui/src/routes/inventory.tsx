@@ -27,6 +27,7 @@ import {
   type InventorySort,
 } from "@/lib/inventory-filters";
 import { wheelStep } from "@/lib/wheel-steps";
+import { backdateReasonMissing } from "@/lib/backdate-reason";
 
 export const Route = createFileRoute("/inventory")({
   component: Inventory,
@@ -280,6 +281,9 @@ function Inventory() {
   const [recvMsg, setRecvMsg] = useState("");
   const [recvBusy, setRecvBusy] = useState(false);
   const recvTokenRef = useRef("");
+  // 3.1.116: one token per adjustment attempt. The old token (product-date-qty)
+  // made a second, real adjustment to the same quantity look like a repeat.
+  const adjTokenRef = useRef("");
   const [recvLines, setRecvLines] = useState<
     { product_id: number | string; name: string; sku?: string; unit?: string; allow_decimal_qty?: number | null; quantity: number | string; unit_cost: number | null; sell_price?: number | null; rejected_qty?: number; ordered_qty?: number | null; explicit_zero?: boolean; allow_excess?: boolean; batch_code?: string; manufactured_on?: string; expires_on?: string; new_product?: { name: string; sku?: string; barcode?: string; unit?: string; category?: string; allow_decimal_qty?: number | null } | null }[]
   >([]);
@@ -922,8 +926,12 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                   setAdjMsg("Super-Admin PIN is required.");
                   return;
                 }
-                if (adjDate < shopTodayISO() && (adjBackdate.trim().length < 3 || adjBackdate.trim() === "Other")) {
+                if (adjDate < shopTodayISO() && backdateReasonMissing(adjBackdate)) {
                   setAdjMsg("Choose a reason for this past date. If you choose Other, write what happened.");
+                  return;
+                }
+                if (!adjReason.trim()) {
+                  setAdjMsg("Type why the stock is changing.");
                   return;
                 }
                 const current = Number(selectedProduct?.stock || 0);
@@ -936,15 +944,20 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 const res = await POST<any>(`/products/${adjId}/adjust`, {
                   new_qty: newQty,
                   expected_stock: current,
-                  reason: adjReason || "Correction",
+                  reason: adjReason.trim(),
                   pin: adjPin,
                   pin_username: adjPinUser,
                   business_date: adjDate,
                   backdate_reason: adjBackdate.trim(),
-                  client_token: `adj-${adjId}-${adjDate}-${newQty}`,
+                  client_token: adjTokenRef.current || (adjTokenRef.current = `adj-${crypto.randomUUID()}`),
                 });
-                if (res?.success) {
-                  setAdjMsg(`Stock adjusted: ${res.old_stock} → ${res.new_stock}.`);
+                // A reply (any reply) ends this attempt; a lost connection keeps the token so a retry is not doubled.
+                if (res) adjTokenRef.current = "";
+                if (res?.success && res?.duplicate) {
+                  setAdjMsg("That adjustment was already saved.");
+                  qc.invalidateQueries({ queryKey: ["products"] });
+                } else if (res?.success) {
+                  setAdjMsg(`Stock adjusted: ${res.old_stock ?? current} → ${res.new_stock ?? newQty}.`);
                   setAdjPin("");
                   qc.invalidateQueries({ queryKey: ["products"] });
                 } else if (res?.current_stock !== undefined) {
@@ -1659,7 +1672,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     setRecvMsg("Confirm the backdated delivery date. Stock is not received until a different administrator approves it.");
                     return;
                   }
-                  if (recvDate < shopTodayISO() && !canPostBusinessDay() && (recvBackdateReason.trim().length < 3 || recvBackdateReason.trim() === "Other")) {
+                  if (recvDate < shopTodayISO() && !canPostBusinessDay() && backdateReasonMissing(recvBackdateReason)) {
                     setRecvMsg("Choose a reason for this past date. If you choose Other, write what happened.");
                     return;
                   }
@@ -1904,7 +1917,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
               variant="primary"
               className="min-h-[44px]"
               onClick={async () => {
-                if (stocktakeDate < shopTodayISO() && (stocktakeBackdate.trim().length < 3 || stocktakeBackdate.trim() === "Other")) {
+                if (stocktakeDate < shopTodayISO() && backdateReasonMissing(stocktakeBackdate)) {
                   setStocktakeMsg("Choose a reason for this past stocktake date. If you choose Other, write what happened.");
                   return;
                 }
@@ -1957,8 +1970,18 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
             className="space-y-3 p-4"
             onSubmit={async (e) => {
               e.preventDefault();
-              const data = new FormData(e.currentTarget);
+              // Keep the form now: e.currentTarget is null after the await below.
+              const form = e.currentTarget;
+              const data = new FormData(form);
               const askProduct = products.find((p) => p.id === Number(data.get("product_id")));
+              if (!askProduct) {
+                setRecvMsg("Choose the product to adjust.");
+                return;
+              }
+              if (!String(data.get("requested_qty") || "").trim()) {
+                setRecvMsg(`Type the quantity ${askProduct.name} should have. It has ${askProduct.stock} now.`);
+                return;
+              }
               const asked = parseQuantity(String(data.get("requested_qty") || ""), askProduct?.unit, { allowZero: true, decimalQty: askProduct?.allow_decimal_qty });
               if ("error" in asked) {
                 setRecvMsg(asked.error.includes("whole units")
@@ -1971,9 +1994,9 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 requested_qty: asked.quantity,
                 reason: String(data.get("reason") || ""),
               });
-              setRecvMsg(res?.error || `${res?.request_number || "Request"} sent. Stock was not changed.`);
+              setRecvMsg(res?.error || `${res?.request_number || "Request"} sent: set ${askProduct.name} from ${askProduct.stock} to ${asked.quantity}. Stock was not changed.`);
               if (res?.success) {
-                e.currentTarget.reset();
+                form.reset();
                 qc.invalidateQueries({ queryKey: ["adjustment-requests"] });
               }
             }}
@@ -1981,12 +2004,13 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
             <div className="text-sm font-extrabold text-text">Ask for a stock adjustment</div>
             <div className="text-xs text-text2">This sends a request. It does not change stock.</div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <select name="product_id" aria-label="Product to adjust" className="h-11 rounded-xl border border-border bg-panel px-3 text-sm">
+              <select name="product_id" aria-label="Product to adjust" defaultValue="" required className="h-11 rounded-xl border border-border bg-panel px-3 text-sm">
+                <option value="" disabled>Choose a product</option>
                 {products.map((p) => (
                   <option key={p.id} value={p.id}>{p.name} (stock {p.stock})</option>
                 ))}
               </select>
-              <Input name="requested_qty" aria-label="Target quantity" type="number" min={0} step={adjustStep} defaultValue="0" className="h-11" />
+              <Input name="requested_qty" aria-label="Target quantity" type="number" min={0} step={adjustStep} placeholder="Quantity it should have" required className="h-11" />
               <Input name="reason" aria-label="Adjustment reason" placeholder="Reason" className="h-11" required />
             </div>
             <Button type="submit">Send request</Button>
@@ -2000,14 +2024,9 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
             {user?.role === "superadmin" ? (
               <div className="text-xs text-text2">Signed in as Super Admin. A reduction does not ask for the PIN again.</div>
             ) : (
-            <Input
-              type="password"
-              aria-label="Super-Admin PIN for this approval"
-              placeholder="Super-Admin PIN for a reduction"
-              value={reviewPin}
-              onChange={(e) => setReviewPin(e.target.value)}
-              className="h-11 max-w-xs"
-            />
+              // 3.1.116: the server lets only a signed-in Super Admin decide these,
+              // so do not offer a PIN box and buttons that can only fail.
+              <div className="text-xs text-text2">Only a Super Admin can approve or reject these. Ask them to sign in and decide.</div>
             )}
             {(requestsQ.data || []).length === 0 ? (
               <div className="text-sm text-text2">No pending requests.</div>
@@ -2017,14 +2036,15 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                   {row.request_number} · {row.product_name} · {row.current_stock} → {row.requested_qty}
                   <span className="text-text2"> · {row.reason} · {row.username || "Staff"} · {row.created_at || ""} · {row.status || "pending"}</span>
                 </span>
-                {user?.id != null && Number(row.user_id) === Number(user.id) ? (
+                {user?.role !== "superadmin" ? null : user?.id != null && Number(row.user_id) === Number(user.id) ? (
                   <span className="text-xs text-text2">You cannot approve your own request.</span>
                 ) : (
                 <span className="flex gap-2">
                   <Button
                     variant="secondary"
                     onClick={async () => {
-                      await POST(`/stock-adjustment-requests/${row.id}/review`, { decision: "rejected" });
+                      const res = await POST<any>(`/stock-adjustment-requests/${row.id}/review`, { decision: "rejected" });
+                      setRecvMsg(res?.error || `${row.request_number || "Request"} rejected. Stock was not changed.`);
                       qc.invalidateQueries({ queryKey: ["adjustment-requests"] });
                     }}
                   >Reject</Button>

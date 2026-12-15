@@ -29,6 +29,19 @@ export function setSession(token: string, user: MbtUser) {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
+export const SIGNED_OUT_KEY = "mbt-signed-out-notice";
+
+/** The message saved when a 401 sent the person back to the login screen (read once). */
+export function takeSignedOutNotice(): string {
+  try {
+    const msg = sessionStorage.getItem(SIGNED_OUT_KEY) || "";
+    sessionStorage.removeItem(SIGNED_OUT_KEY);
+    return msg;
+  } catch {
+    return "";
+  }
+}
+
 export function clearSession() {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
@@ -67,6 +80,16 @@ export async function api<T = any>(
   const data = (await r.json().catch(() => ({}))) as T & { error?: string };
   if (r.status === 401 && !noAuth) {
     clearSession();
+    // 3.1.116: say why the login screen appeared. Forms that keep a draft
+    // (the return dialog) restore it after the person signs in again.
+    try {
+      sessionStorage.setItem(
+        SIGNED_OUT_KEY,
+        "Your sign-in ended (for example your account was changed). Sign in again. Any return you were typing is kept.",
+      );
+    } catch {
+      /* storage unavailable: still reload */
+    }
     if (typeof window !== "undefined") window.location.reload();
     return null;
   }

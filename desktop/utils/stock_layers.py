@@ -145,9 +145,11 @@ def consume_fifo(db, product_id: int, qty: float, sale_id=None, reference: str =
         take = round(take, 4)
         if take <= 0:
             continue
+        # 3.1.116: float dust tolerance, as in consume_available_cost.
         changed = db.execute(
-            "UPDATE cost_layers SET remaining_qty=remaining_qty-? WHERE id=? AND remaining_qty>=?",
-            (take, row[0], take),
+            "UPDATE cost_layers SET remaining_qty=CASE WHEN remaining_qty-?<? THEN 0 "
+            "ELSE remaining_qty-? END WHERE id=? AND remaining_qty>=?-?",
+            (take, LAYER_DUST, take, row[0], take, LAYER_DUST),
         )
         if changed.rowcount != 1:
             return {'error': 'That batch was already used by another sale.'}
@@ -164,6 +166,10 @@ def consume_fifo(db, product_id: int, qty: float, sale_id=None, reference: str =
     if left > 0.0001:
         return {'error': 'Insufficient cost layers'}
     return {'success': True, 'cogs': cogs, 'uses': uses}
+
+
+# Quantities are kept to 4 decimals; anything under half a step is float dust.
+LAYER_DUST = 0.00005
 
 
 def consume_available_cost(db, product_id: int, qty: float, sale_id=None, reference: str = '',
@@ -183,29 +189,37 @@ def consume_available_cost(db, product_id: int, qty: float, sale_id=None, refere
     uses = []
     skipped = set()
     while left > 0.0001:
+        # 3.1.116: a batch left with float dust (e.g. 2.8e-17 after seven 0.1 kg
+        # sales) used to be picked first, round to a zero take and stop the loop,
+        # so every later sale of the product went uncosted. Batches below half of
+        # the 4-decimal step are treated as empty.
         row = db.execute(
             "SELECT id, remaining_qty, unit_cost FROM cost_layers "
-            "WHERE product_id=? AND remaining_qty>0 ORDER BY created_at, id LIMIT 1",
-            (int(product_id),),
+            "WHERE product_id=? AND remaining_qty>=? ORDER BY created_at, id LIMIT 1",
+            (int(product_id), LAYER_DUST),
         ).fetchone()
         if not row:
             break
         if row[0] in skipped:
             row = db.execute(
                 "SELECT id, remaining_qty, unit_cost FROM cost_layers "
-                "WHERE product_id=? AND remaining_qty>0 AND id NOT IN (%s) "
+                "WHERE product_id=? AND remaining_qty>=? AND id NOT IN (%s) "
                 "ORDER BY created_at, id LIMIT 1" % ",".join("?" * len(skipped)),
-                (int(product_id), *skipped),
+                (int(product_id), LAYER_DUST, *skipped),
             ).fetchone()
             if not row:
                 break
         take = round(min(left, float(row[1] or 0)), 4)
         if take <= 0:
-            break
+            skipped.add(row[0])
+            continue
+        # Take what was asked even when the batch holds 0.09999999999999998 for a
+        # 0.1 request, and leave 0 rather than new dust behind.
         changed = db.execute(
-            "UPDATE cost_layers SET remaining_qty=remaining_qty-? "
-            "WHERE id=? AND remaining_qty>=?",
-            (take, row[0], take),
+            "UPDATE cost_layers SET remaining_qty=CASE WHEN remaining_qty-?<? THEN 0 "
+            "ELSE remaining_qty-? END "
+            "WHERE id=? AND remaining_qty>=?-?",
+            (take, LAYER_DUST, take, row[0], take, LAYER_DUST),
         )
         if changed.rowcount != 1:
             skipped.add(row[0])
@@ -298,9 +312,11 @@ def consume_layer(db, layer_id: int, qty: float, sale_id=None, reference: str = 
     if not layer:
         return {'error': 'Cost batch was not found.'}
     unit_cost = float(layer[3])
+    # 3.1.116: float dust tolerance, as in consume_available_cost.
     changed = db.execute(
-        "UPDATE cost_layers SET remaining_qty=remaining_qty-? WHERE id=? AND remaining_qty>=?",
-        (need, int(layer_id), need),
+        "UPDATE cost_layers SET remaining_qty=CASE WHEN remaining_qty-?<? THEN 0 "
+        "ELSE remaining_qty-? END WHERE id=? AND remaining_qty>=?-?",
+        (need, LAYER_DUST, need, int(layer_id), need, LAYER_DUST),
     )
     if changed.rowcount != 1:
         return {'error': 'That batch was already used by another sale.'}

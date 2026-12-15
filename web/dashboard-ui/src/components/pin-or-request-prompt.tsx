@@ -7,11 +7,17 @@ import { registerCapabilityChoiceHandler, type CapabilityChoice, type Capability
  * PIN to run it now, or send it to Requests for approval. Nothing has run or
  * been queued until the person chooses.
  */
+/** "sales.refund" -> "Activity: sales refund" so the person knows what the PIN is for. */
+function actionLabel(action: string) {
+  return "Activity: " + action.replace(/[._]+/g, " ").trim();
+}
+
 export function PinOrRequestPrompt() {
   const [info, setInfo] = useState<CapabilityPromptInfo | null>(null);
   const [pin, setPin] = useState("");
   const [pinUser, setPinUser] = useState("");
   const [usePin, setUsePin] = useState(false);
+  const [missing, setMissing] = useState("");
   const resolver = useRef<((choice: CapabilityChoice | null) => void) | null>(null);
 
   useEffect(() => {
@@ -19,6 +25,7 @@ export function PinOrRequestPrompt() {
       resolver.current?.(null);
       resolver.current = resolve;
       setPin("");
+      setMissing("");
       setUsePin(Boolean(next.error));
       setInfo(next);
     }));
@@ -38,6 +45,7 @@ export function PinOrRequestPrompt() {
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="Admin PIN or Request">
       <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-xl">
         <div className="text-[11px] font-bold uppercase tracking-wide text-text2">Admin PIN or Request</div>
+        {info.action ? <p className="text-sm font-semibold text-text">{actionLabel(info.action)}</p> : null}
         <p className="text-sm text-text">{info.message}</p>
         {info.error ? <p className="rounded-lg bg-err/10 px-3 py-2 text-sm text-err">{info.error}</p> : null}
         {usePin ? (
@@ -45,16 +53,20 @@ export function PinOrRequestPrompt() {
             className="space-y-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (!pin.trim()) return;
+              // 3.1.116: say which part is missing instead of a generic "not accepted".
+              if (!pinUser.trim()) return setMissing("Enter the Super Admin's username.");
+              if (!pin.trim()) return setMissing("Enter that Super Admin's PIN.");
+              setMissing("");
               finish({ pin: pin.trim(), pin_username: pinUser.trim() });
             }}
           >
             <Input value={pinUser} onChange={(e) => setPinUser(e.target.value)} placeholder="Super Admin username" aria-label="Super Admin username" autoComplete="off" />
             <Input type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super Admin PIN" aria-label="Super Admin PIN" autoComplete="off" autoFocus />
+            {missing ? <p className="text-sm text-err" role="alert">{missing}</p> : null}
             <div className="flex flex-wrap justify-end gap-2">
               <Button type="button" variant="ghost" onClick={() => finish(null)}>Cancel</Button>
               <Button type="button" variant="secondary" onClick={() => finish({ queue: true })}>Send to Requests</Button>
-              <Button type="submit" variant="primary" disabled={!pin.trim()}>Run now with PIN</Button>
+              <Button type="submit" variant="primary">Run now with PIN</Button>
             </div>
           </form>
         ) : (

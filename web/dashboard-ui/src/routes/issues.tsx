@@ -145,6 +145,7 @@ function RepairForm({ issue, onDone }: { issue: Issue; onDone: () => void }) {
           : issue.rule_code === "BACKUP-UNVERIFIED" ? "Mark backup failed"
           : issue.rule_code === "PERM-DRIFT" ? "Remove permission"
           : issue.rule_code === "ACCT-UNBALANCED" ? "Post adjusting journal"
+          : issue.rule_code === "ACCT-SALE-NO-JOURNAL" ? "Post sale journal"
           : "Save correction"}
       </Button>
     </div>

@@ -9,6 +9,8 @@ import { SaleDocumentPanel } from "@/components/sale-document-panel";
 import { GET, POST, getUser } from "@/lib/api";
 import { BusinessDateField, canPostBusinessDay } from "@/components/business-date-field";
 import { KES, shopTodayISO } from "@/lib/format";
+import { backdateReasonMissing } from "@/lib/backdate-reason";
+import { MONEY_HINT, parseMoney } from "@/lib/money";
 
 export const Route = createFileRoute("/debt")({
   component: Debt,
@@ -69,9 +71,11 @@ function CollectPanel({
   const token = useRef("");
   if (!token.current) token.current = crypto.randomUUID();
 
+  // 3.1.116: amounts typed as 1,500 or KES 500 are read, not dropped.
+  const manualBad = () => mode === "manual" && Object.values(manual).some((v) => parseMoney(v) === null);
   const methods = () => {
-    const total = Number(amount);
-    const second = Number(method2Amount || 0);
+    const total = parseMoney(amount) || 0;
+    const second = parseMoney(method2Amount || 0) || 0;
     if (method2 && second > 0) {
       return [
         { method, amount: Math.round((total - second) * 100) / 100 },
@@ -82,13 +86,13 @@ function CollectPanel({
   };
 
   async function loadPreview() {
-    const total = Number(amount);
+    const total = parseMoney(amount) ?? NaN;
     if (!Number.isFinite(total) || total <= 0) {
       setPreview(null);
       return;
     }
     const allocations = mode === "manual"
-      ? ordered.filter((inv) => Number(manual[inv.id]) > 0).map((inv) => ({ invoice_id: inv.id, amount: Number(manual[inv.id]) }))
+      ? ordered.filter((inv) => (parseMoney(manual[inv.id]) || 0) > 0).map((inv) => ({ invoice_id: inv.id, amount: parseMoney(manual[inv.id]) || 0 }))
       : [];
     const res = await POST<any>(`/debt/customers/${customerId}/preview`, {
       amount: total,
@@ -114,7 +118,15 @@ function CollectPanel({
 
   async function save() {
     if (busy) return;
-    const total = Number(amount);
+    const total = parseMoney(amount) ?? NaN;
+    if (parseMoney(amount) === null) {
+      setError(MONEY_HINT);
+      return;
+    }
+    if (manualBad()) {
+      setError("One of the amounts per invoice is not a number. " + MONEY_HINT);
+      return;
+    }
     if (!Number.isFinite(total) || total <= 0) {
       setError("Enter the amount received.");
       return;
@@ -122,7 +134,7 @@ function CollectPanel({
     setBusy(true);
     setError("");
     const allocations = mode === "manual"
-      ? ordered.filter((inv) => Number(manual[inv.id]) > 0).map((inv) => ({ invoice_id: inv.id, amount: Number(manual[inv.id]) }))
+      ? ordered.filter((inv) => (parseMoney(manual[inv.id]) || 0) > 0).map((inv) => ({ invoice_id: inv.id, amount: parseMoney(manual[inv.id]) || 0 }))
       : [];
     const res = await POST<any>(`/debt/customers/${customerId}/collect`, {
       amount: total,
@@ -404,14 +416,15 @@ function Debt() {
   const payToken = useRef("");
   async function collect() {
     setPayError("");
-    const amount = Number(payAmount);
+    const amount = parseMoney(payAmount) ?? NaN;
     if (!payId) return setPayError("Choose an open invoice.");
+    if (parseMoney(payAmount) === null) return setPayError(MONEY_HINT);
     if (!Number.isFinite(amount) || amount <= 0) return setPayError("Payment must be greater than zero.");
     if (payDate > shopTodayISO()) return setPayError("Future payment dates are not allowed.");
     if (payDate < shopTodayISO() && !payDateConfirmed) {
       return setPayError("Confirm the backdated date. The payment is not posted until a different administrator approves it.");
     }
-    if (payDate < shopTodayISO() && !canPostBusinessDay() && (payBackdate.trim().length < 3 || payBackdate.trim() === "Other")) {
+    if (payDate < shopTodayISO() && !canPostBusinessDay() && backdateReasonMissing(payBackdate)) {
       return setPayError("Choose a reason for this past date. If you choose Other, write what happened.");
     }
     if (!payToken.current) payToken.current = crypto.randomUUID();
@@ -744,7 +757,7 @@ function SupplierDebts({ currency }: { currency: string }) {
             setMsg("Confirm the backdated date. The payment is not posted until a different administrator approves it.");
             return;
           }
-          if (paidOn < shopTodayISO() && !canPostBusinessDay() && (paidBackdate.trim().length < 3 || paidBackdate.trim() === "Other")) {
+          if (paidOn < shopTodayISO() && !canPostBusinessDay() && backdateReasonMissing(paidBackdate)) {
             setMsg("Choose a reason for this past date. If you choose Other, write what happened.");
             return;
           }
@@ -928,7 +941,11 @@ function ResolutionPanel({ currency, invoices }: { currency: string; invoices: a
   function askWriteOff() {
     setError("");
     setMessage("");
-    const amount = Number(writeAmount);
+    const amount = parseMoney(writeAmount) ?? NaN;
+    if (parseMoney(writeAmount) === null) {
+      setError(MONEY_HINT);
+      return;
+    }
     if (!(amount > 0) || amount - outstanding > 0.001) {
       setError("Enter an amount up to the outstanding balance.");
       return;
@@ -944,7 +961,7 @@ function ResolutionPanel({ currency, invoices }: { currency: string; invoices: a
     setBusy(true);
     try {
       const res = await POST<any>(`/debts/${invoiceId}/write-off`, {
-        amount: Number(writeAmount),
+        amount: parseMoney(writeAmount) || 0,
         reason: reason.trim(),
         pin,
         client_token: crypto.randomUUID(),
@@ -1096,7 +1113,7 @@ function ResolutionPanel({ currency, invoices }: { currency: string; invoices: a
       {confirming === "writeoff" ? (
         <div className="rounded-lg border border-gold/50 bg-gold/10 p-3 text-sm space-y-2">
           <div className="font-extrabold">Confirm write-off</div>
-          <div>Current debt {KES(outstanding, currency)}. Write-off {KES(Number(writeAmount), currency)}. New debt {KES(Math.max(0, outstanding - Number(writeAmount)), currency)}.</div>
+          <div>Current debt {KES(outstanding, currency)}. Write-off {KES(parseMoney(writeAmount) || 0, currency)}. New debt {KES(Math.max(0, outstanding - (parseMoney(writeAmount) || 0)), currency)}.</div>
           <div>The sale stays valid. No repayment is recorded. Stock is not restored.</div>
           <Button disabled={busy} onClick={confirmWriteOff}>{busy ? "Saving…" : "Confirm write-off"}</Button>
         </div>

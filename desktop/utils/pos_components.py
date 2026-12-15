@@ -2570,7 +2570,17 @@ class SummaryCard(QFrame):
                 f"color:{C.get('gold_lt', gold)};font-size:{flash_px}px;font-weight:900;"
                 f"background:transparent;")
             self._tot_lbl.setStyleSheet(flash)
-            QTimer.singleShot(160, lambda: self._tot_lbl.setStyleSheet(base))
+            label = self._tot_lbl
+
+            def _restore():
+                # 3.1.116: the cart can close within 160 ms (sale saved); the
+                # label is then gone and setStyleSheet raised in the event loop.
+                try:
+                    label.setStyleSheet(base)
+                except RuntimeError:
+                    pass
+
+            QTimer.singleShot(160, _restore)
         except Exception:
             pass
 

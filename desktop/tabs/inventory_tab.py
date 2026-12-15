@@ -1079,6 +1079,21 @@ class InventoryTab(QWidget):
         qty.setSingleStep(0.01)
         reason = QLineEdit()
         reason.setPlaceholderText('Why should stock change?')
+        # 3.1.116: start at the product's current stock, not 0, so pressing
+        # Send without typing never asks to empty the shelf.
+        by_id = {p.get('id'): p for p in (self.products or [])}
+
+        def _current(pid):
+            try:
+                return float((by_id.get(pid) or {}).get('stock') or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _sync_qty(_index=None):
+            qty.setValue(_current(prod.currentData()))
+
+        prod.currentIndexChanged.connect(_sync_qty)
+        _sync_qty()
         form.addRow('Product', prod)
         form.addRow('Target quantity', qty)
         form.addRow('Reason', reason)
@@ -1093,6 +1108,19 @@ class InventoryTab(QWidget):
         def send():
             if not reason.text().strip():
                 QMessageBox.warning(dlg, 'Required', 'Enter a reason.'); return
+            now = _current(prod.currentData())
+            if abs(qty.value() - now) < 1e-9:
+                QMessageBox.warning(
+                    dlg, 'Required',
+                    'Type the quantity the product should have. It is the same as the stock now.')
+                return
+            name = (by_id.get(prod.currentData()) or {}).get('name') or 'this product'
+            if QMessageBox.question(
+                dlg, 'Send request',
+                f"Ask to set {name} from {now:g} to {qty.value():g}?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
             result = self.api.request_stock_adjustment(
                 prod.currentData(), qty.value(), reason.text().strip(),
             )

@@ -440,7 +440,8 @@ function POS() {
       return;
     }
     const reason = window.prompt("Why is this batch being sold first?");
-    if (!reason || reason.trim().length < 3) {
+    if (reason == null) return; // 3.1.116: Cancel stops quietly.
+    if (reason.trim().length < 3) {
       toast.error("Enter a reason. The batch was not chosen.");
       return;
     }

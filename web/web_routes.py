@@ -3912,6 +3912,39 @@ def stock_receipt_rows(db, limit=300):
     return out
 
 
+_RECEIPT_MONEY_FIELDS = (
+    'grand_total', 'outstanding', 'amount_paid', 'subtotal', 'total_cost', 'extra_cost',
+    'line_cost', 'purchase_unit_cost', 'extra_unit_cost', 'payments',
+)
+
+
+def _hide_receipt_cost(payload, user=None):
+    """Delivery cost hidden from people without the cost right (3.1.116).
+
+    Unit costs were removed, but a delivery total divided by its quantity is the
+    buying price, so totals go too unless the person may see supplier balances.
+    """
+    if _sees_cost():
+        return payload
+    from desktop.utils.security import has_permission, redact_cost_fields
+    redact_cost_fields(payload)
+    if has_permission(user or getattr(g, 'current_user', None) or {}, 'supplier.view'):
+        return payload
+
+    def strip(item):
+        if isinstance(item, list):
+            for row in item:
+                strip(row)
+        elif isinstance(item, dict):
+            for key in _RECEIPT_MONEY_FIELDS:
+                item.pop(key, None)
+            for key in ('lines', 'items', 'receipts'):
+                if isinstance(item.get(key), list):
+                    strip(item[key])
+    strip(payload)
+    return payload
+
+
 @web.route('/api/cloud/analytics/stock-receipts', methods=['GET'])
 def cloud_analytics_stock_receipts():
     """Supplier receipts for the owner portal. This till returns its own saved receipts."""
@@ -3936,7 +3969,7 @@ def cloud_analytics_stock_receipts():
         if 'inventory' not in _user_tabs():
             return jsonify({'error': 'Inventory access required'}), 403
         return jsonify({
-            'receipts': stock_receipt_rows(_get_db()),
+            'receipts': _hide_receipt_cost(stock_receipt_rows(_get_db())),
             'source': 'till',
         })
 
@@ -3952,10 +3985,7 @@ def list_stock_receipts():
         if 'inventory' not in _user_tabs():
             return jsonify({'error': 'Inventory access required'}), 403
         rows = stock_receipt_rows(_get_db())
-        if not _sees_cost():
-            from desktop.utils.security import redact_cost_fields
-            redact_cost_fields(rows)
-        return jsonify(rows)
+        return jsonify(_hide_receipt_cost(rows))
 
     return _inner()
 
@@ -4814,9 +4844,16 @@ def get_stock_receipt_http(rid):
 
     @token_required
     def _inner():
+        # 3.1.116: this had no access check, so any login could read a delivery.
+        user = g.current_user or {}
+        from desktop.utils.security import has_permission
+        if 'inventory' not in _user_tabs(user) and not has_permission(user, 'supplier.view'):
+            return jsonify({'error': 'Inventory access required'}), 403
         api = _inventory_api()
         result = api.get_stock_receipt(int(rid))
         code = 200 if not result.get('error') else int(result.get('status') or 404)
+        if not result.get('error'):
+            _hide_receipt_cost(result, user)
         return jsonify(result), code
 
     return _inner()
@@ -5004,6 +5041,14 @@ def _inventory_api():
     api._role = (user.get('role') or '').lower()
     api._user_id = user.get('id')
     api._username = user.get('username') or user.get('full_name') or 'web'
+    # 3.1.116: delivery void/return send a Super Admin PIN; each Super Admin has
+    # their own, so whose PIN it is comes with it (as on receipts and requests).
+    try:
+        body = request.get_json(silent=True) if request.method == 'POST' else None
+        if isinstance(body, dict) and body.get('pin_username'):
+            api._authoriser_username = str(body.get('pin_username') or '').strip()
+    except Exception:
+        pass
     return api
 
 
@@ -6271,7 +6316,18 @@ def list_approvals():
             f"created_at DESC LIMIT 200",
             params,
         ).fetchall()
-        return jsonify({'approvals': _trs(rows)})
+        out = _trs(rows)
+        # 3.1.116: a pending request past its 24-hour window can no longer be
+        # approved (execute_approval refuses it). Say so in the list instead of
+        # showing it as an ordinary pending request. The stored status is unchanged.
+        try:
+            from desktop.utils.api_client import APIClient
+            for row, item in zip(rows, out):
+                if str(item.get('status') or '').lower() in ('pending', 'escalated'):
+                    item['expired'] = bool(APIClient._approval_is_expired(None, row))
+        except Exception:
+            pass
+        return jsonify({'approvals': out})
     return _inner()
 
 
@@ -6297,6 +6353,14 @@ def create_approval():
             amount = finite_float(data.get('amount') or 0)
         except (TypeError, ValueError):
             return jsonify({'error': 'Amount must be a number.'}), 400
+        # 3.1.116: negative or absurd amounts were queued (and a refund or an
+        # expense of -5 or 1e13 waited for approval).
+        if amount < 0:
+            return jsonify({'error': 'Amount cannot be negative.'}), 400
+        if atype in ('refund', 'expense') and amount <= 0:
+            return jsonify({'error': 'Enter an amount greater than zero.'}), 400
+        if amount > 10_000_000:
+            return jsonify({'error': 'Amount cannot be more than 10,000,000. Check the amount.'}), 400
         user = g.current_user
         if (user.get('role') or '').lower() == 'superadmin':
             from desktop.utils.api_client import APIClient
@@ -8041,6 +8105,17 @@ def _finance_api():
     return api
 
 
+def _finance_post_status(result) -> int:
+    """3.1.116: a past-dated expense, transfer or journal parked for approval
+    is not an error. It used to come back as HTTP 400 with a pending body."""
+    if isinstance(result, dict):
+        if result.get('success'):
+            return 201
+        if result.get('pending_approval') and not result.get('error'):
+            return 202
+    return 400
+
+
 def _finance_json(result, ok_status=200):
     from flask import jsonify
     if isinstance(result, dict) and result.get('error') and not result.get('success'):
@@ -8080,7 +8155,7 @@ def finance_expenses_http():
                 request.args.get('start'), request.args.get('end'),
             ))
         result = api.accounting_create_expense(request.json or {})
-        return _finance_json(result, 201 if result.get('success') else 400)
+        return _finance_json(result, _finance_post_status(result))
 
     return _inner()
 
@@ -8107,7 +8182,7 @@ def finance_transfer_http():
     @token_required
     def _inner():
         result = _finance_api().accounting_create_transfer(request.json or {})
-        return _finance_json(result, 201 if result.get('success') else 400)
+        return _finance_json(result, _finance_post_status(result))
 
     return _inner()
 
@@ -8124,7 +8199,7 @@ def finance_journals_http():
                 request.args.get('start'), request.args.get('end'),
             ))
         result = api.accounting_post_manual(request.json or {})
-        return _finance_json(result, 201 if result.get('success') else 400)
+        return _finance_json(result, _finance_post_status(result))
 
     return _inner()
 

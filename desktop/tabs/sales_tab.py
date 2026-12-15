@@ -3410,6 +3410,15 @@ class SalesTab(QWidget):
                 sale_payload['customer_id'] = cust_id
             if variance_payload:
                 sale_payload['variance'] = variance_payload
+            # 3.1.116: a till left open past midnight still held yesterday, so
+            # the first sale of the day was treated as backdated and refused.
+            # The same check as on_show moves a day that was "today" forward;
+            # a past day someone chose on purpose stays.
+            try:
+                self._ensure_business_day_current()
+                sale_payload['sale_date'] = self._business_day_iso()
+            except Exception:
+                pass
             if self._submit_cashier_backdate(sale_payload, cust_id):
                 return
             prompt_state = getattr(self, '_mpesa_prompt_state', '')
@@ -3487,6 +3496,14 @@ class SalesTab(QWidget):
                     pass
                 self._sale_token = ''
                 StateResetManager.reset_pos(self, cfg, force_walk_in=True)
+                # 3.1.116: a manager or admin who recorded a past-day sale went
+                # straight through, and the till stayed on that day with the
+                # earlier cart still stashed. Return to today and that cart.
+                if getattr(self, '_stashed_cart', None) is not None:
+                    try:
+                        self._exit_backdate_mode(restore=True)
+                    except Exception:
+                        pass
                 self.sale_completed.emit()
             else:
                 err = (res or {}).get('error') if isinstance(res, dict) else None
@@ -3547,7 +3564,9 @@ class SalesTab(QWidget):
         if not ok:
             return
         reason, ok = QInputDialog.getText(self, 'Reason', 'Why is this batch being sold first?')
-        if not ok or len(str(reason).strip()) < 3:
+        if not ok:
+            return  # 3.1.116: Cancel stops quietly; only a short reason is an error.
+        if len(str(reason).strip()) < 3:
             soft_warn(self, 'Enter a reason. The batch was not chosen.')
             return
         result = self.api.quote_batch_override(

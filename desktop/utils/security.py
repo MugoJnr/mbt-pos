@@ -666,6 +666,15 @@ def verify_superadmin_pin(pin: str, api, parent_widget=None,
         return False
 
 
+def _pin_entry_missing(parent_widget, message: str) -> None:
+    """3.1.116: OK pressed with an empty username or PIN says so instead of closing silently."""
+    try:
+        from PyQt5.QtWidgets import QMessageBox
+        QMessageBox.warning(parent_widget, 'Super-Admin Authorization', message)
+    except Exception:
+        pass
+
+
 def collect_superadmin_pin(api, parent_widget=None, reason='') -> str:
     """Return a verified Super-Admin PIN, or an empty string if it was not accepted.
 
@@ -687,12 +696,18 @@ def collect_superadmin_pin(api, parent_widget=None, reason='') -> str:
     username, ok = QInputDialog.getText(
         parent_widget, 'Super-Admin Authorization', 'Super Admin username',
     )
-    if not ok or not str(username).strip():
+    if not ok:
+        return ''  # Cancel: the person chose to stop; no message.
+    if not str(username).strip():
+        _pin_entry_missing(parent_widget, 'Enter the Super Admin username. Nothing was done.')
         return ''
     pin, ok = QInputDialog.getText(
         parent_widget, 'Super-Admin Authorization', prompt,
         QLineEdit.Password)
-    if not ok or not pin:
+    if not ok:
+        return ''
+    if not pin:
+        _pin_entry_missing(parent_widget, 'Enter that Super Admin PIN. Nothing was done.')
         return ''
     setattr(api, '_authoriser_username', str(username).strip())
     if not verify_superadmin_pin(pin, api, parent_widget, log_attempt=True, username=str(username).strip()):
@@ -1188,21 +1203,70 @@ def _known_prices(db, product_id) -> set:
     return prices
 
 
+RECENT_PRICE_HOURS = 24
+
+
 def _recent_sold_prices(db, product_id) -> set:
     """Prices this shop already charged for the product (copied or held sales,
     a cart opened before a price change). Read only when a line does not match
-    the shelf or a batch price, and only for people without price changes."""
+    the shelf or a batch price, and only for people without price changes.
+
+    3.1.116: only sales from the last 24 hours that were not voided count. Any
+    price ever charged in the last 500 lines let a locked-down cashier sell at
+    a one-off price an owner gave months ago (price laundering)."""
     prices = set()
     try:
+        from datetime import timedelta
+        from desktop.utils.shop_time import shop_now
+        now = shop_now().replace(tzinfo=None, microsecond=0)
+        cutoff = (now - timedelta(hours=RECENT_PRICE_HOURS)).strftime('%Y-%m-%d %H:%M:%S')
         for row in db.execute(
-            "SELECT unit_price FROM sale_items WHERE product_id=? ORDER BY id DESC LIMIT 500",
-            (product_id,),
+            "SELECT si.unit_price FROM sale_items si JOIN sales s ON s.id=si.sale_id "
+            "WHERE si.product_id=? AND s.created_at>=? "
+            "AND COALESCE(s.status, 'completed')<>'voided' "
+            "ORDER BY si.id DESC LIMIT 500",
+            (product_id, cutoff),
         ).fetchall():
             if row[0] is not None:
                 prices.add(round(float(row[0]), 2))
     except Exception:
         pass
     return prices
+
+
+def _price_cut_cap_denial(user: dict, db, data: dict, gross: float, discount: float) -> str:
+    """A person with a discount limit cannot get round it by typing a lower price (3.1.116).
+
+    People allowed to change prices keep that right. When they also have a
+    discount limit, a line priced below every shelf and batch price counts as
+    a discount against the catalogue value of the sale. No limit, no change.
+    """
+    cap = discount_limit_pct(user)
+    if cap is None:
+        return ''
+    cut = 0.0
+    for item in data.get('items') or []:
+        if not isinstance(item, dict) or not item.get('product_id'):
+            continue
+        try:
+            price = round(float(item.get('unit_price', item.get('price', 0)) or 0), 2)
+            qty = float(item.get('quantity', item.get('qty', 1)) or 0)
+        except (TypeError, ValueError):
+            continue
+        known = _known_prices(db, item.get('product_id'))
+        if not known or any(abs(price - p) <= 0.005 for p in known):
+            continue
+        floor = min(known)
+        if price < floor:
+            cut += (floor - price) * qty
+    if cut <= 0.005:
+        return ''
+    catalogue = gross + cut
+    allowed = round(catalogue * cap / 100.0, 2)
+    if discount + cut > allowed + 0.009:
+        return (f'Your discount limit is {cap:g}% ({allowed:,.2f} on this sale). '
+                'A lower price counts as a discount. Ask a manager.')
+    return ''
 
 
 def sale_pricing_denial(user: dict, db, data: dict) -> str:
@@ -1219,7 +1283,7 @@ def sale_pricing_denial(user: dict, db, data: dict) -> str:
     if why:
         return why
     if has_permission(user, 'sales.price_override'):
-        return ''
+        return _price_cut_cap_denial(user, db, data, gross, discount)
     for item in data.get('items') or []:
         if not isinstance(item, dict) or not item.get('product_id'):
             continue

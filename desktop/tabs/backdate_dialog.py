@@ -540,7 +540,9 @@ class BackdateDialog(QDialog):
             self, 'Disapprove approved sale', 'Why is this approved sale being reversed?',
         )
         reason = (reason or '').strip()
-        if not ok or len(reason) < 3:
+        if not ok:
+            return  # 3.1.116: Cancel stops quietly; only a short reason is an error.
+        if len(reason) < 3:
             QMessageBox.warning(self, 'Backdating', 'Enter a reason of at least 3 characters.')
             return
         if QMessageBox.question(
@@ -571,7 +573,9 @@ class BackdateDialog(QDialog):
         prompt = 'Why is this request being rejected?' if action == 'reject' else 'What should the cashier correct?'
         reason, ok = QInputDialog.getText(self, 'Backdating', prompt)
         reason = (reason or '').strip()
-        if not ok or len(reason) < 3:
+        if not ok:
+            return  # 3.1.116: Cancel stops quietly; only a short reason is an error.
+        if len(reason) < 3:
             QMessageBox.warning(self, 'Backdating', 'Enter a reason of at least 3 characters.')
             return
         if action == 'reject':
