@@ -82,7 +82,9 @@ a = Analysis(
         'openpyxl', 'openpyxl.styles', 'openpyxl.utils',
         'openpyxl.chart', 'openpyxl.chart.bar_chart', 'et_xmlfile',
         'pypdf', 'pypdf._writer', 'pypdf._encryption',
-        'pyzipper', 'pycryptodomex',
+        # pycryptodomex is the pip name; its import name is Cryptodome (used by
+        # pyzipper for AES report zips). The pip name logged 'Hidden import not found'.
+        'pyzipper', 'Cryptodome',
         'msoffcrypto', 'msoffcrypto.format.ooxml', 'msoffcrypto.method.ecma376_agile',
         'olefile',
         'flask', 'flask_cors', 'werkzeug', 'werkzeug.utils',

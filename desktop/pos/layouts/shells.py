@@ -406,6 +406,12 @@ def _apply_layout_shell_inner(tab, lid: str, shell, safe_show, hide_orphan_pos_f
         hide_orphan_pos_flashes(tab)
     except Exception:
         pass
+    # Short screens: fit the Classic / Explorer checkout column (no-op when tall).
+    try:
+        from desktop.pos import rail_fit
+        rail_fit.install(tab)
+    except Exception:
+        pass
     return lid
 
 

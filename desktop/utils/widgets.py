@@ -636,6 +636,18 @@ class _BatchedHeader(QHeaderView):
                 return self._mbt_saved[int(index)]
         return super().sectionResizeMode(index)
 
+    # Sizing every row to its contents measures every cell of every row. On a
+    # table with thousands of rows (5,000 products, a year of sales) that froze
+    # the till for 2 to 3 s each time it was filled. Past this many rows the
+    # rows keep the table's normal row height instead; cells keep tooltips.
+    BIG_TABLE_ROWS = 1000
+
+    def _big_table_mode(self, mode):
+        if (self.orientation() == Qt.Vertical and mode == QHeaderView.ResizeToContents
+                and self.count() > self.BIG_TABLE_ROWS):
+            return QHeaderView.Fixed
+        return mode
+
     def mbt_begin_batch(self):
         if self._mbt_saved is not None:
             return
@@ -667,9 +679,9 @@ class _BatchedHeader(QHeaderView):
         self._mbt_rtc = None
         try:
             if wanted_global is not None:
-                super().setSectionResizeMode(wanted_global)
+                super().setSectionResizeMode(self._big_table_mode(wanted_global))
             elif self.orientation() == Qt.Vertical:
-                super().setSectionResizeMode(self._mbt_global)
+                super().setSectionResizeMode(self._big_table_mode(self._mbt_global))
             else:
                 for i, mode in enumerate(saved):
                     if i < self.count():

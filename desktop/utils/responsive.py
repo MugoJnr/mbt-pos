@@ -7,8 +7,10 @@
 """
 import logging
 
-from PyQt5.QtCore import QEvent, QObject
-from PyQt5.QtWidgets import QApplication, QDialog
+import time
+
+from PyQt5.QtCore import QEvent, QObject, Qt
+from PyQt5.QtWidgets import QApplication, QDialog, QFrame, QScrollArea, QVBoxLayout, QWidget
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,8 @@ def fit_window_to_screen(win) -> bool:
     max_w = max(avail.width() - extra_w, 240)
     max_h = max(avail.height() - extra_h, 200)
     changed = False
+    if isinstance(win, QDialog):
+        changed = _scroll_if_content_too_big(win, max_w, max_h)
     fixed = win.minimumSize() == win.maximumSize()
     if win.minimumWidth() > max_w:
         win.setMinimumWidth(max_w)
@@ -74,6 +78,68 @@ def fit_window_to_screen(win) -> bool:
     return changed
 
 
+def _scroll_if_content_too_big(dlg, max_w, max_h) -> bool:
+    """Put a dialog's contents in a scroll area when they cannot fit the screen.
+
+    Shrinking such a dialog alone squeezes its fields on top of each other
+    (Return Sale is 611 px tall, a 768 px laptop at 150 % has 511). Only done
+    when the contents' own minimum is bigger than the screen, so on normal
+    screens the dialog is exactly as before.
+    """
+    lay = dlg.layout()
+    if lay is None or dlg.property('mbtFitScroll'):
+        return False
+    need = lay.minimumSize()
+    if need.height() <= max_h and need.width() <= max_w:
+        return False
+    inner = QWidget()
+    inner.setObjectName('mbtFitScrollInner')
+    inner.setStyleSheet('QWidget#mbtFitScrollInner{background:transparent;}')
+    inner.setLayout(lay)          # takes the layout and its widgets off the dialog
+    scroll = QScrollArea(dlg)
+    scroll.setObjectName('mbtFitScroll')
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setStyleSheet('QScrollArea#mbtFitScroll{background:transparent;border:none;}')
+    scroll.setWidget(inner)
+    outer = QVBoxLayout(dlg)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+    outer.addWidget(scroll)
+    dlg.setProperty('mbtFitScroll', True)
+    for w in (dlg,):
+        if w.minimumHeight() > max_h:
+            w.setMinimumHeight(min(max_h, 200))
+        if w.minimumWidth() > max_w:
+            w.setMinimumWidth(min(max_w, 240))
+    return True
+
+
+class UserActivity(QObject):
+    """Remembers when the user last typed, scanned, clicked or scrolled."""
+
+    _KINDS = (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel, QEvent.TouchBegin)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.last = time.monotonic()
+
+    def eventFilter(self, obj, event):
+        if event.type() in self._KINDS:
+            self.last = time.monotonic()
+        return False
+
+
+_ACTIVITY = None
+
+
+def seconds_since_user_input() -> float:
+    """Seconds since the last key, click, wheel or touch (large if never tracked)."""
+    if _ACTIVITY is None:
+        return 1e9
+    return max(0.0, time.monotonic() - _ACTIVITY.last)
+
+
 class ScreenFit(QObject):
     """Application-wide: fit every dialog that opens larger than its screen."""
 
@@ -95,8 +161,12 @@ def install_screen_fit(app=None):
     app = app or QApplication.instance()
     if app is None or _FILTER is not None:
         return _FILTER
+    global _ACTIVITY
     _FILTER = ScreenFit(app)
     app.installEventFilter(_FILTER)
+    if _ACTIVITY is None:
+        _ACTIVITY = UserActivity(app)
+        app.installEventFilter(_ACTIVITY)
     return _FILTER
 
 
