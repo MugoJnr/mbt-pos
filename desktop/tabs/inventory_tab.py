@@ -533,7 +533,9 @@ class InventoryTab(QWidget):
         header = self._tbl.horizontalHeaderItem(col)
         if header is not None:
             width = max(width, fm.horizontalAdvance(header.text()) + 36)
-        for row in range(self._tbl.rowCount()):
+        # A sample of rows is enough for a width estimate; measuring all 5,000
+        # rows of a big shop took over a second. Long names elide with a tooltip.
+        for row in range(min(self._tbl.rowCount(), 400)):
             item = self._tbl.item(row, col)
             if item is None:
                 continue
@@ -766,19 +768,19 @@ class InventoryTab(QWidget):
         self._see_cost_now = has_permission(self.user, 'inventory.view_cost')
         # One resize instead of one insertRow per product.
         self._tbl.setRowCount(len(prods))
-
-        for i, p in enumerate(prods):
+        from desktop.utils.inventory_filters import stock_band
+        for p in prods:
             try:
-                self._populate_row(i, p, cur, can_edit, can_delete)
-                from desktop.utils.inventory_filters import stock_band
                 if stock_band(p) == 'low':
                     low += 1
-            except Exception as e:
-                _log.warning(f"Skipping product row {p.get('id')}: {e}")
-                if i >= self._tbl.rowCount():
-                    self._tbl.insertRow(i)
-                self._tbl.setItem(i, 0, tbl_item(p.get('name', '?') or '?'))
-                self._tbl.setItem(i, 5, tbl_center('\u2014', C['warn']))
+            except Exception:
+                pass
+        # A big list (thousands of products) is filled in chunks so the till
+        # does not freeze; the first rows, which are what is on screen, come now.
+        self._fill_token = int(getattr(self, '_fill_token', 0) or 0) + 1
+        chunked = len(prods) > self._FILL_ALL_UP_TO
+        first = self._FILL_FIRST if chunked else len(prods)
+        self._fill_rows(prods, 0, first, cur, can_edit, can_delete, per_row_style=chunked)
 
         stats = f"  {len(prods)} products  \u00b7  {low} low stock"
         review = 0
@@ -794,13 +796,55 @@ class InventoryTab(QWidget):
                 value = 0
             stats += f"  \u00b7  FIFO value: {cur} {value:,.2f}"
         self._stats.setText(stats)
-        # Final pass — guarantee every visible row has theme-matched zebra roles
-        apply_table_row_backgrounds(self._tbl)
-        # Zero-stock tint must win over zebra (scan aid vs low-stock red text alone)
-        for i, p in enumerate(prods):
-            if _safe_float(p.get('stock'), 0) <= 0:
-                self._apply_zero_stock_row(i)
+        if chunked:
+            token = self._fill_token
+            QTimer.singleShot(0, lambda t=token, ps=prods, lo=first, c=cur, e=can_edit, d=can_delete:
+                              self._fill_more(t, ps, lo, c, e, d))
+        else:
+            # Final pass — guarantee every visible row has theme-matched zebra roles
+            apply_table_row_backgrounds(self._tbl)
+            # Zero-stock tint must win over zebra (scan aid vs low-stock red text alone)
+            for i, p in enumerate(prods):
+                if _safe_float(p.get('stock'), 0) <= 0:
+                    self._apply_zero_stock_row(i)
         self._schedule_visible_row_widgets()
+
+    _FILL_ALL_UP_TO = 600
+    _FILL_FIRST = 150
+    _FILL_CHUNK = 250
+
+    def _fill_rows(self, prods, lo, hi, cur, can_edit, can_delete, per_row_style=False):
+        for i in range(lo, min(hi, len(prods))):
+            p = prods[i]
+            try:
+                self._populate_row(i, p, cur, can_edit, can_delete)
+            except Exception as e:
+                _log.warning(f"Skipping product row {p.get('id')}: {e}")
+                if i >= self._tbl.rowCount():
+                    self._tbl.insertRow(i)
+                self._tbl.setItem(i, 0, tbl_item(p.get('name', '?') or '?'))
+                self._tbl.setItem(i, 5, tbl_center('\u2014', C['warn']))
+            if per_row_style:
+                apply_table_row_backgrounds(self._tbl, row=i)
+                if _safe_float(p.get('stock'), 0) <= 0:
+                    self._apply_zero_stock_row(i)
+
+    def _fill_more(self, token, prods, lo, cur, can_edit, can_delete):
+        # A newer fill (search, filter, refresh) replaces this one.
+        if token != getattr(self, '_fill_token', None) or self._row_products is None:
+            return
+        if len(self._row_products) != len(prods) or self._tbl.rowCount() != len(prods):
+            return
+        hi = min(len(prods), lo + self._FILL_CHUNK)
+        self._tbl.setUpdatesEnabled(False)
+        try:
+            self._fill_rows(prods, lo, hi, cur, can_edit, can_delete, per_row_style=True)
+        finally:
+            self._tbl.setUpdatesEnabled(True)
+        if hi < len(prods):
+            QTimer.singleShot(0, lambda: self._fill_more(token, prods, hi, cur, can_edit, can_delete))
+        else:
+            self._schedule_visible_row_widgets()
 
     def _populate_row(self, i, p, cur, can_edit, can_delete):
         if i >= self._tbl.rowCount():

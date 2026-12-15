@@ -1658,7 +1658,22 @@ class SalesTab(QWidget):
                 getattr(self, '_categories_by_name', None) or {})
             cols = self._product_columns()
             # Typing / category change: sync. Tab open: chunked for smoothness.
+            # Not typing and the cards must be rebuilt (different products or
+            # columns, e.g. a layout switch on a big shop): build them in small
+            # batches (12 now, 12 per tick) so the till does not freeze. The same
+            # products again (refresh after a sale) keep the quick in-place update.
             use_chunk = bool(defer) and not str(q or '').strip()
+            if not use_chunk and not str(q or '').strip():
+                grid = self._prod_grid
+                try:
+                    cap = int(getattr(grid, 'MAX_VISIBLE', 48) or 48)
+                    same = (
+                        [p.get('id') for p in filtered[:cap]]
+                        == [p.get('id') for p in (getattr(grid, '_products', None) or [])]
+                        and int(cols) == int(getattr(grid, '_last_populate_cols', -1) or -1))
+                    use_chunk = not same
+                except Exception:
+                    use_chunk = False
             self._prod_grid.populate(filtered, columns=cols, chunked=use_chunk)
             self._grid_painted = True
 

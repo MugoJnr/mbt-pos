@@ -88,7 +88,9 @@ from PyQt5.QtCore    import *
 from PyQt5.QtGui     import *
 
 from desktop.utils.api_client       import APIClient
-from desktop.utils.responsive import install_screen_fit, refresh_when_visible
+from desktop.utils.responsive import (
+    install_screen_fit, refresh_when_visible, seconds_since_user_input,
+)
 from desktop.utils.theme            import (
     MBT_STYLESHEET, C, ThemeManager, is_light_mode, ensure_fonts, qss_alpha,
     PADDING, RADIUS,
@@ -1172,6 +1174,14 @@ class MainWindow(QMainWindow):
         pending = [t for t in self._nav.keys() if t not in self._tabs]
         if not pending:
             return
+        # Building a tab can take a second on a big shop. Do it while nobody is
+        # typing, scanning or clicking, so a sale in progress never freezes.
+        try:
+            if seconds_since_user_input() < 2.0:
+                QTimer.singleShot(1000, self._warm_remaining_tabs)
+                return
+        except Exception:
+            pass
         tid = pending[0]
         try:
             self._ensure_tab(tid)

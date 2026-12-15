@@ -194,7 +194,9 @@ class FinanceTab(QWidget):
         root.addLayout(split)
 
         self._paint_nav()
-        self._goto('overview')
+        # Data loads in on_show() when the tab is opened. Loading it here as well
+        # cost 1.6 s on a big shop, twice, and froze the till during warm-up.
+        self._goto('overview', refresh=False)
 
     def _mk_nav(self, key: str, label: str, indent=False) -> QPushButton:
         btn = QPushButton(label)
@@ -284,7 +286,7 @@ class FinanceTab(QWidget):
         self._adv_box.setVisible(self._advanced_open)
         self._paint_nav()
 
-    def _goto(self, key: str):
+    def _goto(self, key: str, refresh: bool = True):
         if key not in self._pages:
             return
         advanced_keys = {
@@ -302,7 +304,7 @@ class FinanceTab(QWidget):
         self._paint_nav()
         page = self._pages[key]
         self._stack.setCurrentWidget(page)
-        if hasattr(page, 'refresh'):
+        if refresh and hasattr(page, 'refresh'):
             try:
                 page.refresh()
             except Exception as e:
