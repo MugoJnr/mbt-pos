@@ -141,3 +141,36 @@ def sale_total_error(db, data: dict) -> str:
             'Refresh the page and try again.'
         )
     return ''
+
+
+SALE_MAX_TOTAL = 10_000_000
+
+
+def sale_ceiling_error(data: dict) -> str:
+    """Why one sale is too large, or '' (3.1.117).
+
+    Expenses and approvals were already capped at 10,000,000. A sale had no
+    ceiling, so a typo such as 20,000,000 for one item was saved. The same
+    limit applies on the till and the web.
+    """
+    data = data or {}
+    try:
+        total = float(data.get('total') or 0)
+    except (TypeError, ValueError):
+        total = 0.0
+    gross = 0.0
+    for item in data.get('items') or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            qty = float(item.get('quantity') if item.get('quantity') not in (None, '') else item.get('qty') or 0)
+            price = float(item.get('unit_price') if item.get('unit_price') not in (None, '') else item.get('price') or 0)
+        except (TypeError, ValueError):
+            continue
+        gross += max(0.0, qty * price)
+    if max(total, gross) > SALE_MAX_TOTAL:
+        return (
+            f'One sale cannot be more than KES {SALE_MAX_TOTAL:,.0f}. '
+            'Check the quantities and prices. The sale was not recorded.'
+        )
+    return ''

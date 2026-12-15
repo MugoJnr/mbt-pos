@@ -3284,11 +3284,12 @@ def _sale_business_day(alias=''):
 
 def _cc_today_snapshot(user=None):
     """Authoritative today stats for Live Dashboard AI (never invent numbers)."""
+    from desktop.utils.financials import voided_sale_return_excluded_sql
     db = _get_db()
     today = str(date.today())
     user = user or getattr(g, 'current_user', None) or {}
     role = (user.get('role') or '').lower()
-    net_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed') IN ('completed','return')"
+    net_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed') IN ('completed','return') AND " + voided_sale_return_excluded_sql()
     completed_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed')='completed'"
     params = [today]
     if role == 'cashier' and user.get('id'):
@@ -3339,7 +3340,7 @@ def _cc_today_snapshot(user=None):
         top = _trs(db.execute(f"""
             SELECT si.product_name, SUM(si.quantity) as qty_sold, SUM(si.total) as revenue
             FROM sale_items si JOIN sales s ON si.sale_id=s.id
-            WHERE {_sale_business_day('s')}=? AND COALESCE(s.status,'completed') IN ('completed','return')
+            WHERE {_sale_business_day('s')}=? AND COALESCE(s.status,'completed') IN ('completed','return') AND {voided_sale_return_excluded_sql('s')}
             GROUP BY si.product_name ORDER BY revenue DESC LIMIT 5
         """, (today,)).fetchall())
 
@@ -5863,12 +5864,13 @@ def _inventory_value(db):
 
 
 def _month_revenue(db):
+    from desktop.utils.financials import voided_sale_return_excluded_sql
     today = date.today()
     start = today.replace(day=1).isoformat()
     end = today.isoformat()
     row = db.execute(f"""
         SELECT COALESCE(SUM(total),0) FROM sales
-        WHERE {_sale_business_day()} BETWEEN ? AND ? AND status IN ('completed','return')
+        WHERE {_sale_business_day()} BETWEEN ? AND ? AND status IN ('completed','return') AND {voided_sale_return_excluded_sql()}
     """, (start, end)).fetchone()
     return float(row[0] if row else 0)
 
@@ -6120,12 +6122,13 @@ def cc_summary():
     from backend.app import token_required
     @token_required
     def _inner():
+        from desktop.utils.financials import voided_sale_return_excluded_sql
         db = _get_db()
         _ensure_command_center_schema(db)
         today = str(date.today())
         user = g.current_user or {}
         role = (user.get('role') or '').lower()
-        sales_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed') IN ('completed','return')"
+        sales_clause = f"{_sale_business_day()} = ? AND COALESCE(status,'completed') IN ('completed','return') AND " + voided_sale_return_excluded_sql()
         params = [today]
         if role == 'cashier' and user.get('id'):
             sales_clause += " AND cashier_id=?"
@@ -7305,11 +7308,13 @@ def _payment_dropdown(raw_names):
 
 def _sales_where(filt, alias='s'):
     """Build WHERE for completed sales with optional filters. Returns (sql, params)."""
+    from desktop.utils.financials import voided_sale_return_excluded_sql
     p = alias + '.' if alias else ''
     day = f"COALESCE(NULLIF({p}sale_date,''), date({p}created_at))"
     clauses = [
         f"{day} BETWEEN ? AND ?",
         f"COALESCE({p}status,'completed') IN ('completed','return')",
+        voided_sale_return_excluded_sql(alias),
     ]
     params = [filt['start'], filt['end']]
     # Cashiers only see their own receipts unless they have reports tab

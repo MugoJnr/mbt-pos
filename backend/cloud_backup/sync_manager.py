@@ -259,6 +259,32 @@ def serialize_entity_payload(entity_type: str, row: dict | None) -> dict:
     return out
 
 
+def return_of_voided_sale_payload(conn, payload: dict, row: dict | None = None) -> dict:
+    """A return whose original sale was voided goes to the Portal as voided (3.1.117).
+
+    The till reports leave such a return out (the void took the whole sale
+    out of the books). The Portal counts every non-void row, so without this
+    its sales total fell below the till's after a part-returned sale was voided.
+    The till row itself keeps status 'return'.
+    """
+    if str((payload or {}).get('status') or '').lower() != 'return':
+        return payload
+    original = (row or {}).get('original_sale_id') or (payload or {}).get('original_sale_id')
+    if not original:
+        return payload
+    try:
+        row = conn.execute(
+            "SELECT status FROM sales WHERE id=?", (int(original),)
+        ).fetchone()
+    except Exception:
+        return payload
+    if row and str(row[0] or '').lower() in ('void', 'voided'):
+        out = dict(payload)
+        out['status'] = 'voided'
+        return out
+    return payload
+
+
 def _payload_hash(payload: dict) -> str:
     canonical = json.dumps(
         payload,
@@ -995,6 +1021,10 @@ class _DoNotUse:
                             payload = serialize_entity_payload(
                                 entity_type, dict(current)
                             )
+                            if entity_type == 'sale':
+                                payload = return_of_voided_sale_payload(
+                                    conn, payload, dict(current),
+                                )
                     else:
                         deleted = True
                 elif deleted:

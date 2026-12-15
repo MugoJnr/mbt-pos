@@ -369,6 +369,13 @@ def resolve_mode(api, action: str) -> str:
 def require_pin(api, pin: str, pin_username: str, reason: str) -> dict | None:
     from desktop.utils.api_client import _db
     from desktop.utils.superadmin_pin import gate_personal_pin
+    if not str(pin or '').strip():
+        # 3.1.117: nothing was entered, so ask for it. Not a failed attempt.
+        return {
+            'error': 'Enter a Super Admin username and PIN to continue.',
+            'status': 403,
+            'require_pin': True,
+        }
     db = _db()
     try:
         name = pin_username or getattr(api, '_authoriser_username', '') or ''

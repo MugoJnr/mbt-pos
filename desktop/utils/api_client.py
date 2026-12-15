@@ -1359,9 +1359,11 @@ def _sale_day_expr(alias: str = '') -> str:
 
 def _returns_total(db, start: str, end: str) -> float:
     """Money refunded on product returns in the period. Change given is not a return."""
+    from desktop.utils.financials import voided_sale_return_excluded_sql
     row = db.execute(
         f"""SELECT COALESCE(SUM(-total),0) FROM sales
-            WHERE {_sale_day_expr()} BETWEEN ? AND ? AND status='return'""",
+            WHERE {_sale_day_expr()} BETWEEN ? AND ? AND status='return'
+              AND {voided_sale_return_excluded_sql()}""",
         (start, end),
     ).fetchone()
     return round(float(row[0] or 0), 2)
@@ -6050,7 +6052,7 @@ class APIClient:
             meta = {}
         if not isinstance(meta, dict):
             meta = {}
-        if atype in ('sale_create', 'credit_sale'):
+        if atype in ('sale_create', 'credit_sale', 'refund'):
             try:
                 meta['_requester'] = {
                     'id': int(row['requested_by_id'] or 0),
@@ -6361,16 +6363,26 @@ class APIClient:
                 outcome['executed'] = True
             return outcome
         if atype == 'refund' and meta.get('sale_id'):
-            return self.return_sale(
-                int(meta.get('sale_id') or 0),
-                meta.get('items') or [],
-                meta.get('reason') or note or 'Approved return',
-                refund_method=meta.get('refund_method') or 'cash',
-                client_token=f"approval-{int(approval_id or 0)}",
-                condition=meta.get('condition') or 'sellable',
-                pin=pin,
-                pin_username=self._pin_authoriser_name(),
-            )
+            # 3.1.117: the return is the requester's (their drawer pays it out,
+            # as an approved sale is theirs); the approver is named on it.
+            requester = meta.get('_requester') if isinstance(meta.get('_requester'), dict) else {}
+            if requester.get('id') and int(requester['id']) != int(self._user_id or 0):
+                self._return_cashier_override = (
+                    int(requester['id']), requester.get('name') or 'staff',
+                )
+            try:
+                return self.return_sale(
+                    int(meta.get('sale_id') or 0),
+                    meta.get('items') or [],
+                    meta.get('reason') or note or 'Approved return',
+                    refund_method=meta.get('refund_method') or 'cash',
+                    client_token=f"approval-{int(approval_id or 0)}",
+                    condition=meta.get('condition') or 'sellable',
+                    pin=pin,
+                    pin_username=self._pin_authoriser_name(),
+                )
+            finally:
+                self._return_cashier_override = None
         if atype == 'void':
             try:
                 sale_id = int(meta.get('sale_id') or 0)
@@ -6799,6 +6811,10 @@ class APIClient:
         from desktop.utils.security import client_actor, has_permission
         from desktop.utils.capability_modes import saved_mode_decision
         data = dict(data or {})
+        from backend.sale_lines import sale_ceiling_error
+        ceiling_error = sale_ceiling_error(data)
+        if ceiling_error:
+            return {'error': ceiling_error, 'status': 400}
         decision = saved_mode_decision(
             self, 'sales.create', data.get('pin') or '',
             data.get('pin_username') or '', 'Make a sale',
@@ -7636,14 +7652,13 @@ class APIClient:
         return f"VOID_sale={int(sale_id)}"
 
     def _has_void_restore(self, db, sale_id: int) -> bool:
-        """True if stock was already restored for this sale (idempotency)."""
-        ref = self._void_restore_ref(sale_id)
-        row = db.execute(
-            "SELECT 1 FROM stock_movements WHERE movement_type='VOID_RESTORE' "
-            "AND (reference=? OR reference LIKE ?) LIMIT 1",
-            (ref, f"%sale={int(sale_id)}%")
-        ).fetchone()
-        return bool(row)
+        """True if this sale's stock is back on the shelf from a void (idempotency).
+
+        Exact sale reference, and only a restore newer than the last un-void
+        counts (see stock_layers.void_restore_active).
+        """
+        from desktop.utils.stock_layers import void_restore_active
+        return void_restore_active(db, sale_id)
 
     def _restock_sale_items(
         self, db, sale_id: int, *, receipt: str = '', reason: str = '',
@@ -8784,7 +8799,7 @@ class APIClient:
 
             debt_applied = 0.0
             inv = db.execute(
-                "SELECT id, balance, total_amount FROM debt_invoices WHERE sale_id=? "
+                "SELECT id, balance, total_amount, amount_paid, status FROM debt_invoices WHERE sale_id=? "
                 "AND COALESCE(status, '') NOT IN ('void', 'cancelled') "
                 "ORDER BY id DESC LIMIT 1",
                 (sale_id,),
@@ -8793,10 +8808,18 @@ class APIClient:
                 debt_applied = round(min(float(inv['balance']), refund_total), 2)
                 new_bal = round(float(inv['balance']) - debt_applied, 2)
                 new_total = round(max(0.0, float(inv['total_amount'] or 0) - debt_applied), 2)
+                # 3.1.117: "partial" means part paid. A return lowers what is owed,
+                # it is not a payment, so an invoice with nothing paid stays open.
+                if new_bal <= 0.009:
+                    new_status = 'paid'
+                elif float(inv['amount_paid'] or 0) > 0.009:
+                    new_status = 'partial'
+                else:
+                    new_status = inv['status'] if (inv['status'] or '') not in ('', 'paid', 'partial') else 'pending'
                 db.execute(
                     "UPDATE debt_invoices SET balance=?, total_amount=?, status=?, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (new_bal, new_total, 'paid' if new_bal <= 0.009 else 'partial', inv['id']),
+                    (new_bal, new_total, new_status, inv['id']),
                 )
             cash_refund = round(refund_total - debt_applied, 2)
             ret_day = datetime.now().strftime('%Y%m%d')
@@ -8810,11 +8833,14 @@ class APIClient:
                 "discount,tax,total,payment_method,amount_paid,change_amount,notes,"
                 "status,original_sale_id,customer_id,sale_date,created_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (ret_rn, self._user_id, self._username or 'staff',
+                (ret_rn, *(getattr(self, '_return_cashier_override', None)
+                           or (self._user_id, self._username or 'staff')),
                  -refund_total, 0, 0, -refund_total, method,
                  -cash_refund, 0,
                  f"RETURN of {orig_rn}: {reason}"
-                 + (f" | debt reduced {debt_applied:.2f}" if debt_applied else ""),
+                 + (f" | debt reduced {debt_applied:.2f}" if debt_applied else "")
+                 + (f" | Approved by {self._username or 'staff'}"
+                    if getattr(self, '_return_cashier_override', None) else ""),
                  'return', sale_id, sale['customer_id'] if 'customer_id' in sale.keys() else None,
                  sale_date_s, created_at_s),
             )
@@ -9483,6 +9509,7 @@ class APIClient:
     # ── REPORTS ───────────────────────────────────────────────────────────────────
 
     def get_report_summary(self, start: str, end: str) -> dict:
+        from desktop.utils.financials import voided_sale_return_excluded_sql
         from desktop.utils.capability_modes import saved_mode_decision
         decision = saved_mode_decision(self, 'reports.view_all', '', '', 'Open a report')
         if decision.get('error') or decision.get('queue'):
@@ -9548,7 +9575,7 @@ class APIClient:
                               ('bank transfer','bank','bank payment')
                          THEN COALESCE(amount_paid,0) ELSE 0 END),0) as bank_collected
                 FROM sales WHERE {_sale_day_expr()} BETWEEN ? AND ?
-                AND status IN ('completed','return')
+                AND status IN ('completed','return') AND {voided_sale_return_excluded_sql()}
             """, (start, end)))
 
             debt_collected_row = _row(db.execute("""
@@ -9572,7 +9599,7 @@ class APIClient:
                 SELECT payment_method, total, amount_paid, change_amount, payment_tenders
                 FROM sales
                 WHERE {_sale_day_expr()} BETWEEN ? AND ?
-                  AND status IN ('completed','return')
+                  AND status IN ('completed','return') AND {voided_sale_return_excluded_sql()}
             """, (start, end)))
             rolled = collected_from_sales(rolled_rows)
             summary['cash_sales_collected'] = rolled['cash_collected']
@@ -9638,7 +9665,7 @@ class APIClient:
                            COUNT(si.id)     as transactions
                     FROM sale_items si JOIN sales s ON si.sale_id=s.id
                     WHERE {_sale_day_expr('s')} BETWEEN ? AND ?
-                      AND s.status IN ('completed','return')
+                      AND s.status IN ('completed','return') AND {voided_sale_return_excluded_sql('s')}
                     GROUP BY si.product_name ORDER BY revenue DESC LIMIT 20
                 """, (start, end)))
                 return {
@@ -9659,7 +9686,7 @@ class APIClient:
                        COUNT(si.id)     as transactions
                 FROM sale_items si JOIN sales s ON si.sale_id=s.id
                 WHERE {_sale_day_expr('s')} BETWEEN ? AND ?
-                  AND s.status IN ('completed','return')
+                  AND s.status IN ('completed','return') AND {voided_sale_return_excluded_sql('s')}
                 GROUP BY si.product_name ORDER BY revenue DESC LIMIT 20
             """, (start, end)))
 
@@ -9691,6 +9718,7 @@ class APIClient:
 
     def get_sales_trend(self, days: int = 7, start=None, end=None) -> list:
         """Daily completed revenue. Pass start and end for a chosen range."""
+        from desktop.utils.financials import voided_sale_return_excluded_sql
         from datetime import date, timedelta
         if start and end:
             start = date.fromisoformat(str(start)[:10])
@@ -9713,7 +9741,7 @@ class APIClient:
                        COALESCE(SUM(total), 0) as revenue
                 FROM sales
                 WHERE {day} BETWEEN ? AND ?
-                  AND status IN ('completed','return')
+                  AND status IN ('completed','return') AND {voided_sale_return_excluded_sql()}
                 GROUP BY {day}
             """, (start.isoformat(), end.isoformat())))
             by_day = {r['d']: r for r in rows}
@@ -13627,6 +13655,13 @@ class APIClient:
                           'Check the amount.'),
                 'status': 400,
             }
+        if not str(data.get('description') or '').strip() and not (
+            getattr(self, '_capability_replay', False)
+            or getattr(self, '_replaying_dated', False)
+        ):
+            # 3.1.117: the web form asked for this; the API and till did not.
+            # Replays of requests made before this check are not refused.
+            return {'error': 'Enter what the expense was for.', 'status': 400}
         decision = saved_mode_decision(
             self, 'accounting.create_expenses', data.get('pin') or '',
             data.get('pin_username') or '', 'Record an expense',

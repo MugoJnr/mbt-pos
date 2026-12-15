@@ -46,6 +46,22 @@ def sale_day_sql(alias: str = "") -> str:
     return f"COALESCE(NULLIF({prefix}sale_date,''), date({prefix}created_at))"
 
 
+def voided_sale_return_excluded_sql(alias: str = "") -> str:
+    """SQL condition that drops a return row whose original sale was voided (3.1.117).
+
+    Voiding a part-returned sale takes the whole sale out of the books, so its
+    earlier return must leave every sales total too. Before this a report
+    still counted the minus return amount and fell below P&L. A return with
+    no linked sale stays counted. Use with FROM sales (no alias) or an alias.
+    """
+    row = alias or "sales"
+    return (
+        f"NOT EXISTS (SELECT 1 FROM sales vs_ WHERE vs_.id = {row}.original_sale_id "
+        f"AND lower(COALESCE({row}.status,'')) = 'return' "
+        "AND lower(COALESCE(vs_.status,'')) IN ('void','voided'))"
+    )
+
+
 def compute_financials(db, start: str, end: str) -> dict:
     start = str(start or "")[:10]
     end = str(end or start)[:10]
@@ -57,7 +73,8 @@ def compute_financials(db, start: str, end: str) -> dict:
                   payment_tenders, status, discount
            FROM sales
            WHERE {day} BETWEEN ? AND ?
-             AND status IN ('completed', 'return')""",
+             AND status IN ('completed', 'return')
+             AND {voided_sale_return_excluded_sql()}""",
         (start, end),
     ).fetchall()]
     try:
