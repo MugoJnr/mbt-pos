@@ -1273,11 +1273,10 @@ def _block_later_debt(db, sale) -> None:
 
 def _restore_sale_stock(db, actor, sale, reason: str) -> None:
     ref = f"VOID_sale={int(sale['id'])}"
-    already = db.execute(
-        "SELECT 1 FROM stock_movements WHERE movement_type='VOID_RESTORE' AND reference=? LIMIT 1",
-        (ref,),
-    ).fetchone()
-    if already:
+    # 3.1.117: same test as the till void. A restore that an un-void has since
+    # taken back out no longer counts, so a second disapproval restocks again.
+    from desktop.utils.stock_layers import void_restore_active
+    if void_restore_active(db, sale['id']):
         return
     items = db.execute(
         "SELECT product_id, product_name, quantity FROM sale_items WHERE sale_id=?",

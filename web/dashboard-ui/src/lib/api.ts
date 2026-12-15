@@ -49,7 +49,7 @@ export function clearSession() {
 
 /** Admin PIN or Request (3.1.113): what the person chose when the server asked. */
 export type CapabilityChoice = { pin: string; pin_username: string } | { queue: true };
-export type CapabilityPromptInfo = { message: string; action?: string; error?: string };
+export type CapabilityPromptInfo = { message: string; action?: string; error?: string; pinOnly?: boolean };
 type ChoiceHandler = (info: CapabilityPromptInfo) => Promise<CapabilityChoice | null>;
 let choiceHandler: ChoiceHandler | null = null;
 
@@ -59,7 +59,9 @@ export function registerCapabilityChoiceHandler(handler: ChoiceHandler | null) {
 }
 
 export function isChoiceRequired(data: unknown): boolean {
-  return Boolean(data && typeof data === "object" && (data as { choice_required?: string }).choice_required === "pin_or_request");
+  // 3.1.117: "admin_pin" asks for a Super Admin PIN only (no Send to Requests).
+  const kind = data && typeof data === "object" ? (data as { choice_required?: string }).choice_required : "";
+  return kind === "pin_or_request" || kind === "admin_pin";
 }
 
 export async function api<T = any>(
@@ -99,10 +101,12 @@ export async function api<T = any>(
     let info: CapabilityPromptInfo = {
       message: String((data as { error?: string }).error || "Enter a Super Admin PIN or send this to Requests."),
       action: String((data as { action?: string }).action || ""),
+      pinOnly: (data as { can_queue?: boolean }).can_queue === false,
     };
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const choice = await choiceHandler(info);
       if (!choice) return data;
+      if ("queue" in choice && info.pinOnly) return data;
       const retryHeaders: Record<string, string> = "queue" in choice
         ? { "X-MBT-Capability-Choice": "request" }
         : { "X-MBT-Admin-Pin": choice.pin, "X-MBT-Admin-Pin-User": choice.pin_username };

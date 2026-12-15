@@ -741,9 +741,9 @@ function POS() {
         if (!created || created.error || !created.id) throw new Error(created?.error || "The request was not saved.");
         const submitted = await POST<any>(`/backdate-requests/${created.id}/submit`, { version: created.version });
         if (!submitted || submitted.error) throw new Error(submitted?.error || "The request was saved but not submitted.");
-        return { success: true, receipt_number: submitted.reference, request: true as const };
+        return { success: true, receipt_number: submitted.reference, request: true as const, queued: false };
       }
-      const res = await POST<{ success?: boolean; error?: string; receipt_number?: string; sale_id?: number }>(
+      const res = await POST<{ success?: boolean; error?: string; receipt_number?: string; sale_id?: number; pending_approval?: boolean; id?: number; message?: string }>(
         "/sales",
         {
           items: cart,
@@ -795,12 +795,19 @@ function POS() {
         throw new Error(res.error || "Review the batch prices, then take payment again.");
       }
       if (!res?.success) throw new Error(res?.error || "Sale failed");
-      return { ...res, request: false as const };
+      // 3.1.117: "Make a sale" set to Request (or Send to Requests chosen):
+      // nothing was sold yet; the sale waits in Requests for approval.
+      if (res.pending_approval) {
+        return { success: true, receipt_number: res.id ? "#" + res.id : "", request: true as const, queued: true };
+      }
+      return { ...res, request: false as const, queued: false };
     },
     onSuccess: (res) => {
-      toast.success(res.request
-        ? `Request ${res.receipt_number} is waiting for approval. The sale was not recorded.`
-        : `Sale recorded — ${res.receipt_number}`);
+      toast.success(res.queued
+        ? "Sale sent to Requests" + (res.receipt_number ? " (" + res.receipt_number + ")" : "") + ". It is recorded when a manager approves it."
+        : res.request
+          ? `Request ${res.receipt_number} is waiting for approval. The sale was not recorded.`
+          : `Sale recorded — ${res.receipt_number}`);
       if (res.request) {
         setSaleDate(shopTodayISO());
         setBackdateReason("");

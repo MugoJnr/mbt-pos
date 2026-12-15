@@ -13,6 +13,8 @@ _TYPE_LABELS = {
     "void": "Sale void",
     "consumption_void": "Consumption void",
     "refund": "Refund",
+    "sale_create": "Sale",
+    "credit_sale": "Credit sale",
     "large_discount": "Large discount",
     "price_override": "Price correction",
     "product_publish": "New product",
@@ -217,6 +219,18 @@ def _approvals(db, actor) -> list[dict]:
             status=record.get("status"),
             updated_at=record.get("updated_at"),
         ))
+        # 3.1.117: a pending request past its 24-hour window can no longer be
+        # approved. Say so here, as Approvals does. The stored status is unchanged.
+        expired = False
+        if str(record.get("status") or "").lower() in ("pending", "escalated"):
+            try:
+                from desktop.utils.api_client import APIClient
+                expired = bool(APIClient._approval_is_expired(None, row))
+            except Exception:
+                expired = False
+        items[-1]["expired"] = expired
+        if expired:
+            items[-1]["next_action"] = "Expired - send it again"
     return items
 
 

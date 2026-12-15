@@ -26,7 +26,7 @@ export function PinOrRequestPrompt() {
       resolver.current = resolve;
       setPin("");
       setMissing("");
-      setUsePin(Boolean(next.error));
+      setUsePin(Boolean(next.error) || Boolean(next.pinOnly));
       setInfo(next);
     }));
     return () => registerCapabilityChoiceHandler(null);
@@ -44,7 +44,7 @@ export function PinOrRequestPrompt() {
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="Admin PIN or Request">
       <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-xl">
-        <div className="text-[11px] font-bold uppercase tracking-wide text-text2">Admin PIN or Request</div>
+        <div className="text-[11px] font-bold uppercase tracking-wide text-text2">{info.pinOnly ? "Admin PIN" : "Admin PIN or Request"}</div>
         {info.action ? <p className="text-sm font-semibold text-text">{actionLabel(info.action)}</p> : null}
         <p className="text-sm text-text">{info.message}</p>
         {info.error ? <p className="rounded-lg bg-err/10 px-3 py-2 text-sm text-err">{info.error}</p> : null}
@@ -65,7 +65,9 @@ export function PinOrRequestPrompt() {
             {missing ? <p className="text-sm text-err" role="alert">{missing}</p> : null}
             <div className="flex flex-wrap justify-end gap-2">
               <Button type="button" variant="ghost" onClick={() => finish(null)}>Cancel</Button>
-              <Button type="button" variant="secondary" onClick={() => finish({ queue: true })}>Send to Requests</Button>
+              {info.pinOnly ? null : (
+                <Button type="button" variant="secondary" onClick={() => finish({ queue: true })}>Send to Requests</Button>
+              )}
               <Button type="submit" variant="primary">Run now with PIN</Button>
             </div>
           </form>
@@ -76,7 +78,11 @@ export function PinOrRequestPrompt() {
             <Button variant="ghost" onClick={() => finish(null)}>Cancel</Button>
           </div>
         )}
-        <p className="text-xs text-text2">A wrong PIN is refused and nothing is sent to Requests unless you choose Send to Requests.</p>
+        <p className="text-xs text-text2">
+          {info.pinOnly
+            ? "A Super Admin must enter their username and PIN. A wrong PIN is refused and nothing is recorded."
+            : "A wrong PIN is refused and nothing is sent to Requests unless you choose Send to Requests."}
+        </p>
       </div>
     </div>
   );

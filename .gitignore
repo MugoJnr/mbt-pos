@@ -63,3 +63,9 @@ _build_secret.txt
 C:*
 *MBT_Build*
 
+
+# Old build output kept in git by mistake (3.1.117). Removed from tracking; do not re-add.
+dist-3173/
+dist-3174/
+build-3174/
+build-3175/

@@ -1525,3 +1525,31 @@ def opening_backfill(db) -> list:
             'unit_cost': float(cost),
         })
     return report
+
+
+def void_restore_active(db, sale_id) -> bool:
+    """True while a void has put this sale's stock back on the shelf (3.1.117).
+
+    The reference must name this sale exactly: VOID_sale=2 is not VOID_sale=20
+    (a LIKE '%sale=2%' test matched both and skipped sale 2's restock). An
+    un-void takes the stock out again (UNVOID_DEDUCT), so only a restore newer
+    than the last un-void counts. Shared by the till, the web and the
+    backdated-sale disapproval so all three agree.
+    """
+    import re
+    sid = int(sale_id)
+    exact = re.compile(r'(?:^|[^0-9])sale=%d(?![0-9])' % sid)
+    rows = db.execute(
+        "SELECT id, movement_type, reference FROM stock_movements "
+        "WHERE movement_type IN ('VOID_RESTORE','UNVOID_DEDUCT') AND reference LIKE ?",
+        (f"%sale={sid}%",)
+    ).fetchall()
+    last_restore = last_unvoid = 0
+    for row in rows:
+        if not exact.search(str(row[2] or '')):
+            continue
+        if row[1] == 'VOID_RESTORE':
+            last_restore = max(last_restore, int(row[0]))
+        else:
+            last_unvoid = max(last_unvoid, int(row[0]))
+    return last_restore > last_unvoid

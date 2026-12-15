@@ -862,6 +862,30 @@ def init_db():
                   );
                 END
             ''')
+    # 3.1.117: when a sale is voided or un-voided, send its returns to the
+    # Portal again. The Portal then drops a return of a voided sale from its
+    # totals, as the till reports do (see sync_manager.flush_entity_outbox).
+    if 'sales' in existing_tables:
+        sale_columns = {
+            row[1] for row in cur.execute('PRAGMA table_info("sales")').fetchall()
+        }
+        if 'original_sale_id' not in sale_columns:
+            # The till adds this column too; sales reports now read it.
+            cur.execute('ALTER TABLE sales ADD COLUMN original_sale_id INTEGER')
+            sale_columns.add('original_sale_id')
+        if 'original_sale_id' in sale_columns:
+            cur.execute('''
+                CREATE TRIGGER IF NOT EXISTS "sync_sales_void_resends_returns"
+                AFTER UPDATE OF status ON "sales"
+                WHEN lower(COALESCE(NEW.status,'')) != lower(COALESCE(OLD.status,''))
+                BEGIN
+                  INSERT INTO sync_outbox(event_id, entity_type, row_id, operation)
+                  SELECT lower(hex(randomblob(16))), 'sale', CAST(r.id AS TEXT), 'upsert'
+                  FROM sales r
+                  WHERE r.original_sale_id = NEW.id
+                    AND lower(COALESCE(r.status,'')) = 'return';
+                END
+            ''')
 
     try:
         from desktop.utils.stock_layers import backfill_sale_line_costs
@@ -870,6 +894,11 @@ def init_db():
         logger.exception('sale line cost backfill')
 
     db.commit()
+    try:
+        from desktop.utils.perf_indexes import ensure_perf_indexes
+        ensure_perf_indexes(db)
+    except Exception:
+        logger.exception('performance indexes')
     db.close()
     logger.info("Database initialized")
 
@@ -2146,12 +2175,56 @@ def void_sale_now(sale_id):
     return jsonify(result)
 
 
+def _sale_create_mode(data: dict):
+    """(api, decision) for "Make a sale" on the web POS (3.1.117).
+
+    decision is {'legacy': True} when nobody saved a mode (the role check
+    applies), {'proceed': True}, {'queue': True}, or an error to return.
+    Admin PIN mode with no PIN asks for one (428) instead of refusing.
+    """
+    from desktop.utils.api_client import APIClient
+    from desktop.utils.capability_modes import _choice_from_request, saved_mode_decision
+    user = g.current_user or {}
+    api = APIClient()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or 'web'
+    api._role = (user.get('role') or '').lower()
+    sent = _choice_from_request()
+    pin = str(data.get('pin') or data.get('superadmin_pin') or sent.get('pin') or '').strip()
+    pin_username = str(data.get('pin_username') or sent.get('pin_username') or '').strip()
+    from desktop.utils.capability_modes import load_modes, resolve_mode, role_default_mode
+    from desktop.utils.security import client_actor
+    role = str(client_actor(api).get('role') or '').strip().lower()
+    saved = 'sales.create' in load_modes(api._user_id) or bool(role_default_mode(role, 'sales.create'))
+    if saved and resolve_mode(api, 'sales.create') == 'admin_pin' and not pin:
+        return api, {
+            'error': 'Enter a Super Admin username and PIN to make this sale.',
+            'status': 428,
+            'choice_required': 'admin_pin',
+            'mode': 'admin_pin',
+            'action': 'sales.create',
+            'can_queue': False,
+            'can_pin_override': True,
+            'executed': False,
+        }
+    decision = saved_mode_decision(api, 'sales.create', pin, pin_username, 'Make a sale')
+    return api, decision
+
+
 @app.route('/api/sales', methods=['POST'])
 @token_required
 def create_sale():
-    if _actor_role() == 'viewer' or not _shop_can('sales.create'):
+    if _actor_role() == 'viewer':
         return jsonify({'error': 'You cannot take a payment.'}), 403
     data = request.json or {}
+    # 3.1.117: honour the "Make a sale" mode saved in Access, as the till and
+    # returns do. With no saved mode the role check below decides, as before.
+    mode_api, sale_mode = _sale_create_mode(data)
+    if sale_mode.get('legacy') and not _shop_can('sales.create'):
+        return jsonify({'error': 'You cannot take a payment.'}), 403
+    if sale_mode.get('error'):
+        reply = {k: v for k, v in sale_mode.items() if k != 'status'}
+        return jsonify(reply), int(sale_mode.get('status') or 403)
     items = data.get('items') or []
     if not items:
         return jsonify({'error': 'Cart is empty — add at least one product before charging.'}), 400
@@ -2197,6 +2270,10 @@ def create_sale():
     total_error = sale_total_error(get_db(), data)
     if total_error:
         return jsonify({'error': total_error + ' The sale was not recorded.'}), 400
+    from backend.sale_lines import sale_ceiling_error
+    ceiling_error = sale_ceiling_error(data)
+    if ceiling_error:
+        return jsonify({'error': ceiling_error}), 400
     from desktop.utils.payment_tenders import sale_collection_error
     pay_error = sale_collection_error(data)
     if pay_error:
@@ -2209,6 +2286,21 @@ def create_sale():
     review = batch_price_sale_review(db, items)
     if review:
         return jsonify(review), 409
+    if sale_mode.get('queue'):
+        # Nothing is sold, paid or taken from stock until a reviewer approves.
+        # The approval books the sale under this cashier (as on the till).
+        safe = {
+            key: value for key, value in data.items()
+            if key not in ('pin', 'superadmin_pin', 'pin_username', 'submit_as_request', 'queue_request')
+        }
+        queued = mode_api._queue_capability_request(
+            'sale_create', 'Sale', 'Sale waiting for approval',
+            {'sale': safe}, amount=data.get('total') or 0,
+        )
+        if queued.get('error'):
+            return jsonify(queued), int(queued.get('status') or 400)
+        queued.setdefault('message', 'Sale sent to Requests. It is recorded when a manager approves it.')
+        return jsonify(queued), 200
     user = g.current_user
     from desktop.utils.shop_time import (
         business_day_iso, parse_sale_date, sale_created_at_for_day, shop_today,
@@ -2682,6 +2774,7 @@ def document_logo():
 @app.route('/api/reports/summary', methods=['GET'])
 @token_required
 def sales_summary():
+    from desktop.utils.financials import voided_sale_return_excluded_sql
     if not (_shop_can('reports.view_basic') or _shop_can('reports.view_all')):
         return jsonify({'error': 'Forbidden'}), 403
     db = get_db()
@@ -2708,7 +2801,7 @@ def sales_summary():
             COALESCE(SUM(discount), 0) as total_discounts,
             COALESCE(SUM(tax), 0) as total_tax
         FROM sales WHERE """ + _sale_day_sql() + """ BETWEEN ? AND ?
-          AND status IN ('completed','return')""" + own_sql + """
+          AND status IN ('completed','return') AND """ + voided_sale_return_excluded_sql() + own_sql + """
     """, (start, end, *own_params)).fetchone()
 
     top_products = db.execute("""
@@ -2716,21 +2809,21 @@ def sales_summary():
         FROM sale_items si
         JOIN sales s ON si.sale_id = s.id
         WHERE """ + _sale_day_sql('s') + """ BETWEEN ? AND ?
-          AND s.status IN ('completed','return')""" + own_join + """
+          AND s.status IN ('completed','return') AND """ + voided_sale_return_excluded_sql('s') + own_join + """
         GROUP BY si.product_name ORDER BY revenue DESC LIMIT 10
     """, (start, end, *own_params)).fetchall()
 
     by_payment = db.execute("""
         SELECT payment_method, COUNT(*) as count, SUM(total) as total
         FROM sales WHERE """ + _sale_day_sql() + """ BETWEEN ? AND ?
-          AND status IN ('completed','return')""" + own_sql + """
+          AND status IN ('completed','return') AND """ + voided_sale_return_excluded_sql() + own_sql + """
         GROUP BY payment_method
     """, (start, end, *own_params)).fetchall()
 
     tender_rows = db.execute("""
         SELECT payment_method, total, amount_paid, change_amount, payment_tenders
         FROM sales WHERE """ + _sale_day_sql() + """ BETWEEN ? AND ?
-          AND status IN ('completed','return')""" + own_sql + """
+          AND status IN ('completed','return') AND """ + voided_sale_return_excluded_sql() + own_sql + """
     """, (start, end, *own_params)).fetchall()
     from desktop.utils.payment_tenders import collected_from_sales
     summary = dict(summary)
@@ -2739,7 +2832,7 @@ def sales_summary():
     hourly = db.execute("""
         SELECT strftime('%H', created_at) as hour, COUNT(*) as count, SUM(total) as total
         FROM sales WHERE """ + _sale_day_sql() + """ BETWEEN ? AND ?
-          AND status IN ('completed','return')""" + own_sql + """
+          AND status IN ('completed','return') AND """ + voided_sale_return_excluded_sql() + own_sql + """
         GROUP BY hour ORDER BY hour
     """, (start, end, *own_params)).fetchall()
 
@@ -2754,7 +2847,7 @@ def sales_summary():
             FROM sale_items si
             JOIN sales s ON si.sale_id = s.id
             WHERE """ + _sale_day_sql('s') + """ BETWEEN ? AND ?
-              AND s.status IN ('completed','return')""" + own_join + """
+              AND s.status IN ('completed','return') AND """ + voided_sale_return_excluded_sql('s') + own_join + """
             GROUP BY si.product_name ORDER BY revenue DESC LIMIT 10
         """, (start, end, *own_params)).fetchall()
         return jsonify({

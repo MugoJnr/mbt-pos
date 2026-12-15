@@ -29,6 +29,8 @@ type CentreRow = {
   status_label: string;
   next_action?: string;
   requester_id?: number;
+  /** 3.1.117: pending past its 24-hour window; it can no longer be approved. */
+  expired?: boolean;
 };
 
 const QUEUES = [
@@ -363,7 +365,9 @@ function RequestsCentrePage() {
               >
                 <div className="font-semibold">{row.reference}</div>
                 <div className="text-sm text-text2">
-                  {row.type_label} · {row.status_label} · {row.requester || "—"}
+                  {row.type_label} · {row.status_label}
+                  {row.expired ? <span className="ml-1 rounded bg-err/10 px-1.5 py-0.5 text-xs font-semibold text-err" data-testid="request-expired">Expired</span> : null}
+                  {" · "}{row.requester || "—"}
                 </div>
                 <div className="text-sm">
                   {String(row.submitted_at || "—").replace("T", " ").slice(0, 19)}
@@ -388,7 +392,7 @@ function RequestsCentrePage() {
                   <div className="min-w-0">
                     <div className="text-[11px] font-bold uppercase tracking-wide text-text2">{selected.type_label}</div>
                     <div className="mt-0.5 text-lg font-extrabold text-text">{selected.reference}</div>
-                    <div className="text-sm text-text2">{selected.status_label} · {selected.requester || "—"}</div>
+                    <div className="text-sm text-text2">{selected.status_label}{selected.expired ? " (expired: it can no longer be approved)" : ""} · {selected.requester || "—"}</div>
                   </div>
                   {amountLabel ? (
                     <div className="shrink-0 text-right">

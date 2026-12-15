@@ -357,10 +357,13 @@ class ReportPaymentFilterTests(unittest.TestCase):
         from web import web_routes as wr
         import backend.app as appmod
         db = sqlite3.connect(":memory:")
+        # original_sale_id: every shop database has it (returns); 3.1.117 reports read it.
         db.execute("CREATE TABLE sales (id INTEGER, sale_date TEXT, created_at TEXT, status TEXT, "
-                   "payment_method TEXT, cashier_id INTEGER, cashier_name TEXT, receipt_number TEXT)")
+                   "payment_method TEXT, cashier_id INTEGER, cashier_name TEXT, receipt_number TEXT, "
+                   "original_sale_id INTEGER)")
         for i, pm in enumerate(["Credit", "Credit Sale", "credit sale ", "Cash", "cash", "Bank Transfer"]):
-            db.execute("INSERT INTO sales VALUES (?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO sales (id,sale_date,created_at,status,payment_method,cashier_id,"
+                       "cashier_name,receipt_number) VALUES (?,?,?,?,?,?,?,?)",
                        (i, "2026-12-12", "2026-12-12 10:00", "completed", pm, 1, "x", f"R{i}"))
         with appmod.app.test_request_context("/"):
             for chosen, expected in (("Credit", 3), ("Credit Sale", 3), ("Cash", 2), ("Bank", 1)):
