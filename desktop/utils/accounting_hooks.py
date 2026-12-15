@@ -33,6 +33,41 @@ def _safe_call(fn, *args, safe=True, **kwargs):
         return {'error': str(e), 'skipped': True}
 
 
+def sales_journal_source(db, base_id, entry_type: str) -> str:
+    """Source id for a new sales-module entry (3.1.116).
+
+    Journal entries are unique on (module, source id, type), so a sale edited
+    twice, or restored and voided again, could not get its second 'sale' or
+    'sale_void' entry: the old one was found and the books were left at zero or
+    not reversed. The first entry keeps the plain sale id; later ones add #2, #3.
+    """
+    base = str(base_id)
+    if not find_posted_entry(db, 'sales', base, entry_type):
+        return base
+    n = 2
+    while find_posted_entry(db, 'sales', f'{base}#{n}', entry_type):
+        n += 1
+    return f'{base}#{n}'
+
+
+def current_sale_entry(db, sale_id) -> Optional[dict]:
+    """The posted, not reversed entry that carries this sale in the books (3.1.116).
+
+    That is its 'sale' entry, or the 'sale_unvoid' entry after a restored void.
+    A reversed 'sale' entry (voided or edited) no longer counts as posted.
+    """
+    base = str(sale_id)
+    row = db.execute(
+        "SELECT * FROM journal_entries WHERE source_module='sales' "
+        "AND (source_id=? OR source_id LIKE ?) "
+        "AND entry_type IN ('sale', 'sale_unvoid') AND status='posted' "
+        "AND deleted_at IS NULL AND reversed_by_id IS NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (base, base + '#%'),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def _sale_cogs_lines(db, sale_id: int) -> tuple[list, float]:
     """COGS from the cost recorded on this sale. A missing record posts no COGS."""
     total_cost = D(0)
@@ -117,7 +152,7 @@ def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
         if (sale.get('status') or 'completed') == 'voided':
             return {'skipped': True, 'reason': 'voided'}
 
-        existing = find_posted_entry(db, 'sales', str(sale_id), 'sale')
+        existing = current_sale_entry(db, sale_id)
         if existing:
             return {'success': True, 'journal_id': existing['id'], 'idempotent': True}
 
@@ -348,7 +383,7 @@ def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
             description=f'Sale {rn}',
             entry_date=entry_date,
             source_module='sales',
-            source_id=str(sale_id),
+            source_id=sales_journal_source(db, sale_id, 'sale'),
             entry_type='sale',
             user_id=user_id,
             username=username,
@@ -604,7 +639,9 @@ def post_supplier_payment_journal(db, payment_id: int, *, amount=0, method='cash
 def reverse_sale_journal(db, sale_id: int, *, reason='', user_id=None,
                          username='', safe=True) -> dict:
     def _run():
-        existing = find_posted_entry(db, 'sales', str(sale_id), 'sale')
+        # 3.1.116: reverse the entry that carries the sale now, not the first
+        # one ever posted (already reversed after an edit or a restored void).
+        existing = current_sale_entry(db, sale_id)
         if not existing:
             return {'skipped': True, 'reason': 'no sale journal'}
         return reverse_journal(
@@ -613,8 +650,105 @@ def reverse_sale_journal(db, sale_id: int, *, reason='', user_id=None,
             user_id=user_id,
             username=username,
             source_module='sales',
-            source_id=str(sale_id),
+            source_id=sales_journal_source(db, sale_id, 'sale_void'),
             entry_type='sale_void',
+        )
+    return _safe_call(_run, safe=safe)
+
+
+def post_void_return_adjustment(db, sale_id: int, *, user_id=None, username='',
+                                safe=True) -> dict:
+    """Void of a sale that had returns: undo the returns' double count (3.1.116).
+
+    The void reverses the whole sale journal, but each return already reversed
+    its own part (revenue, refund, cost). Without this, a 540 sale with a 180
+    return then voided left cash and revenue 180 short. This entry puts the
+    returns' lines back once. Goods returned as damaged stay out of stock, so
+    their cost stays an expense (Dr 5000, Cr 1200) instead of going back to
+    inventory with the void. Return records are not changed.
+    """
+    def _run():
+        returns = db.execute(
+            "SELECT id FROM sales WHERE original_sale_id=? AND status='return'",
+            (int(sale_id),),
+        ).fetchall()
+        if not returns:
+            return {'skipped': True, 'reason': 'no returns'}
+        lines = []
+        rn = ''
+        row = db.execute("SELECT receipt_number FROM sales WHERE id=?", (int(sale_id),)).fetchone()
+        if row:
+            rn = row[0] or str(sale_id)
+        for ret in returns:
+            entries = db.execute(
+                "SELECT id FROM journal_entries WHERE source_module='sales' "
+                "AND source_id=? AND entry_type='sale_return' AND status='posted' "
+                "AND deleted_at IS NULL AND reversed_by_id IS NULL",
+                (str(ret[0]),),
+            ).fetchall()
+            for entry in entries:
+                for ln in db.execute(
+                    "SELECT account_code, debit, credit FROM journal_lines "
+                    "WHERE journal_id=? ORDER BY line_no, id",
+                    (entry[0],),
+                ).fetchall():
+                    lines.append({
+                        'account_code': ln[0],
+                        'debit': D(ln[2] or 0),
+                        'credit': D(ln[1] or 0),
+                        'memo': f'Void after return {rn}',
+                    })
+        kept_out = D(0)
+        try:
+            row = db.execute(
+                "SELECT COALESCE(SUM(quantity*unit_cost),0) FROM cost_layer_uses "
+                "WHERE sale_id=? AND COALESCE(reversed,0)=0",
+                (int(sale_id),),
+            ).fetchone()
+            kept_out = D(row[0] or 0).quantize(D('0.01'))
+        except Exception:
+            kept_out = D(0)
+        if kept_out > D('0.009'):
+            lines.append({'account_code': '5000', 'debit': kept_out,
+                          'memo': f'Damaged return kept out of stock {rn}'})
+            lines.append({'account_code': '1200', 'credit': kept_out,
+                          'memo': f'Damaged return kept out of stock {rn}'})
+        lines = [ln for ln in lines if ln.get('debit', 0) > 0 or ln.get('credit', 0) > 0]
+        if not lines:
+            return {'skipped': True, 'reason': 'zero'}
+        return post_journal(
+            db, lines,
+            description=f'Void after return {rn}',
+            entry_date=date.today().isoformat(),
+            source_module='sales',
+            source_id=sales_journal_source(db, sale_id, 'sale_void_return'),
+            entry_type='sale_void_return',
+            user_id=user_id,
+            username=username,
+        )
+    return _safe_call(_run, safe=safe)
+
+
+def reverse_void_return_adjustment(db, sale_id: int, *, reason='', user_id=None,
+                                   username='', safe=True) -> dict:
+    """Restoring a voided sale also takes back its void-after-return entry (3.1.116)."""
+    def _run():
+        base = str(sale_id)
+        row = db.execute(
+            "SELECT id FROM journal_entries WHERE source_module='sales' "
+            "AND (source_id=? OR source_id LIKE ?) AND entry_type='sale_void_return' "
+            "AND status='posted' AND deleted_at IS NULL AND reversed_by_id IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (base, base + '#%'),
+        ).fetchone()
+        if not row:
+            return {'skipped': True, 'reason': 'no void-after-return entry'}
+        return reverse_journal(
+            db, row[0], reason=reason or 'Sale restored',
+            user_id=user_id, username=username,
+            source_module='sales',
+            source_id=sales_journal_source(db, sale_id, 'sale_unvoid_return'),
+            entry_type='sale_unvoid_return',
         )
     return _safe_call(_run, safe=safe)
 

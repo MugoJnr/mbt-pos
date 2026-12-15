@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-14-v3.1.115"
-APP_VERSION   = "3.1.115"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-15-v3.1.116"
+APP_VERSION   = "3.1.116"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -3340,6 +3340,17 @@ class MainWindow(QMainWindow):
             self._ai_ws_active = False
         self._stop_services()
         api = self.api
+        # 3.1.116: the last Super Admin who typed a PIN must not carry over to
+        # the next person who signs in on this till.
+        for attr in ('_authoriser_username', '_capability_pin', '_capability_pin_username'):
+            try:
+                setattr(api, attr, '')
+            except Exception:
+                pass
+        try:
+            api._capability_queue = False
+        except Exception:
+            pass
         app = QApplication.instance()
         if app is not None:
             app.setQuitOnLastWindowClosed(False)

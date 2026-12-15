@@ -1830,9 +1830,27 @@ def prepare_sale_mpesa(db, data: dict, method: str, electronic_paid: float) -> d
             sale_reference=(data.get("client_token") or "")[:12],
         )
     note = "Manually recorded. Not verified with Safaricom."
+    no_code_id = ""
     if not code and (_is_mpesa(method_name) or mpesa_tenders or _is_mpesa(electronic_method)):
         note = "Manually recorded. No transaction code. Not verified with Safaricom."
-    return {"payment_id": "", "mpesa_ref": code, "verification": "manual", "note": note}
+        # 3.1.116: a sale paid by M-Pesa with no code used to leave no M-Pesa row
+        # at all, so no manager ever saw it. The sale still goes through (manual
+        # M-Pesa stays available), and the payment joins the typed-code review
+        # list so it is checked against the statement like any typed code.
+        if component > 0.009:
+            no_code_id = _insert_payment(
+                db,
+                kind="manual",
+                state="recorded",
+                amount_shillings=None,
+                amount_text=f"{component:.2f}",
+                receipt_code=None,
+                verification="manual",
+                provider="manual",
+                result_detail="No transaction code typed. Check this payment on the M-Pesa statement.",
+                sale_reference=None,
+            )
+    return {"payment_id": no_code_id, "mpesa_ref": code, "verification": "manual", "note": note}
 
 
 def attach_sale_mpesa(db, sale_id: int, prepared: dict) -> None:

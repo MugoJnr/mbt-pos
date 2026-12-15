@@ -681,11 +681,12 @@ def _apply_stock(db, actor, row, line, receipt, sale_id, consume_fifo) -> None:
         raise BackdateError(f"{line['product_name'] or 'A product'} is no longer available.")
     qty = float(line['quantity'])
     current = float(product['stock'] or 0)
-    if current < qty:
+    # 3.1.116: float dust tolerance, as on the till.
+    if current + 1e-6 < qty:
         raise BackdateError(
-            f"Insufficient stock for '{product['name']}': requested {qty}, available {current}."
+            f"Insufficient stock for '{product['name']}': requested {qty}, available {round(current, 4)}."
         )
-    new_stock = current - qty
+    new_stock = max(0.0, round(current - qty, 4))
     db.execute("UPDATE products SET stock=? WHERE id=?", (new_stock, product['id']))
     db.execute(
         """INSERT INTO stock_movements
@@ -745,7 +746,7 @@ def _blocking_problems(db, row) -> list[str]:
     if policy:
         return [policy]
     reason = (row['reason'] or '').strip()
-    if len(reason) < 3 or reason == 'Other':
+    if len(reason) < 3 or reason.rstrip(': ') == 'Other':
         return ['Choose a reason for this past date. If you choose Other, write what happened.']
     sales = _sales_for(db, row['id'])
     if not sales:

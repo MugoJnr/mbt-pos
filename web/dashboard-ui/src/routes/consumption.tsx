@@ -10,6 +10,7 @@ import { ExportLockDialog } from "@/components/export-lock-dialog";
 import { BusinessDateField, canPostBusinessDay } from "@/components/business-date-field";
 import { KES, shopTodayISO } from "@/lib/format";
 import { parseQuantity } from "@/lib/quantity";
+import { backdateReasonMissing } from "@/lib/backdate-reason";
 
 export const Route = createFileRoute("/consumption")({
   component: ConsumptionPage,
@@ -201,7 +202,7 @@ function ConsumptionPage() {
     if (when < today && !canBackdate && !dateConfirmed) {
       return setError("Confirm the backdated date before submitting. Stock will not change until a different administrator approves it.");
     }
-    if (when < today && !canBackdate && (backdateReason.trim().length < 3 || backdateReason.trim() === "Other")) {
+    if (when < today && !canBackdate && backdateReasonMissing(backdateReason)) {
       return setError("Choose a reason for this past date. If you choose Other, write what happened.");
     }
     const items = [];

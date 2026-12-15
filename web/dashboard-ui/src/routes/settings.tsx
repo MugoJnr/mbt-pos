@@ -336,6 +336,10 @@ function Settings() {
         if (key === "config_version" || key === "source") return;
         const previous = loaded[key];
         if (previous == null || previous === "") {
+          // 3.1.116: a blank setting the person filled in (shop phone, till
+          // number...) is saved. Untouched defaults are still not written.
+          const typed = (form as Record<string, unknown>)[key];
+          if (typed != null && String(typed) !== String(previous ?? "")) payload[key] = value;
           return;
         }
         if (String(previous) !== String(value)) payload[key] = value;

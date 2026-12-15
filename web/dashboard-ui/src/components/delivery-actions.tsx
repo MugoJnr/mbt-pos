@@ -40,6 +40,7 @@ export function DeliveryActions({
   const [date, setDate] = useState("");
   const [reason, setReason] = useState("");
   const [pin, setPin] = useState("");
+  const [pinUser, setPinUser] = useState("");
   const [productId, setProductId] = useState("");
   const [qty, setQty] = useState("");
   const [busy, setBusy] = useState(false);
@@ -86,7 +87,15 @@ export function DeliveryActions({
             disabled={busy}
             onClick={() => {
               const amount = Number(payAmount);
-              if (!receipt.supplier_id || !Number.isFinite(amount) || amount <= 0) return;
+              // 3.1.116: say why nothing happened instead of doing nothing.
+              if (!receipt.supplier_id) {
+                toast.error("This delivery has no supplier, so a payment cannot be recorded here.");
+                return;
+              }
+              if (!Number.isFinite(amount) || amount <= 0) {
+                toast.error("Enter the payment amount, for example 1500.");
+                return;
+              }
               void run("/supplier-payments", {
                 supplier_id: receipt.supplier_id,
                 amount,
@@ -108,12 +117,17 @@ export function DeliveryActions({
           <Input aria-label="Effective date" value={date} onChange={(e) => setDate(e.target.value)} placeholder="Backdate YYYY-MM-DD" />
           <Input aria-label="Delivery reason" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason for void, backdate, or return" />
           {role !== "superadmin" ? (
-            <Input aria-label="Super-Admin PIN" type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super-Admin PIN for void or return" />
+            <>
+              <Input aria-label="Super Admin username" autoComplete="off" value={pinUser} onChange={(e) => setPinUser(e.target.value)} placeholder="Super Admin username" />
+              <Input aria-label="Super-Admin PIN" type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super-Admin PIN for void or return" />
+            </>
           ) : null}
           <div className="flex flex-wrap gap-2 md:col-span-2">
             <Button variant="secondary" disabled={busy} onClick={() => void run(`/stock-receipts/${receipt.id}/header`, { reference, notes, due_date: due })}>Edit details</Button>
             <Button variant="secondary" disabled={busy} onClick={() => void run(`/stock-receipts/${receipt.id}/backdate`, { effective_date: date, reason })}>Backdate</Button>
-            <Button variant="secondary" disabled={busy} onClick={() => void run(`/stock-receipts/${receipt.id}/reverse`, { reason, pin })}>Void</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => {
+              void run(`/stock-receipts/${receipt.id}/reverse`, { reason, pin, pin_username: pinUser.trim() });
+            }}>Void</Button>
           </div>
           {lines.length ? (
             <div className="flex flex-wrap items-end gap-2 md:col-span-2">
@@ -138,8 +152,15 @@ export function DeliveryActions({
                 variant="secondary"
                 disabled={busy}
                 onClick={() => {
-                  if (!productId || Number(qty) <= 0) return;
-                  void run(`/stock-receipts/${receipt.id}/lines/${productId}/return`, { quantity: Number(qty), reason, pin });
+                  if (!productId) {
+                    toast.error("Choose the product to return to the supplier.");
+                    return;
+                  }
+                  if (!(Number(qty) > 0)) {
+                    toast.error("Enter how many to return, for example 1 or 2.5.");
+                    return;
+                  }
+                  void run(`/stock-receipts/${receipt.id}/lines/${productId}/return`, { quantity: Number(qty), reason, pin, pin_username: pinUser.trim() });
                 }}
               >
                 Return

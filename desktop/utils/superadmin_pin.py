@@ -85,7 +85,9 @@ def _unnamed_shop_pin(db, pin: str) -> dict:
         "AND COALESCE(pin_hash,'') != '' LIMIT 1"
     ).fetchone()
     if personal:
-        return {"error": "That Super Admin PIN was not accepted."}
+        # 3.1.116: say what is missing. Super Admins have their own PINs now,
+        # so a PIN without a username can never be accepted.
+        return {"error": "That Super Admin PIN was not accepted. Enter the Super Admin's username with the PIN."}
     owner = db.execute(
         "SELECT id, username, full_name FROM users "
         "WHERE lower(role)='superadmin' AND COALESCE(is_active,1)=1 "

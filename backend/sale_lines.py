@@ -1,8 +1,8 @@
 """Shared sale-line fields for the till and the dashboard.
 
 A missing line total is calculated from quantity, price, and discount.
-An explicit total, including zero, is kept. A blank name or SKU is filled
-from the product row when a product id is present.
+An explicit total, including zero, is kept. When a product id is present the
+product row gives the name and SKU (a batch label after the real name is kept).
 """
 
 
@@ -37,8 +37,17 @@ def fill_sale_line(db, item: dict) -> dict:
                 stored_name = named[0] or ''
                 stored_sku = named[1] or ''
                 stored_unit = named[2] if len(named) > 2 else ''
-            product_name = product_name or stored_name
-            sku = sku or stored_sku
+            # 3.1.116: the product row decides the name and SKU. A client could
+            # store "HP Laptop 15" on a sugar sale. The till and web only add a
+            # batch label after the real name ("Sugar 1kg · B12"), which is kept.
+            if stored_name and not (
+                product_name == stored_name
+                or product_name.startswith(stored_name + ' · ')
+            ):
+                product_name = stored_name
+            else:
+                product_name = product_name or stored_name
+            sku = stored_sku or sku
             unit = stored_unit or unit
     raw_qty = item.get('quantity', None)
     try:
@@ -81,3 +90,54 @@ def fill_sale_line(db, item: dict) -> dict:
         'discount': discount,
         'total': line_total,
     }
+
+
+def _rounding_allowance(db) -> float:
+    """Largest cash-rounding step the shop allows (0 when rounding is off)."""
+    try:
+        rows = dict(db.execute(
+            "SELECT key, value FROM system_settings "
+            "WHERE key IN ('cash_rounding_enabled', 'cash_rounding_value')"
+        ).fetchall())
+    except Exception:
+        return 0.0
+    if str(rows.get('cash_rounding_enabled', '0')).strip().lower() in ('0', 'false', 'no', ''):
+        return 0.0
+    try:
+        step = float(rows.get('cash_rounding_value') or 5)
+    except (TypeError, ValueError):
+        step = 5.0
+    return max(0.0, min(step, 10.0))
+
+
+def sale_total_error(db, data: dict) -> str:
+    """Why the sale total sent by a client is refused, or '' (3.1.116).
+
+    POST /api/sales stored the client's "total" as sent, so a cart worth 1,800
+    could be saved, paid and put on credit as 1. The total must equal the cart
+    (quantity x price, less the sale discount, plus tax), allowing only the
+    shop's cash-rounding step. The discount itself is still checked by
+    sale_pricing_denial, so a total can no longer carry a hidden discount.
+    """
+    from desktop.utils.security import sale_discount_total
+    raw = (data or {}).get('total')
+    if raw is None or raw == '' or isinstance(raw, bool):
+        return 'The sale total is missing.'
+    try:
+        total = float(raw)
+        tax = float((data or {}).get('tax') or 0)
+    except (TypeError, ValueError):
+        return 'The sale total must be a number.'
+    if total < 0:
+        return 'The sale total cannot be negative.'
+    if tax < 0:
+        return 'Tax cannot be negative.'
+    gross, discount = sale_discount_total(data)
+    expected = round(max(0.0, gross - min(discount, gross) + tax), 2)
+    allowance = 0.05 + _rounding_allowance(db)
+    if abs(total - expected) > allowance:
+        return (
+            f'The sale total {total:,.2f} does not match the cart ({expected:,.2f}). '
+            'Refresh the page and try again.'
+        )
+    return ''

@@ -192,6 +192,17 @@ RULES = (
         "disableable": False,
     },
     {
+        # 3.1.116: a sale saved into a closed period, or whose journal failed,
+        # used to pass silently. The sale is kept; this makes the gap visible.
+        "code": "ACCT-SALE-NO-JOURNAL",
+        "category": "accounting",
+        "severity": "important",
+        "needs": "accounting",
+        "mode": "active",
+        "description": "A completed sale is not in the books (no journal, or its journal was reversed and not posted again).",
+        "disableable": True,
+    },
+    {
         "code": "CONSUME-BAD-QTY",
         "category": "consumption",
         "severity": "important",
@@ -658,6 +669,71 @@ def _detect(db) -> tuple[list, set]:
             )
         if rule_mode(db, "ACCT-UNBALANCED") != "disabled":
             ran.add("ACCT-UNBALANCED")
+
+    if {"journal_entries", "sales"} <= tables and "reversed_by_id" in _columns(db, "journal_entries"):
+        rows = db.execute(
+            """SELECT s.id, s.receipt_number, s.total, s.sale_date
+               FROM sales s
+               WHERE COALESCE(s.status, 'completed')='completed'
+                 AND ABS(COALESCE(s.total, 0)) > 0.009
+                 AND NOT EXISTS (
+                   SELECT 1 FROM journal_entries j
+                   WHERE j.source_module='sales'
+                     AND (j.source_id=CAST(s.id AS TEXT) OR j.source_id LIKE CAST(s.id AS TEXT) || '#%')
+                     AND j.entry_type IN ('sale', 'sale_unvoid')
+                     AND j.status='posted' AND j.deleted_at IS NULL
+                     AND j.reversed_by_id IS NULL
+                 )
+               ORDER BY s.id DESC
+               LIMIT 100"""
+        ).fetchall()
+        for row in rows:
+            sid = int(row[0])
+            accept(
+                "ACCT-SALE-NO-JOURNAL",
+                title=f"Sale {row[1] or sid} is not in the books",
+                explanation=(
+                    "The sale and its stock are saved, but no journal carries it, so cash, "
+                    "revenue and cost of goods sold leave it out. This happens when the "
+                    "accounting period was closed or the journal failed. Post the journal, "
+                    "or reopen the period first."
+                ),
+                entity_type="sale", entity_id=sid,
+                evidence={"receipt": row[1], "total": round(float(row[2] or 0), 2), "sale_date": row[3]},
+                destination={"web": "/finance", "desktop": "accounting", "sale_id": sid},
+            )
+        voided = db.execute(
+            """SELECT s.id, s.receipt_number, s.total, s.sale_date
+               FROM sales s
+               WHERE s.status='voided'
+                 AND EXISTS (
+                   SELECT 1 FROM journal_entries j
+                   WHERE j.source_module='sales'
+                     AND (j.source_id=CAST(s.id AS TEXT) OR j.source_id LIKE CAST(s.id AS TEXT) || '#%')
+                     AND j.entry_type IN ('sale', 'sale_unvoid')
+                     AND j.status='posted' AND j.deleted_at IS NULL
+                     AND j.reversed_by_id IS NULL
+                 )
+               ORDER BY s.id DESC
+               LIMIT 100"""
+        ).fetchall()
+        for row in voided:
+            sid = int(row[0])
+            accept(
+                "ACCT-SALE-NO-JOURNAL",
+                title=f"Voided sale {row[1] or sid} is still in the books",
+                explanation=(
+                    "The sale is voided and its stock is back, but its journal was not "
+                    "reversed (for example the accounting period was closed). Reverse the "
+                    "journal, or reopen the period first."
+                ),
+                entity_type="sale", entity_id=sid,
+                evidence={"receipt": row[1], "total": round(float(row[2] or 0), 2),
+                          "sale_date": row[3], "voided": True},
+                destination={"web": "/finance", "desktop": "accounting", "sale_id": sid},
+            )
+        if rule_mode(db, "ACCT-SALE-NO-JOURNAL") != "disabled":
+            ran.add("ACCT-SALE-NO-JOURNAL")
 
     if {"stock_consumptions", "stock_consumption_items"} <= tables:
         rows = db.execute(

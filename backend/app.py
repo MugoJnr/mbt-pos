@@ -2192,6 +2192,11 @@ def create_sale():
         return jsonify({'error': 'Sale date cannot be in the future.'}), 400
     if requested_day and requested_day != shop_today() and not has_permission(g.current_user, 'sales.business_day'):
         return jsonify({'error': 'Only a manager or admin can backdate a sale.'}), 403
+    # 3.1.116 (after the permission checks, so a refusal says why): the stored total, paid amount and debt follow the cart, not the client.
+    from backend.sale_lines import sale_total_error
+    total_error = sale_total_error(get_db(), data)
+    if total_error:
+        return jsonify({'error': total_error + ' The sale was not recorded.'}), 400
     from desktop.utils.payment_tenders import sale_collection_error
     pay_error = sale_collection_error(data)
     if pay_error:
@@ -2359,15 +2364,16 @@ def create_sale():
                 if prod_row:
                     qty_requested = float(line['quantity'])
                     current_stock = float(prod_row['stock'])
-                    if current_stock < qty_requested:
+                    # 3.1.116: float dust tolerance, as on the till.
+                    if current_stock + 1e-6 < qty_requested:
                         db.rollback()
                         return jsonify({
                             'error': (
                                 f"Insufficient stock for '{prod_row['name']}': "
-                                f"requested {qty_requested}, available {current_stock}"
+                                f"requested {qty_requested}, available {round(current_stock, 4)}"
                             )
                         }), 400
-                    new_stock = current_stock - qty_requested
+                    new_stock = max(0.0, round(current_stock - qty_requested, 4))
                     db.execute(
                         "UPDATE products SET stock=? WHERE id=?",
                         (new_stock, pid)

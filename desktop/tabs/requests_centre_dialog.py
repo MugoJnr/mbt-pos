@@ -351,7 +351,7 @@ class RequestsCentreDialog(QDialog):
         if QMessageBox.question(self, "Bulk approve", self.bulk_confirm_text(preview, scope)) != QMessageBox.Yes:
             return
         pin = ""
-        pin_types = {"void", "stock_adjust", "stock_adjustment", "supplier_void"}
+        pin_types = {"void", "stock_adjust", "stock_adjustment", "supplier_void", "refund"}
         if self._role() != "superadmin" and any(
             item.get("type") in pin_types or item.get("source") == "stock" for item in preview.get("items") or []
         ):
@@ -359,6 +359,7 @@ class RequestsCentreDialog(QDialog):
         body = {"items": [{"source": item["source"], "id": item["id"]} for item in preview.get("items") or []]}
         if pin:
             body["pin"] = pin
+            body["pin_username"] = getattr(self, "_pin_user", "") or ""
         result = self.api.bulk_approve_requests(body) or {}
         self._current_item = None
         self._current_detail = None
@@ -578,7 +579,7 @@ class RequestsCentreDialog(QDialog):
         kind = str(detail.get("type") or item.get("type") or "")
         source = str(item.get("source") or "")
         return self._role() != "superadmin" and (
-            source == "stock" or kind in ("void", "stock_adjust")
+            source == "stock" or kind in ("void", "stock_adjust", "refund")
             or (source == "delivery" and kind == "supplier_void")
         )
 
@@ -586,6 +587,20 @@ class RequestsCentreDialog(QDialog):
         return dialog or self
 
     def _ask_pin(self, dialog=None):
+        # 3.1.116: each Super Admin has their own PIN, so the server needs to
+        # know whose PIN this is. Without the username a correct PIN was refused.
+        user, ok = QInputDialog.getText(
+            self._parent_for(dialog), "Super Admin username",
+            "Whose Super Admin PIN is this? Enter their username.",
+            QLineEdit.Normal, getattr(self, "_pin_user", "") or "",
+        )
+        if not ok:
+            return None
+        user = (user or "").strip()
+        if not user:
+            QMessageBox.warning(self._parent_for(dialog), "Decision", "Enter the Super Admin username.")
+            return None
+        self._pin_user = user
         pin, ok = QInputDialog.getText(
             self._parent_for(dialog), "Super-Admin PIN",
             "Enter the Super-Admin PIN. Nothing changes until it is accepted.",
@@ -655,10 +670,15 @@ class RequestsCentreDialog(QDialog):
             result = self.api.review_stock_adjustment(source_id, "approved", "", pin)
             message = "Approved. The stock change was posted once."
         elif source == "delivery":
+            if pin:
+                self.api._authoriser_username = getattr(self, "_pin_user", "") or ""
             result = self.api.review_delivery_request(source_id, "approve", "", pin)
             message = "Approved. The supplier delivery was updated once."
         else:
-            result = self.api.execute_approval(source_id, "approve", pin=pin)
+            result = self.api.execute_approval(
+                source_id, "approve", pin=pin,
+                pin_username=(getattr(self, "_pin_user", "") or "") if pin else "",
+            )
             message = "Approved."
         self._finish_decision(result, message, dialog)
 

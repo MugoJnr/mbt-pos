@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PaymentBreakdown, type SalePayments } from "@/components/payment-breakdown";
 import { Button, Card, Input, Table } from "@/components/ui-kit";
@@ -53,6 +53,39 @@ function money(value: unknown, currency: string) {
   return KES(Number(value || 0), currency);
 }
 
+// 3.1.116: a return being typed survives a sign-in that ends (401 reload).
+const DRAFT_PREFIX = "mbt-return-draft-";
+type ReturnDraft = { reason: string; qty: Record<number, string>; goods: string };
+
+function readDraft(saleId: number | null): ReturnDraft | null {
+  if (saleId == null) return null;
+  try {
+    const raw = sessionStorage.getItem(DRAFT_PREFIX + saleId);
+    return raw ? (JSON.parse(raw) as ReturnDraft) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDraft(saleId: number | null, draft: ReturnDraft | null) {
+  if (saleId == null) return;
+  try {
+    const empty = !draft || (!draft.reason.trim() && !Object.values(draft.qty).some((q) => String(q).trim()));
+    if (empty) sessionStorage.removeItem(DRAFT_PREFIX + saleId);
+    else sessionStorage.setItem(DRAFT_PREFIX + saleId, JSON.stringify(draft));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** A plain quantity: 1, 2.5. "1kg" or "one" is refused with a message instead of being dropped. */
+function parseReturnQty(raw: string): number | null {
+  const text = String(raw || "").trim();
+  if (!text) return 0;
+  if (!/^\d+(\.\d+)?$/.test(text)) return null;
+  return Number(text);
+}
+
 function field(label: string, value: string) {
   return (
     <div key={label}>
@@ -98,25 +131,114 @@ export function SaleReceiptDialog({
     enabled: saleId != null,
     queryFn: () => GET<SaleDetail>(`/sales/${saleId}`),
   });
+  const [qtyError, setQtyError] = useState("");
+  const [reasonError, setReasonError] = useState("");
+  const [sending, setSending] = useState(false);
 
-  async function submitReturn(withPin: boolean) {
+  // 3.1.116: the dialog stays mounted between receipts. Start each receipt
+  // clean (or from its saved draft) so a reason, PIN or message never carries over.
+  useEffect(() => {
+    const draft = readDraft(saleId);
+    setReason(draft?.reason || "");
+    setQtyByLine(draft?.qty || {});
+    setGoods(draft?.goods || "sellable");
     setReturnMsg("");
+    setQtyError("");
+    setReasonError("");
+    setPin("");
+    setPinUser("");
+    setVoidOpen(false);
+    setVoidReason("");
+    setVoidMsg("");
+    setConfirmCredit(false);
+    setPrintMsg("");
+    tokenRef.current = "";
+  }, [saleId]);
+
+  useEffect(() => {
+    writeDraft(saleId, { reason, qty: qtyByLine, goods });
+  }, [saleId, reason, qtyByLine, goods]);
+
+  const returnable = (Array.isArray(detailQ.data?.items) ? (detailQ.data?.items as SaleLine[]) : [])
+    .map((item) => ({
+      id: Number(item.id || 0),
+      name: item.product_name || "this product",
+      left: Math.max(0, Number(item.quantity || 0) - Number(item.returned_qty || 0)),
+    }))
+    .filter((row) => row.id && row.left > 0);
+
+  // One line left to return: fill in what is left so "Select at least one item" cannot happen.
+  useEffect(() => {
+    if (returnable.length === 1 && !Object.values(qtyByLine).some((q) => String(q).trim())) {
+      setQtyByLine({ [returnable[0].id]: String(returnable[0].left) });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailQ.data]);
+
+  function returnAll() {
+    const next: Record<number, string> = {};
+    for (const row of returnable) next[row.id] = String(row.left);
+    setQtyByLine(next);
+    setQtyError("");
+  }
+
+  async function submitReturn(withPin: boolean, asRequest = false) {
+    setReturnMsg("");
+    setQtyError("");
+    setReasonError("");
+    const lines: { sale_item_id: number; quantity: number }[] = [];
+    for (const [id, raw] of Object.entries(qtyByLine)) {
+      const row = returnable.find((r) => r.id === Number(id));
+      const qty = parseReturnQty(raw);
+      if (qty === null) {
+        setQtyError(`Type the quantity for ${row?.name || "that line"} as a number, such as 1 or 2.5 (no units).`);
+        return;
+      }
+      if (qty > 0 && row && qty > row.left + 1e-9) {
+        setQtyError(`Only ${row.left} of ${row.name} can be returned.`);
+        return;
+      }
+      if (qty > 0) lines.push({ sale_item_id: Number(id), quantity: qty });
+    }
+    let missing = false;
+    if (!lines.length) {
+      setQtyError("Type how many to return next to the product, or press Return all.");
+      missing = true;
+    }
+    if (reason.trim().length < 3) {
+      setReasonError("Type why the goods are coming back (at least 3 letters).");
+      missing = true;
+    }
+    if (missing) return;
+    if (withPin && (!pinUser.trim() || !pin.trim())) {
+      setReturnMsg(!pinUser.trim() ? "Enter the Super Admin username." : "Enter that Super Admin's PIN.");
+      return;
+    }
     if (!tokenRef.current) tokenRef.current = crypto.randomUUID();
-    const lines = Object.entries(qtyByLine)
-      .map(([id, qty]) => ({ sale_item_id: Number(id), quantity: Number(qty) }))
-      .filter((row) => row.quantity > 0);
-    const res = await POST<any>(`/sales/${saleId}/return`, {
-      items: lines,
-      reason,
-      refund_method: "cash",
-      client_token: tokenRef.current,
-      condition: goods,
-      pin: withPin ? pin : "",
-      pin_username: withPin ? pinUser : "",
-    });
+    setSending(true);
+    let res: any = null;
+    try {
+      res = await POST<any>(`/sales/${saleId}/return`, {
+        items: lines,
+        reason: reason.trim(),
+        refund_method: "cash",
+        client_token: tokenRef.current,
+        condition: goods,
+        pin: withPin ? pin : "",
+        pin_username: withPin ? pinUser.trim() : "",
+        // 3.1.116: Send Request means "send it"; the server must not ask again.
+        ...(asRequest ? { submit_as_request: true } : {}),
+      });
+    } finally {
+      setSending(false);
+    }
     if (res?.pending_approval) {
       tokenRef.current = "";
       setPin("");
+      // Clear the form so a second click does not file the same request twice.
+      setReason("");
+      setQtyByLine({});
+      writeDraft(saleId, null);
       setReturnMsg(res.message || "Return request sent. Stock and money are unchanged.");
       return;
     }
@@ -125,7 +247,14 @@ export function SaleReceiptDialog({
       setReason("");
       setQtyByLine({});
       setPin("");
-      setReturnMsg(res.duplicate ? "That return was already saved." : `Return saved. Refund ${res.refund_total}.`);
+      writeDraft(saleId, null);
+      const debt = Number(res.debt_reduced || 0);
+      const cash = Number(res.cash_refund || 0);
+      const parts: string[] = [];
+      if (debt > 0) parts.push(`Debt reduced by ${money(debt, currency)}`);
+      if (cash > 0) parts.push(`cash refunded ${money(cash, currency)}`);
+      if (!parts.length) parts.push(`Refund ${money(res.refund_total, currency)}`);
+      setReturnMsg(res.duplicate ? "That return was already saved." : `Return saved. ${parts.join(", ")}.`);
       await qc.invalidateQueries({ queryKey: ["sale-detail", saleId] });
       return;
     }
@@ -307,19 +436,36 @@ export function SaleReceiptDialog({
                       const left = Number(item.quantity || 0) - already;
                       if (!lineId || left <= 0) return null;
                       return (
-                        <label key={lineId} className="flex items-center justify-between gap-3 text-sm">
+                        <label key={lineId} className="flex flex-col gap-1 text-sm sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                           <span className="text-text">{item.product_name} · {left} left</span>
                           <Input
-                            className="w-24"
+                            className="w-full sm:w-28"
+                            inputMode="decimal"
+                            aria-label={`Quantity to return of ${item.product_name || "this product"}`}
                             value={qtyByLine[lineId] || ""}
-                            placeholder="0"
-                            onChange={(e) => setQtyByLine((prev) => ({ ...prev, [lineId]: e.target.value }))}
+                            placeholder={`Qty, up to ${left}`}
+                            onChange={(e) => {
+                              const value = e.target.value;
+                              setQtyByLine((prev) => ({ ...prev, [lineId]: value }));
+                              setQtyError("");
+                            }}
                           />
                         </label>
                       );
                     })}
                   </div>
-                  <Input className="mt-3" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Return reason" />
+                  {returnable.length > 1 ? (
+                    <Button variant="ghost" className="mt-2" onClick={returnAll}>Return all</Button>
+                  ) : null}
+                  {qtyError ? <div className="mt-1 text-sm text-err" role="alert">{qtyError}</div> : null}
+                  <Input
+                    className="mt-3"
+                    aria-label="Return reason"
+                    value={reason}
+                    onChange={(e) => { setReason(e.target.value); setReasonError(""); }}
+                    placeholder="Return reason"
+                  />
+                  {reasonError ? <div className="mt-1 text-sm text-err" role="alert">{reasonError}</div> : null}
                   <label className="mt-3 block text-xs text-text2">
                     Goods
                     <select
@@ -339,9 +485,9 @@ export function SaleReceiptDialog({
                   ) : null}
                   <div className="mt-3 flex flex-wrap gap-2">
                     {!canReturnDirect ? (
-                      <Button variant="ghost" onClick={() => submitReturn(false)}>Send Request</Button>
+                      <Button variant="secondary" disabled={sending} onClick={() => submitReturn(false, true)}>Send Request</Button>
                     ) : null}
-                    <Button onClick={() => submitReturn(canReturnDirect ? false : true)}>
+                    <Button disabled={sending} onClick={() => submitReturn(canReturnDirect ? false : true)}>
                       {canReturnDirect ? "Save return" : "Super Admin Authorisation"}
                     </Button>
                   </div>

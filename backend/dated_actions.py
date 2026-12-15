@@ -133,7 +133,7 @@ def consider(db, actor: dict, kind: str, business_date: str, payload: dict, *, o
             body[key] = day
     body["date"] = day
     backdate_reason = str(body.get("backdate_reason") or "").strip()
-    if len(backdate_reason) < 3 or backdate_reason == "Other":
+    if len(backdate_reason) < 3 or backdate_reason.rstrip(": ") == "Other":
         return {"error": "Choose a reason for this past date. If you choose Other, write what happened.", "status": 400}
     existing = db.execute(
         "SELECT * FROM dated_action_requests WHERE client_token=?",

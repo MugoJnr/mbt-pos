@@ -220,14 +220,23 @@ class ReturnSaleDialog(QDialog):
             if not pin or pin == 'session-authorized':
                 return
             pin_username = getattr(self.api, '_authoriser_username', '') or ''
-        res = self.api.return_sale(
-            int(self._sale['id']), payload, reason,
-            refund_method=self._method.currentText(),
-            client_token=self._client_token,
-            pin=pin,
-            pin_username=pin_username,
-            condition=self._condition.currentData() or 'sellable',
-        )
+        # 3.1.116: Send Request already is the choice. Tell the server to queue it
+        # so the Admin PIN or Request prompt does not open a second time.
+        send_as_request = (not use_pin) and not self._can_direct
+        if send_as_request:
+            self.api._capability_queue = True
+        try:
+            res = self.api.return_sale(
+                int(self._sale['id']), payload, reason,
+                refund_method=self._method.currentText(),
+                client_token=self._client_token,
+                pin=pin,
+                pin_username=pin_username,
+                condition=self._condition.currentData() or 'sellable',
+            )
+        finally:
+            if send_as_request:
+                self.api._capability_queue = False
         if res and res.get('pending_approval'):
             info_toast(
                 self,

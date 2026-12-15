@@ -3776,7 +3776,7 @@ class APIClient:
             from desktop.utils.shop_time import shop_today as _shop_today
             if move_day < _shop_today().isoformat():
                 note = (backdate_reason or '').strip()
-                if len(note) < 3 or note == 'Other':
+                if len(note) < 3 or note.rstrip(': ') == 'Other':
                     db.rollback()
                     return {
                         'error': 'Choose a reason for this past adjustment date. If you choose Other, write what happened.',
@@ -5288,7 +5288,7 @@ class APIClient:
                 }
             if parsed < shop_today():
                 note = (backdate_reason or '').strip()
-                if len(note) < 3 or note == 'Other':
+                if len(note) < 3 or note.rstrip(': ') == 'Other':
                     return {
                         'error': 'Choose a reason for this past stocktake date. If you choose Other, write what happened.',
                         'status': 400,
@@ -5849,14 +5849,31 @@ class APIClient:
         try:
             self._ensure_approval_table(db)
             preview = db.execute(
-                "SELECT type, status FROM cc_approvals WHERE id=?",
+                "SELECT type, status, meta_json FROM cc_approvals WHERE id=?",
                 (int(approval_id),),
             ).fetchone()
             if action == 'approve' and preview:
                 preview_type = (preview['type'] or '').lower()
                 preview_status = (preview['status'] or '').lower()
+                # 3.1.116: approving a refund moves money and stock. A manager's
+                # own return needs the Super Admin PIN (B-003), so approving a
+                # cashier's return request (or a refund typed on the Approvals
+                # page) needs it too, like a void. An approver the owner set to
+                # Direct for refunds is not asked, as for their own returns.
+                refund_direct = False
+                if preview_type == 'refund':
+                    try:
+                        from desktop.utils.capability_modes import (
+                            load_modes, resolve_mode, role_default_mode,
+                        )
+                        if ('sales.refund' in load_modes(self._user_id)
+                                or role_default_mode((self._role or '').lower(), 'sales.refund')):
+                            refund_direct = resolve_mode(self, 'sales.refund') == 'direct'
+                    except Exception:
+                        refund_direct = False
                 if (
-                    preview_type in ('void', 'stock_adjust')
+                    (preview_type in ('void', 'stock_adjust')
+                     or (preview_type == 'refund' and not refund_direct))
                     and preview_status in ('pending', 'escalated', 'executing')
                 ):
                     pin_error = self._approval_pin_error(
@@ -6033,6 +6050,14 @@ class APIClient:
             meta = {}
         if not isinstance(meta, dict):
             meta = {}
+        if atype in ('sale_create', 'credit_sale'):
+            try:
+                meta['_requester'] = {
+                    'id': int(row['requested_by_id'] or 0),
+                    'name': str(row['requested_by'] or ''),
+                }
+            except (TypeError, ValueError, KeyError, IndexError):
+                pass
         result = self._run_approved_action(
             atype, meta, note or row['details'] or '', pin, int(approval_id),
             confirm_credit_payments=bool(confirm_credit_payments)
@@ -6293,7 +6318,17 @@ class APIClient:
                                   approval_id: int = 0, confirm_credit_payments: bool = False) -> dict:
         if atype in ('sale_create', 'credit_sale'):
             payload = meta.get('sale') if isinstance(meta.get('sale'), dict) else {}
-            outcome = self.create_sale(payload)
+            # 3.1.116: the sale is the requester's (reports, own-sales scope);
+            # the approver's rights still decide whether it may go through.
+            requester = meta.get('_requester') if isinstance(meta.get('_requester'), dict) else {}
+            if requester.get('id'):
+                self._sale_cashier_override = (
+                    int(requester['id']), requester.get('name') or self._username or 'staff',
+                )
+            try:
+                outcome = self.create_sale(payload)
+            finally:
+                self._sale_cashier_override = None
             if outcome.get('success'):
                 outcome['executed'] = True
             return outcome
@@ -6957,8 +6992,9 @@ class APIClient:
                 "sale_date,created_at,client_token)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rn,
-                 self._user_id,
-                 self._username or 'staff',
+                 # 3.1.116: an approved queued sale belongs to the person who rang it up.
+                 (getattr(self, '_sale_cashier_override', None) or (self._user_id,))[0],
+                 (getattr(self, '_sale_cashier_override', None) or (None, self._username or 'staff'))[1],
                  float(data.get('subtotal') or 0),
                  float(data.get('discount') or 0),
                  float(data.get('tax') or 0),
@@ -7004,13 +7040,15 @@ class APIClient:
                     if prod_row:
                         qty_requested = float(line['quantity'])
                         current_stock = float(prod_row['stock'])
-                        if current_stock < qty_requested:
+                        # 3.1.116: 0.09999999999999998 kg on the shelf covers a
+                        # 0.1 kg sale; the result is rounded so no dust is left.
+                        if current_stock + 1e-6 < qty_requested:
                             db.rollback()
                             raise ValueError(
                                 f"Insufficient stock for '{prod_row['name']}': "
-                                f"requested {qty_requested}, available {current_stock}"
+                                f"requested {qty_requested}, available {round(current_stock, 4)}"
                             )
-                        new_stock = current_stock - qty_requested
+                        new_stock = max(0.0, round(current_stock - qty_requested, 4))
                         db.execute(
                             "UPDATE products SET stock=? WHERE id=?",
                             (new_stock, pid)
@@ -7715,12 +7753,12 @@ class APIClient:
             if not prod:
                 raise ValueError(f"Product #{pid} not found for stock deduct.")
             current = float(prod['stock'] or 0)
-            if current + 1e-9 < qty:
+            if current + 1e-6 < qty:
                 raise ValueError(
                     f"Insufficient stock for '{prod['name']}': "
                     f"need {qty:g}, available {current:g}"
                 )
-            new_stock = current - qty
+            new_stock = max(0.0, round(current - qty, 4))
             db.execute(
                 "UPDATE products SET stock=?, updated_at=? WHERE id=?",
                 (new_stock, now, pid)
@@ -7939,9 +7977,16 @@ class APIClient:
 
             # Reverse sale journal
             try:
-                from desktop.utils.accounting_hooks import reverse_sale_journal
+                from desktop.utils.accounting_hooks import (
+                    post_void_return_adjustment, reverse_sale_journal,
+                )
                 reverse_sale_journal(
                     db, sale_id, reason=reason,
+                    user_id=self._user_id, username=self._username or 'admin',
+                    safe=True)
+                # 3.1.116: returns already reversed their part of the sale.
+                post_void_return_adjustment(
+                    db, sale_id,
                     user_id=self._user_id, username=self._username or 'admin',
                     safe=True)
             except Exception as _je:
@@ -8236,25 +8281,35 @@ class APIClient:
 
     def _reverse_void_journal(self, db, sale_id: int, reason: str) -> None:
         try:
+            # 3.1.116: a sale voided a second time has its void as "<id>#2".
             row = db.execute(
-                "SELECT id FROM journal_entries WHERE source_module='sales' AND source_id=? "
+                "SELECT id FROM journal_entries WHERE source_module='sales' "
+                "AND (source_id=? OR source_id LIKE ?) "
                 "AND entry_type='sale_void' AND status='posted' AND deleted_at IS NULL "
                 "AND reversed_by_id IS NULL ORDER BY id DESC LIMIT 1",
-                (str(int(sale_id)),),
+                (str(int(sale_id)), f"{int(sale_id)}#%"),
             ).fetchone()
         except Exception:
             return
         if not row:
             return
         from desktop.utils.accounting_engine import reverse_journal
+        from desktop.utils.accounting_hooks import (
+            reverse_void_return_adjustment, sales_journal_source,
+        )
         result = reverse_journal(
             db, row['id'], reason=f'Unvoid: {reason}',
             user_id=self._user_id, username=self._username or 'superadmin',
-            source_module='sales', source_id=str(int(sale_id)),
+            source_module='sales',
+            source_id=sales_journal_source(db, int(sale_id), 'sale_unvoid'),
             entry_type='sale_unvoid',
         )
         if result.get('error') and 'already reversed' not in str(result.get('error')).lower():
             raise ValueError(result['error'])
+        reverse_void_return_adjustment(
+            db, int(sale_id), reason=f'Unvoid: {reason}',
+            user_id=self._user_id, username=self._username or 'superadmin',
+            safe=True)
 
     def get_sale_for_return(self, receipt: str) -> dict:
         """Lookup a completed sale with returnable line quantities."""
@@ -8307,6 +8362,25 @@ class APIClient:
                 }
             refund_total = 0.0
             described = []
+            # 3.1.116: quantities already waiting in Requests for this receipt.
+            # Two requests for the same last item made the second approval fail.
+            waiting = {}
+            for prior in db.execute(
+                "SELECT meta_json FROM cc_approvals WHERE type='refund' "
+                "AND lower(COALESCE(status,'')) IN ('pending','escalated')"
+            ).fetchall():
+                try:
+                    prior_meta = json.loads(prior['meta_json'] or '{}')
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(prior_meta, dict) or int(prior_meta.get('sale_id') or 0) != int(sale_id):
+                    continue
+                for prior_item in prior_meta.get('items') or []:
+                    try:
+                        key = int(prior_item.get('sale_item_id') or 0)
+                        waiting[key] = waiting.get(key, 0.0) + float(prior_item.get('quantity') or 0)
+                    except (AttributeError, TypeError, ValueError):
+                        continue
             for spec in items:
                 line = db.execute(
                     "SELECT * FROM sale_items WHERE id=? AND sale_id=?",
@@ -8329,6 +8403,18 @@ class APIClient:
                         ),
                         'status': 400,
                         'executed': False,
+                    }
+                pending_qty = round(waiting.get(int(spec['sale_item_id']), 0.0), 4)
+                if pending_qty > 0 and qty > round(sold - already - pending_qty, 4) + 0.0001:
+                    left = max(0.0, round(sold - already - pending_qty, 4))
+                    return {
+                        'error': (
+                            f'A return of {pending_qty:g} {line["product_name"]} is already '
+                            f'waiting in Requests. Only {left:g} more can be asked for.'
+                        ),
+                        'status': 409,
+                        'executed': False,
+                        'duplicate_request': True,
                     }
                 disc_share = round(float(line['discount'] or 0) * (qty / sold), 2) if sold else 0.0
                 line_total = round(qty * float(line['unit_price'] or 0) - disc_share, 2)
@@ -8423,6 +8509,9 @@ class APIClient:
                 'status': 400,
             }
         reason = (reason or '').strip()
+        if not reason and not items:
+            # 3.1.116: both problems in one message, not one per attempt.
+            return {'error': 'Select at least one item to return, and type a return reason.'}
         if not reason:
             return {'error': 'A return reason is required.'}
         if not items:
@@ -13363,7 +13452,7 @@ class APIClient:
         day = str(data.get('entry_date') or shop_today().isoformat())[:10]
         if day < shop_today().isoformat():
             note = str(data.get('backdate_reason') or '').strip()
-            if len(note) < 3 or note == 'Other':
+            if len(note) < 3 or note.rstrip(': ') == 'Other':
                 return {
                     'error': 'Choose a reason for this past journal date. If you choose Other, write what happened.',
                     'status': 400,
@@ -13520,9 +13609,24 @@ class APIClient:
         finally:
             db.close()
 
+    # 3.1.116: one typo (10,000,000,000,000) could post a cash expense of any size.
+    EXPENSE_MAX_AMOUNT = 10_000_000
+
     def accounting_create_expense(self, data: dict) -> dict:
         from desktop.utils.capability_modes import saved_mode_decision
         data = dict(data or {})
+        try:
+            _amount_check = float(data.get('amount') or 0)
+        except (TypeError, ValueError):
+            return {'error': 'Enter the expense amount as a number.', 'status': 400}
+        if _amount_check != _amount_check or _amount_check in (float('inf'), float('-inf')):
+            return {'error': 'Enter the expense amount as a number.', 'status': 400}
+        if _amount_check > self.EXPENSE_MAX_AMOUNT:
+            return {
+                'error': (f'An expense cannot be more than {self.EXPENSE_MAX_AMOUNT:,.0f}. '
+                          'Check the amount.'),
+                'status': 400,
+            }
         decision = saved_mode_decision(
             self, 'accounting.create_expenses', data.get('pin') or '',
             data.get('pin_username') or '', 'Record an expense',
@@ -13702,7 +13806,7 @@ class APIClient:
         day = str(data.get('transfer_date') or shop_today().isoformat())[:10]
         if day < shop_today().isoformat():
             note = str(data.get('backdate_reason') or '').strip()
-            if len(note) < 3 or note == 'Other':
+            if len(note) < 3 or note.rstrip(': ') == 'Other':
                 return {
                     'error': 'Choose a reason for this past transfer date. If you choose Other, write what happened.',
                     'status': 400,

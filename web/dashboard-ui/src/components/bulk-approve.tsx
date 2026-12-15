@@ -25,7 +25,7 @@ type BulkResult = {
   failed?: { id: number; kind: string; label: string; type_label?: string; error: string }[];
 };
 
-const PIN_TYPES = new Set(["void", "stock_adjust", "stock_adjustment", "supplier_void"]);
+const PIN_TYPES = new Set(["void", "stock_adjust", "stock_adjustment", "supplier_void", "refund"]);
 
 export const BULK_REFRESH_KEYS = [["requests-centre"], ["requests-centre-item"], ["pending-requests"], ["approvals"], ["backdate"], ["products"], ["sale-detail"]];
 
@@ -49,6 +49,7 @@ export function BulkApproveBar({ baseFilters, filters, filterLabel }: { baseFilt
   });
   const [confirming, setConfirming] = useState<{ scope: "all" | "filtered"; preview: Preview } | null>(null);
   const [pin, setPin] = useState("");
+  const [pinUser, setPinUser] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<BulkResult | null>(null);
 
@@ -65,7 +66,11 @@ export function BulkApproveBar({ baseFilters, filters, filterLabel }: { baseFilt
       const body: Record<string, unknown> = {
         items: confirming.preview.items.map((item) => ({ source: item.source, id: item.id })),
       };
-      if (pin.trim()) body.pin = pin.trim();
+      if (pin.trim()) {
+        body.pin = pin.trim();
+        // 3.1.116: whose Super Admin PIN this is.
+        body.pin_username = pinUser.trim();
+      }
       const res = (await POST<BulkResult>("/requests-centre/bulk-approve", body)) ?? { error: "Nothing was approved." };
       setResult(res);
       setConfirming(null);
@@ -117,7 +122,10 @@ export function BulkApproveBar({ baseFilters, filters, filterLabel }: { baseFilt
               </div>
             ) : null}
             {needsPin ? (
-              <Input type="password" autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super-Admin PIN (needed for voids and stock changes)" aria-label="Super-Admin PIN for bulk approve" />
+              <>
+                <Input autoComplete="off" value={pinUser} onChange={(e) => setPinUser(e.target.value)} placeholder="Super Admin username" aria-label="Super Admin username for bulk approve" />
+                <Input type="password" autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super-Admin PIN (needed for voids and stock changes)" aria-label="Super-Admin PIN for bulk approve" />
+              </>
             ) : null}
             <p className="text-xs text-text2">Each request is approved on its own with the same checks as the single Approve button. One failure does not undo the others. Voids over collected credit payments must be approved one at a time.</p>
             <div className="flex justify-end gap-2">

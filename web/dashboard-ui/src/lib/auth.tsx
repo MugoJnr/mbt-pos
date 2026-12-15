@@ -13,6 +13,7 @@ import {
   getUser,
   login as apiLogin,
   setSession,
+  takeSignedOutNotice,
   type MbtUser,
 } from "./api";
 type AuthCtx = {
@@ -108,7 +109,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const { isAuthed, login } = useAuth();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [err, setErr] = useState("");
+  // 3.1.116: a sign-in that ended mid-task explains itself instead of a silent reload.
+  const [err, setErr] = useState(() => (isAuthed ? "" : takeSignedOutNotice()));
   const [busy, setBusy] = useState(false);
 
   if (isAuthed) return <>{children}</>;

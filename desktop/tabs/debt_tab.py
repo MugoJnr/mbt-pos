@@ -28,6 +28,7 @@ from desktop.utils.option_lists import (
 )
 from desktop.utils.select_controls import Select, SearchableSelect
 from desktop.utils.security import has_permission
+from desktop.utils.money_text import parse_typed_amount
 
 _log = logging.getLogger(__name__)
 
@@ -2202,10 +2203,12 @@ class _DebtResolutionDialog(QDialog):
 
     def _write_off(self):
         reason = self._reason.text().strip()
-        try:
-            amount = round(float(self._amount.text().strip() or 0), 2)
-        except ValueError:
-            amount = 0
+        text = self._amount.text().strip()
+        parsed = parse_typed_amount(text)
+        if text and parsed is None:
+            QMessageBox.warning(self, 'Resolution', 'Type the amount as a number, for example 1500 or 1,500.')
+            return
+        amount = round(parsed or 0, 2)
         if amount <= 0:
             QMessageBox.warning(self, 'Resolution', 'Enter the amount to write off.')
             return

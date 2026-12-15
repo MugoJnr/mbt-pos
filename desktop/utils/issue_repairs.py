@@ -65,6 +65,7 @@ def repair_fields(rule_code: str) -> dict:
         "RETURN-UNLINKED": {"fields": ["original_sale_id"], "label": "Enter the original receipt id. This stays a return."},
         "PERM-DRIFT": {"fields": ["confirm"], "label": "Remove this one permission from this user."},
         "BACKUP-UNVERIFIED": {"fields": ["confirm"], "label": "Mark this backup failed. Nothing is restored."},
+        "ACCT-SALE-NO-JOURNAL": {"fields": ["confirm"], "label": "Post this sale's journal from the saved receipt."},
         "ACCT-UNBALANCED": {
             "fields": ["debit_account", "credit_account"],
             "label": "Post a new adjusting journal for the difference. The posted journal is not edited.",
@@ -460,6 +461,24 @@ def _apply(db, code: str, row, evidence: dict, payload: dict) -> dict:
             "note": f"Batch {layer_id} written off {remaining:g}. Reason: {reason}",
             "unchanged": {"other_batches": others},
         }
+    if code == "ACCT-SALE-NO-JOURNAL":
+        if not payload.get("confirm"):
+            return {"error": "Confirm posting this sale's journal.", "status": 400}
+        from desktop.utils.accounting_hooks import post_sale_journal, reverse_sale_journal
+        sale_id = int(entity_id)
+        try:
+            if evidence.get("voided"):
+                posted = reverse_sale_journal(db, sale_id, reason="Voided sale still in the books",
+                                              username=payload.get("_actor") or "", safe=False)
+            else:
+                posted = post_sale_journal(db, sale_id, username=payload.get("_actor") or "",
+                                           safe=False)
+        except Exception as exc:
+            return {"error": f"The journal was not posted. {exc}", "status": 409}
+        if posted.get("error") or posted.get("skipped"):
+            return {"error": f"The journal was not posted. {posted.get('error') or posted.get('reason')}",
+                    "status": 409}
+        return {"note": f"Posted the journal for sale {sale_id}."}
     if code == "FIFO-SKIPPED":
         if not payload.get("confirm"):
             return {"error": "Confirm the move back to the older batch. No cost was copied from the product card.", "status": 400}

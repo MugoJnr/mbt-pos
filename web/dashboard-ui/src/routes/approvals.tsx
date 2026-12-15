@@ -23,7 +23,8 @@ const TYPES = [
   "credit",
 ] as const;
 
-const EXECUTABLE = new Set(["void", "stock_adjust"]);
+// 3.1.116: an approved refund pays cash out, so it asks for the PIN too.
+const EXECUTABLE = new Set(["void", "stock_adjust", "refund"]);
 
 type Approval = {
   id: number;
@@ -64,6 +65,10 @@ function ApprovalsPage() {
     amount: "",
   });
   const [pin, setPin] = useState("");
+  // 3.1.116: the server checks a Super Admin's own PIN, so it needs whose PIN it is.
+  const [pinUser, setPinUser] = useState("");
+  // 3.1.116: Reject sends this note so the person who asked sees why.
+  const [rejectNote, setRejectNote] = useState("");
   const [actionError, setActionError] = useState("");
   const [receiptFor, setReceiptFor] = useState<Approval | null>(null);
   const [voidReceipt, setVoidReceipt] = useState("");
@@ -88,15 +93,15 @@ function ApprovalsPage() {
 
   const approveM = useMutation({
     mutationFn: async (item: { id: number; type: string; confirm?: boolean }) => {
-      if (EXECUTABLE.has(item.type) && !sessionSuper && !pin.trim()) {
+      if (EXECUTABLE.has(item.type) && !sessionSuper && (!pin.trim() || !pinUser.trim())) {
         return {
-          error: "Enter the Super-Admin PIN. The server checks it before anything changes.",
+          error: "Enter the Super Admin username and PIN. The server checks them before anything changes.",
         };
       }
       return await POST<{ success?: boolean; error?: string; message?: string; credit_payments_exist?: boolean } | null>(
         `/approvals/${item.id}/approve`,
         {
-          ...(EXECUTABLE.has(item.type) ? { pin } : {}),
+          ...(EXECUTABLE.has(item.type) ? { pin, pin_username: pinUser.trim() } : {}),
           ...(item.confirm ? { confirm_credit_payments: true } : {}),
         },
       );
@@ -119,12 +124,13 @@ function ApprovalsPage() {
     },
   });
   const rejectM = useMutation({
-    mutationFn: (id: number) => POST<{ success?: boolean; error?: string }>(`/approvals/${id}/reject`, {}),
+    mutationFn: (id: number) => POST<{ success?: boolean; error?: string }>(`/approvals/${id}/reject`, rejectNote.trim() ? { note: rejectNote.trim() } : {}),
     onSuccess: (data) => {
       if (!data || data.error || data.success === false) {
         setActionError(data?.error || "The request was not rejected.");
         return;
       }
+      setRejectNote("");
       setActionError("");
       qc.invalidateQueries({ queryKey: ["approvals"] });
     },
@@ -264,13 +270,31 @@ function ApprovalsPage() {
           Super-Admin PIN
         </div>
         <Input
+          aria-label="Super Admin username"
+          autoComplete="off"
+          value={pinUser}
+          placeholder="Super Admin username"
+          onChange={(e) => setPinUser(e.target.value)}
+          className="mb-2"
+        />
+        <Input
           type="password"
           autoComplete="off"
           value={pin}
-          placeholder="Required for void and stock"
+          placeholder="Required for void, refund and stock"
           onChange={(e) => setPin(e.target.value)}
         />
       </div>
+      ) : null}
+      {canReview ? (
+        <div className="mb-4 max-w-md">
+          <Input
+            aria-label="Reason sent with Reject"
+            value={rejectNote}
+            placeholder="Reason sent with Reject (optional)"
+            onChange={(e) => setRejectNote(e.target.value)}
+          />
+        </div>
       ) : null}
       {actionError ? (
         <div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-text">
@@ -420,7 +444,7 @@ function ApprovalsPage() {
                       </td>
                       <td className="px-4 py-3 text-text2">{a.requested_by || "—"}</td>
                       <td className="px-4 py-3">
-                        <Badge tone={tone(a.status) as any}>{a.status}</Badge>
+                        <Badge tone={tone(a.status) as any}>{a.status}</Badge>{(a as any).expired ? <span className="ml-1 text-xs text-err" title="Older than 24 hours. Approving it will be refused; ask for a new request.">expired</span> : null}
                       </td>
                       <td className="px-4 py-3">
                         {a.status === "pending" || a.status === "escalated" ? (
@@ -482,7 +506,7 @@ function ApprovalsPage() {
                     <div className="font-semibold text-text">{a.title}</div>
                     <div className="text-xs font-semibold text-gold">View receipt</div>
                   </div>
-                  <Badge tone={tone(a.status) as any}>{a.status}</Badge>
+                  <Badge tone={tone(a.status) as any}>{a.status}</Badge>{(a as any).expired ? <span className="ml-1 text-xs text-err" title="Older than 24 hours. Approving it will be refused; ask for a new request.">expired</span> : null}
                 </div>
                 {a.details ? <p className="text-sm text-text2 mb-2">{a.details}</p> : null}
                 <div className="flex items-center justify-between text-sm mb-3">

@@ -149,6 +149,14 @@ def _one(conn, sql, default=None):
     return row[0] if row and row[0] is not None else default
 
 
+# Records that a restore to an older copy would remove (3.1.116).
+_ROLLBACK_TABLES = ('stock_receipts', 'supplier_payments', 'debt_payments', 'expense_entries')
+_ROLLBACK_LABELS = {
+    'stock_receipts': 'deliveries', 'supplier_payments': 'supplier payments',
+    'debt_payments': 'debt payments', 'expense_entries': 'expenses',
+}
+
+
 def assess_snapshot(live: str, snapshot: str) -> dict:
     """Compare a snapshot with the shop database it would replace (MBT-027).
 
@@ -158,7 +166,7 @@ def assess_snapshot(live: str, snapshot: str) -> dict:
     rollback_sales: live sales newer than the newest sale in the snapshot.
     """
     out = {'shop_db': False, 'in_use': False, 'missing_tables': [], 'foreign': False,
-           'rollback_sales': 0, 'live_shop': '', 'snapshot_shop': '',
+           'rollback_sales': 0, 'rollback_other': {}, 'live_shop': '', 'snapshot_shop': '',
            'snapshot_newest': '', 'live_newest': ''}
     if not os.path.isfile(live):
         return out
@@ -182,6 +190,14 @@ def assess_snapshot(live: str, snapshot: str) -> dict:
             out['snapshot_shop'] = str(_one(
                 sc, "SELECT value FROM system_settings WHERE key='shop_instance_id'", '') or '')
             out['snapshot_newest'] = str(_one(sc, 'SELECT MAX(created_at) FROM sales', '') or '')
+            # 3.1.116: rows are compared by id too. A backdated sale carries an
+            # older created_at, and deliveries, supplier payments, debt payments
+            # and expenses were not compared at all, so a restore could drop
+            # them with no warning.
+            snap_max = {}
+            for table in ('sales',) + _ROLLBACK_TABLES:
+                if table in st:
+                    snap_max[table] = int(_one(sc, f'SELECT MAX(id) FROM "{table}"', 0) or 0)
         finally:
             sc.close()
         out['foreign'] = bool(out['live_shop'] and out['snapshot_shop']
@@ -189,11 +205,26 @@ def assess_snapshot(live: str, snapshot: str) -> dict:
         if out['in_use']:
             newest = out['snapshot_newest']
             try:
-                out['rollback_sales'] = int(lc.execute(
-                    'SELECT COUNT(*) FROM sales WHERE created_at > ?', (newest,)
-                ).fetchone()[0]) if newest else int(_one(lc, 'SELECT COUNT(*) FROM sales', 0))
+                if newest:
+                    out['rollback_sales'] = int(lc.execute(
+                        'SELECT COUNT(*) FROM sales WHERE created_at > ? OR id > ?',
+                        (newest, snap_max.get('sales', 0)),
+                    ).fetchone()[0])
+                else:
+                    out['rollback_sales'] = int(_one(lc, 'SELECT COUNT(*) FROM sales', 0))
             except sqlite3.Error:
                 out['rollback_sales'] = 0
+            for table in _ROLLBACK_TABLES:
+                if table not in lt or table not in snap_max:
+                    continue
+                try:
+                    later = int(lc.execute(
+                        f'SELECT COUNT(*) FROM "{table}" WHERE id > ?', (snap_max[table],)
+                    ).fetchone()[0])
+                except sqlite3.Error:
+                    later = 0
+                if later:
+                    out['rollback_other'][table] = later
     finally:
         lc.close()
     return out
@@ -227,10 +258,14 @@ def install_verified_snapshot(live: str, snapshot: str, *, allow_rollback: bool 
             'This backup is from a different shop database. Restoring it replaces '
             'every user, sale and setting on this till with that shop\'s data.',
             'foreign_shop')
-    if facts['in_use'] and facts['rollback_sales'] and not allow_rollback:
+    other = facts.get('rollback_other') or {}
+    if facts['in_use'] and (facts['rollback_sales'] or other) and not allow_rollback:
+        extra = ''.join(
+            f", {count} {_ROLLBACK_LABELS.get(table, table)}" for table, count in other.items()
+        )
         raise RestoreConfirmationRequired(
             f"This backup is older than the shop on this till. {facts['rollback_sales']} "
-            'sale(s) recorded after it, and any later user, password, price and audit '
+            f'sale(s){extra} recorded after it, and any later user, password, price and audit '
             'changes, will be removed from this till (a copy of the current database is kept).',
             'rollback')
     live = os.path.abspath(live)

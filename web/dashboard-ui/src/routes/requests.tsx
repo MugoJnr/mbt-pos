@@ -157,6 +157,19 @@ function decisionCopy(row: CentreRow | null, detail: any) {
     };
   }
   const open = reviewer && awaiting && !own;
+  if (kind === "refund") {
+    // 3.1.116: a refund moves stock and money; the generic price copy was wrong.
+    return {
+      approve: open, reject: open, back: false,
+      note: own && awaiting
+        ? "You cannot approve your own return request."
+        : open
+          ? (role === "superadmin"
+            ? "Approve returns the goods and refunds or reduces the debt once. Reject leaves the sale unchanged."
+            : "Approve asks for the Super Admin username and PIN, then returns the goods and refunds or reduces the debt once. Reject leaves the sale unchanged.")
+          : "A manager uses Approve or Reject. Stock and money stay unchanged until then.",
+    };
+  }
   return {
     approve: open, reject: open, back: false,
     note: own && awaiting
@@ -175,6 +188,8 @@ function RequestsCentrePage() {
   const [selected, setSelected] = useState<CentreRow | null>(null);
   const [openReceipt, setOpenReceipt] = useState(false);
   const [pin, setPin] = useState("");
+  // 3.1.116: whose Super Admin PIN this is (each Super Admin has their own).
+  const [pinUser, setPinUser] = useState("");
   const [reason, setReason] = useState("");
   const [decisionError, setDecisionError] = useState("");
   const [confirmCredit, setConfirmCredit] = useState(false);
@@ -218,8 +233,8 @@ function RequestsCentrePage() {
       return;
     }
     const kind = String(detail?.type || selected.type || "");
-    if (action === "approve" && role !== "superadmin" && (selected.source === "stock" || selected.source === "delivery" && kind === "supplier_void" || kind === "void" || kind === "stock_adjust") && !pin.trim()) {
-      setDecisionError("Enter the Super-Admin PIN. Nothing changes until the server accepts it.");
+    if (action === "approve" && role !== "superadmin" && (selected.source === "stock" || selected.source === "delivery" && kind === "supplier_void" || kind === "void" || kind === "stock_adjust" || kind === "refund") && (!pin.trim() || !pinUser.trim())) {
+      setDecisionError("Enter the Super Admin username and PIN. Nothing changes until the server accepts them.");
       return;
     }
     setBusy(true);
@@ -234,6 +249,7 @@ function RequestsCentrePage() {
           decision: action === "approve" ? "approve" : "reject",
           note: reason,
           pin,
+          pin_username: pinUser.trim(),
         })) ?? {};
       } else if (selected.source === "stock") {
         result = (await POST(`/stock-adjustment-requests/${selected.source_id}/review`, {
@@ -242,7 +258,7 @@ function RequestsCentrePage() {
           note: reason,
         })) ?? {};
       } else {
-        result = (await POST(`/approvals/${selected.source_id}/${action}`, action === "approve" ? { pin, confirm_credit_payments: confirmCredit } : { note: reason })) ?? {};
+        result = (await POST(`/approvals/${selected.source_id}/${action}`, action === "approve" ? { pin, pin_username: pinUser.trim(), confirm_credit_payments: confirmCredit } : { note: reason })) ?? {};
       }
       if (result?.credit_payments_exist && !confirmCredit) {
         setConfirmCredit(true);
@@ -267,7 +283,7 @@ function RequestsCentrePage() {
     }
   }
 
-  const needsPin = role !== "superadmin" && (selected?.source === "stock" || selected?.type === "supplier_void" || selected?.type === "void" || selected?.type === "stock_adjust" || selected?.type === "stock_adjustment");
+  const needsPin = role !== "superadmin" && (selected?.source === "stock" || selected?.type === "supplier_void" || selected?.type === "void" || selected?.type === "stock_adjust" || selected?.type === "stock_adjustment" || selected?.type === "refund");
   const amountLabel = selected?.impact
     || (detail?.receipt?.total != null ? KES(Number(detail.receipt.total)) : "");
   const decisionBox = (
@@ -277,7 +293,10 @@ function RequestsCentrePage() {
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason, if you reject or return" aria-label="Decision reason" />
         {needsPin ? (
-          <Input type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super-Admin PIN" aria-label="Super-Admin PIN" />
+          <>
+            <Input value={pinUser} onChange={(e) => setPinUser(e.target.value)} placeholder="Super Admin username" aria-label="Super Admin username" autoComplete="off" />
+            <Input type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Super-Admin PIN" aria-label="Super-Admin PIN" />
+          </>
         ) : null}
       </div>
       {decisionError ? <p className="mt-2 text-sm text-err">{decisionError}</p> : null}

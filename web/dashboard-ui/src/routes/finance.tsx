@@ -7,6 +7,8 @@ import { GET, POST } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { BusinessDateField } from "@/components/business-date-field";
 import { KES, shopTodayISO } from "@/lib/format";
+import { backdateReasonMissing } from "@/lib/backdate-reason";
+import { MONEY_HINT, parseMoney } from "@/lib/money";
 
 export const Route = createFileRoute("/finance")({
   component: FinancePage,
@@ -92,17 +94,31 @@ function FinancePage() {
 
   async function saveExpense() {
     setMsg("");
+    // 3.1.116: "1,500" or "KES 500" is read as the amount; an expense needs a description.
+    const expenseAmount = parseMoney(amount);
+    if (expenseAmount === null) {
+      setMsg(MONEY_HINT);
+      return;
+    }
+    if (!(expenseAmount > 0)) {
+      setMsg("Enter the expense amount.");
+      return;
+    }
+    if (!description.trim()) {
+      setMsg("Type what the expense was for.");
+      return;
+    }
     if (expenseDate < today && !expenseConfirmed && !["manager", "admin", "superadmin"].includes(role)) {
       setMsg("Confirm the backdated date. The expense is not posted until a different administrator approves it.");
       return;
     }
-    if (expenseDate < today && !["manager", "admin", "superadmin"].includes(role) && (expenseBackdate.trim().length < 3 || expenseBackdate.trim() === "Other")) {
+    if (expenseDate < today && !["manager", "admin", "superadmin"].includes(role) && backdateReasonMissing(expenseBackdate)) {
       setMsg("Choose a reason for this past date. If you choose Other, write what happened.");
       return;
     }
     const res = await POST<any>("/finance/expenses", {
-      amount,
-      description,
+      amount: expenseAmount,
+      description: description.trim(),
       vendor_name: vendor,
       expense_date: expenseDate,
       backdate_reason: expenseBackdate.trim(),
@@ -131,7 +147,11 @@ function FinancePage() {
 
   async function saveTransfer() {
     setMsg("");
-    const value = Number(transferAmount);
+    const value = parseMoney(transferAmount);
+    if (value === null) {
+      setMsg(MONEY_HINT);
+      return;
+    }
     if (!Number.isFinite(value) || value <= 0) {
       setMsg("Enter a transfer amount greater than zero.");
       return;
@@ -140,7 +160,7 @@ function FinancePage() {
       setMsg("Confirm the past transfer date before posting.");
       return;
     }
-    if (transferDate < today && (transferBackdate.trim().length < 3 || transferBackdate.trim() === "Other")) {
+    if (transferDate < today && backdateReasonMissing(transferBackdate)) {
       setMsg("Choose a reason for this past date. If you choose Other, write what happened.");
       return;
     }
@@ -178,7 +198,11 @@ function FinancePage() {
 
   async function postJournal() {
     setMsg("");
-    const value = Number(journalAmount);
+    const value = parseMoney(journalAmount);
+    if (value === null) {
+      setMsg(MONEY_HINT);
+      return;
+    }
     if (!journalDesc.trim() || !Number.isFinite(value) || value <= 0) {
       setMsg("Enter a description and an amount greater than zero.");
       return;
@@ -187,7 +211,7 @@ function FinancePage() {
       setMsg("Confirm the past journal date before posting.");
       return;
     }
-    if (journalDate < today && (journalBackdate.trim().length < 3 || journalBackdate.trim() === "Other")) {
+    if (journalDate < today && backdateReasonMissing(journalBackdate)) {
       setMsg("Choose a reason for this past date. If you choose Other, write what happened.");
       return;
     }
