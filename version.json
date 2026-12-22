@@ -1,8 +1,8 @@
 {
-    "version": "3.1.118",
-    "build": "RC-2026-12-16-v3.1.118",
-    "released": "2026-12-16",
-    "release_notes": "Screens and speed update. Point of Sale on short and scaled screens (1366x768, 1280x720, 1024x600, and laptops at 125 % or 150 % scaling): the totals, Amount Paid, Change and Complete Sale no longer draw on top of each other and Complete Sale is always fully visible; on laptop screens Clear, Hold, Resume, Preview, Reprint, Void and Returns stay visible and Amount Paid and Change sit side by side; on the smallest screens the cart scrolls with the payment options. Large screens look exactly as before, and Checkout Pro is unchanged. Windows that are taller than the screen, such as Return Sale, can now be scrolled. Big shops: Inventory opens about twice as fast (the first rows show at once, the rest load in the background), Accounting no longer loads its figures twice when it opens, long lists such as Consumption open faster, and the till no longer prepares other screens in the background while the cashier is typing, scanning or clicking.",
+    "version": "3.1.119",
+    "build": "RC-2026-12-22-v3.1.119",
+    "released": "2026-12-22",
+    "release_notes": "Costing update. When many products already have a buying price but past sales or shelf stock still have no cost, Issues and Inventory on the till and the web dashboard can apply those saved buying prices in one step. Products with no buying price are left alone, sale totals and stock quantities do not change, and the Issues list is checked once at the end instead of once per product. Cost recorded later is posted on the sale's own business day when that month is still open, and a cost-correction batch is not treated as a skipped older shelf batch.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.118/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.119/MBT_POS_Setup.exe"
 }

@@ -331,6 +331,36 @@ function Inventory() {
   });
   const [costFixValue, setCostFixValue] = useState("");
   const [costFixBusy, setCostFixBusy] = useState(false);
+  const bulkCostQ = useQuery({
+    queryKey: ["bulk-cost-backfill"],
+    queryFn: () => GET<{ eligible_products?: number; uncosted_sales?: number; stock_without_cost?: number; skipped_no_buying_price?: number; can_apply?: boolean; error?: string }>("/products/cost-backfill/bulk"),
+    enabled: seeCost,
+  });
+  const [bulkCostBusy, setBulkCostBusy] = useState(false);
+  async function applyBulkCost() {
+    const eligible = Number(bulkCostQ.data?.eligible_products || 0);
+    if (eligible <= 0) return;
+    const ok = window.confirm(
+      `Use the buying price already saved on ${eligible} product${eligible === 1 ? "" : "s"}?\n\n` +
+        "Sale totals and stock quantities do not change. Products with no buying price are left alone.",
+    );
+    if (!ok) return;
+    setBulkCostBusy(true);
+    try {
+      const res = await POST<{ success?: boolean; error?: string; message?: string }>("/products/cost-backfill/bulk", {});
+      if (!res?.success) {
+        toast.error(res?.error || "The buying prices were not applied.");
+        return;
+      }
+      toast.success(res.message || "Costs updated.");
+      qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
+      qc.invalidateQueries({ queryKey: ["product-cost-backfill"] });
+      qc.invalidateQueries({ queryKey: ["issues"] });
+      qc.invalidateQueries({ queryKey: ["products"] });
+    } finally {
+      setBulkCostBusy(false);
+    }
+  }
   async function applyCostFix() {
     if (!productDetail) return;
     const typed = costFixValue.trim();
@@ -1852,6 +1882,32 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
           <RefreshCw className="h-4 w-4" /> Refresh
         </Button>
       </div>
+
+      {seeCost && Number(bulkCostQ.data?.eligible_products || 0) > 0 ? (
+        <Card className="mb-4 border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" data-testid="inventory-bulk-cost-backfill">
+          <div className="font-semibold">Saved buying prices can fill missing costs</div>
+          <p className="mt-1">
+            {Number(bulkCostQ.data?.eligible_products || 0)} product{Number(bulkCostQ.data?.eligible_products || 0) === 1 ? "" : "s"},{" "}
+            {Number(bulkCostQ.data?.uncosted_sales || 0)} receipt{Number(bulkCostQ.data?.uncosted_sales || 0) === 1 ? "" : "s"}
+            {Number(bulkCostQ.data?.stock_without_cost || 0) > 0
+              ? `, and ${Number(bulkCostQ.data?.stock_without_cost)} shelf units`
+              : ""}{" "}
+            can be costed from the buying price already saved on the card.
+            {Number(bulkCostQ.data?.skipped_no_buying_price || 0) > 0
+              ? ` ${bulkCostQ.data?.skipped_no_buying_price} product${Number(bulkCostQ.data?.skipped_no_buying_price) === 1 ? "" : "s"} still ${Number(bulkCostQ.data?.skipped_no_buying_price) === 1 ? "needs" : "need"} a buying price first.`
+              : ""}
+          </p>
+          {bulkCostQ.data?.can_apply ? (
+            <div className="mt-2">
+              <Button disabled={bulkCostBusy} onClick={() => void applyBulkCost()}>
+                {bulkCostBusy ? "Costing saved buying prices…" : "Use saved buying prices"}
+              </Button>
+            </div>
+          ) : (
+            <p className="mt-1 text-xs">An administrator can apply the saved buying prices here or on the Issues page.</p>
+          )}
+        </Card>
+      ) : null}
 
       {panel === "stocktake" && canStocktake ? (
         <WorkPanel title="Stocktake" onClose={() => setPanel(null)}>

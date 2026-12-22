@@ -28,6 +28,12 @@ Rules kept from the costing design (MBT_POS_CONVERSATION_DECISIONS.md):
   one-off batch used by that receipt. Sale totals, receipts and stock
   quantities do not change.
 * Running it twice finds nothing left uncovered and writes nothing.
+
+3.1.119: a shop with hundreds of products that already have a buying price
+can preview and apply the same repair in one pass. Each product still goes
+through apply_buying_price. The Issues scan runs once at the end, not once
+per product. Products whose saved cost_price is not above zero are left
+alone. Stock quantities and FIFO layer order are not changed.
 """
 from __future__ import annotations
 
@@ -311,3 +317,175 @@ def refresh_issues(db, actor: str) -> None:
     except Exception:
         import logging
         logging.getLogger(__name__).warning("issue rescan after cost change skipped", exc_info=True)
+
+
+def _saved_cost(value) -> float | None:
+    try:
+        cost = None if value is None else round(float(value), 4)
+    except (TypeError, ValueError):
+        return None
+    return cost if cost is not None and cost > 0 else None
+
+
+def _product_rows(db) -> list:
+    cols = _columns(db, "products")
+    active = "COALESCE(is_active,1)" if "is_active" in cols else "1"
+    return db.execute(
+        f"SELECT id, name, cost_price, {active} AS is_active FROM products ORDER BY id"
+    ).fetchall()
+
+
+def bulk_preview(db) -> dict:
+    """Shop-wide: products that already have a buying price but still have gaps.
+
+    Writes nothing. Products with cost_price <= 0 are counted as skipped so
+    the screen can say they still need a buying price first.
+    """
+    from desktop.utils.stock_layers import ensure_cost_layers
+    ensure_cost_layers(db)
+    eligible = []
+    skipped_products = 0
+    skipped_uncosted_sales = 0
+    skipped_no_buying_price = 0
+    uncosted_sales_n = 0
+    uncosted_units = 0.0
+    uncosted_revenue = 0.0
+    stock_units = 0.0
+    for row in _product_rows(db):
+        pid = int(row["id"])
+        card = _saved_cost(row["cost_price"])
+        sales = uncosted_sales(db, pid)
+        shelf = stock_without_cost(db, pid)
+        sale_n = len(sales)
+        units = round(sum(item["gap_qty"] for item in sales), 4)
+        revenue = round(sum(item["revenue"] for item in sales), 2)
+        if card is None:
+            active = int(row["is_active"] or 0) == 1
+            if sale_n > 0 or shelf > 0.05 or active:
+                skipped_products += 1
+                skipped_uncosted_sales += sale_n
+                if active:
+                    skipped_no_buying_price += 1
+            continue
+        if sale_n <= 0 and shelf <= 0.05:
+            continue
+        eligible.append({
+            "product_id": pid,
+            "name": row["name"] or "",
+            "card_cost": card,
+            "uncosted_sales": sale_n,
+            "uncosted_units": units,
+            "uncosted_revenue": revenue,
+            "stock_without_cost": shelf,
+        })
+        uncosted_sales_n += sale_n
+        uncosted_units = round(uncosted_units + units, 4)
+        uncosted_revenue = round(uncosted_revenue + revenue, 2)
+        stock_units = round(stock_units + shelf, 4)
+    return {
+        "eligible_products": len(eligible),
+        "uncosted_sales": uncosted_sales_n,
+        "uncosted_lines": uncosted_sales_n,
+        "uncosted_units": uncosted_units,
+        "uncosted_revenue": uncosted_revenue,
+        "stock_without_cost": stock_units,
+        "skipped_products": skipped_products,
+        "skipped_uncosted_sales": skipped_uncosted_sales,
+        "skipped_no_buying_price": skipped_no_buying_price,
+        "products": eligible,
+    }
+
+
+def bulk_apply(db, *, actor: str, reason: str = "", user_id=None) -> dict:
+    """Cost every eligible product from its saved buying price.
+
+    The caller owns the transaction. Each product runs in its own savepoint
+    so one failure does not undo the others. This does not scan Issues.
+    """
+    preview = bulk_preview(db)
+    why = (reason or "").strip() or "Saved buying price applied to uncosted sales and stock"
+    products_updated = 0
+    sales_updated = 0
+    units_costed = 0.0
+    stock_costed = 0.0
+    cost_added = 0.0
+    receipts = []
+    errors = []
+    for item in preview["products"]:
+        pid = int(item["product_id"])
+        mark = f"bulk_cost_{pid}"
+        db.execute(f"SAVEPOINT {mark}")
+        try:
+            result = apply_buying_price(
+                db, pid, item["card_cost"],
+                actor=actor or "",
+                reason=why,
+                source="product-bulk-repair",
+                user_id=user_id,
+            )
+            if result.get("error"):
+                db.execute(f"ROLLBACK TO {mark}")
+                db.execute(f"RELEASE {mark}")
+                errors.append({
+                    "product_id": pid,
+                    "name": item.get("name") or "",
+                    "error": str(result["error"]),
+                })
+                continue
+            db.execute(f"RELEASE {mark}")
+        except Exception as exc:
+            db.execute(f"ROLLBACK TO {mark}")
+            db.execute(f"RELEASE {mark}")
+            errors.append({
+                "product_id": pid,
+                "name": item.get("name") or "",
+                "error": str(exc),
+            })
+            continue
+        sales_n = int(result.get("sales_updated") or 0)
+        stock_n = float(result.get("stock_costed") or 0)
+        if sales_n or stock_n:
+            products_updated += 1
+            sales_updated += sales_n
+            units_costed = round(units_costed + float(result.get("units_costed") or 0), 4)
+            stock_costed = round(stock_costed + stock_n, 4)
+            cost_added = round(cost_added + float(result.get("cost_added") or 0), 2)
+            receipts.extend(result.get("receipts") or [])
+    parts = []
+    if products_updated:
+        parts.append(
+            f"Updated {products_updated} product{'s' if products_updated != 1 else ''} "
+            f"from the buying price already saved on the card."
+        )
+    if sales_updated:
+        parts.append(
+            f"Profit on {sales_updated} past sale{'s' if sales_updated != 1 else ''} "
+            f"({units_costed:g} units) now has a cost."
+        )
+    if stock_costed:
+        parts.append(f"{stock_costed:g} units on the shelf now have a buying price.")
+    if preview["skipped_products"]:
+        skipped = preview["skipped_products"]
+        parts.append(
+            f"{skipped} product{'s' if skipped != 1 else ''} still "
+            f"{'need' if skipped != 1 else 'needs'} a buying price first."
+        )
+    if errors:
+        parts.append(
+            f"{len(errors)} product{'s' if len(errors) != 1 else ''} could not be updated."
+        )
+    if not parts:
+        parts.append("Nothing to update. Every sale and every unit on the shelf already has a cost.")
+    return {
+        "success": True,
+        "products_updated": products_updated,
+        "sales_updated": sales_updated,
+        "units_costed": units_costed,
+        "cost_added": cost_added,
+        "stock_costed": stock_costed,
+        "receipts": receipts,
+        "errors": errors,
+        "skipped_products": preview["skipped_products"],
+        "skipped_no_buying_price": preview["skipped_no_buying_price"],
+        "message": " ".join(parts),
+    }

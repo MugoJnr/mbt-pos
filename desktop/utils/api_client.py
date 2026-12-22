@@ -3468,6 +3468,58 @@ class APIClient:
             result['message'] = 'Nothing to update. Every sale and every unit on the shelf already has a cost.'
         return result
 
+    def bulk_cost_backfill_preview(self) -> dict:
+        """Shop-wide count of uncosted sales and shelf stock that already have a buying price (3.1.119)."""
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'inventory.view_cost'):
+            return {'error': 'You cannot view product costs.', 'status': 403}
+        from desktop.utils.cost_backfill import bulk_preview
+        db = _db()
+        try:
+            out = bulk_preview(db)
+            out.pop('products', None)
+            out['can_apply'] = has_permission(client_actor(self), 'accounting.reconcile_cost')
+            return out
+        finally:
+            db.close()
+
+    def apply_bulk_cost_backfill(self, reason: str = '') -> dict:
+        """Use each product's saved buying price for every eligible uncosted sale and shelf gap (3.1.119).
+
+        One transaction, one savepoint per product, and one Issues scan at the
+        end. Products whose saved cost_price is not above zero are not touched.
+        """
+        from desktop.utils.security import client_actor, has_permission
+        if not has_permission(client_actor(self), 'accounting.reconcile_cost'):
+            return {'error': 'Only an administrator can record a missing cost.', 'status': 403}
+        from desktop.utils.cost_backfill import bulk_apply, refresh_issues
+        db = _db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            result = bulk_apply(
+                db,
+                actor=self._username or '',
+                reason=(reason or '').strip() or 'Saved buying price applied to uncosted sales and stock',
+                user_id=self._user_id,
+            )
+            db.commit()
+            refresh_issues(db, self._username or 'system')
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('bulk cost backfill failed')
+            return {'error': f'Could not apply the saved buying prices: {exc}', 'status': 500}
+        finally:
+            db.close()
+        if result.get('products_updated') or result.get('sales_updated') or result.get('stock_costed'):
+            _audit(self._user_id, self._username, 'COST_BACKFILL', 'inventory',
+                   f"bulk products={result.get('products_updated')} sales={result.get('sales_updated')} "
+                   f"units={result.get('units_costed')} stock={result.get('stock_costed')} "
+                   f"errors={len(result.get('errors') or [])}")
+        return result
+
     def _backfill_added_cost(self, db, old, data: dict):
         """A buying price saved for a product that had none (3.1.115).
 

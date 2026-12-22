@@ -1605,6 +1605,91 @@ class InventoryTab(QWidget):
             f"Attention {counts['attention']}  ·  Critical {counts['critical']}"
         ))
         lay.addWidget(Caption('Opening a row does not resolve it. Saving the real correction does.'))
+        bulk_box = QWidget()
+        bulk_lay = QVBoxLayout(bulk_box)
+        bulk_lay.setContentsMargins(0, 0, 0, 0)
+        bulk_caption = Caption('')
+        bulk_caption.setWordWrap(True)
+        bulk_btn = PrimaryBtn('Use saved buying prices', 40)
+        bulk_btn.setToolTip('Cost every product that already has a buying price. Sale totals and stock quantities do not change.')
+        bulk_lay.addWidget(bulk_caption)
+        bulk_lay.addWidget(bulk_btn, 0, Qt.AlignLeft)
+        bulk_box.setVisible(False)
+        lay.addWidget(bulk_box)
+
+        def _refresh_bulk_offer():
+            from desktop.utils.security import has_permission
+            if not has_permission(self.user, 'inventory.view_cost'):
+                bulk_box.setVisible(False)
+                return
+            try:
+                info = self.api.bulk_cost_backfill_preview() or {}
+            except Exception:
+                _log.exception('bulk cost backfill preview')
+                bulk_box.setVisible(False)
+                return
+            if info.get('error'):
+                bulk_box.setVisible(False)
+                return
+            eligible = int(info.get('eligible_products') or 0)
+            skipped = int(info.get('skipped_no_buying_price') or info.get('skipped_products') or 0)
+            if eligible <= 0:
+                bulk_box.setVisible(False)
+                return
+            parts = []
+            if eligible:
+                parts.append(
+                    f"{eligible} product(s), {int(info.get('uncosted_sales') or 0)} receipt(s), "
+                    f"{float(info.get('uncosted_units') or 0):g} sold units"
+                    + (f", KES {float(info.get('uncosted_revenue') or 0):,.2f}" if float(info.get('uncosted_revenue') or 0) else "")
+                    + (f", and {float(info.get('stock_without_cost') or 0):g} shelf units" if float(info.get('stock_without_cost') or 0) else "")
+                    + " can be costed from the buying price already saved on the card."
+                )
+            if skipped:
+                parts.append(
+                    f"{skipped} product(s) still need a buying price first. Those products are left alone."
+                )
+            bulk_caption.setText("\n".join(parts))
+            can_apply = bool(info.get('can_apply')) and eligible > 0 and has_permission(self.user, 'accounting.reconcile_cost')
+            bulk_btn.setVisible(can_apply)
+            bulk_box.setVisible(True)
+
+        def _apply_bulk():
+            try:
+                info = self.api.bulk_cost_backfill_preview() or {}
+            except Exception as e:
+                QMessageBox.warning(dlg, 'Saved buying prices', str(e))
+                return
+            eligible = int(info.get('eligible_products') or 0)
+            if eligible <= 0:
+                QMessageBox.information(dlg, 'Saved buying prices', 'Nothing to update. Every sale and every unit on the shelf already has a cost.')
+                _refresh_bulk_offer()
+                return
+            ask = QMessageBox.question(
+                dlg, 'Saved buying prices',
+                f"Use the buying price already saved on {eligible} product(s)?\n\n"
+                f"{int(info.get('uncosted_sales') or 0)} receipt(s) and "
+                f"{float(info.get('stock_without_cost') or 0):g} shelf units will get that cost.\n"
+                "Sale totals and stock quantities do not change. Products with no buying price are left alone.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ask != QMessageBox.Yes:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                done = self.api.apply_bulk_cost_backfill()
+            finally:
+                QApplication.restoreOverrideCursor()
+            if done.get('error'):
+                QMessageBox.warning(dlg, 'Saved buying prices', done['error'])
+                return
+            QMessageBox.information(dlg, 'Saved buying prices', done.get('message') or 'Costs updated.')
+            dlg.accept()
+            self.refresh()
+            self._open_issues()
+
+        bulk_btn.clicked.connect(_apply_bulk)
+        _refresh_bulk_offer()
         table = make_table(['Severity', 'Issue', 'Since'], stretch_col=1)
         header = table.horizontalHeader()
         header.setStretchLastSection(False)
