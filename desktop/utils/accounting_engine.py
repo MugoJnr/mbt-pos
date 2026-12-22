@@ -865,8 +865,8 @@ def profit_and_loss(conn, start=None, end=None) -> dict:
     rows = conn.execute(
         """
         SELECT coa.code, coa.name, coa.account_type, coa.normal_balance,
-               COALESCE(SUM(jl.debit),0) as debit_total,
-               COALESCE(SUM(jl.credit),0) as credit_total
+               COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit ELSE 0 END),0) as debit_total,
+               COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit ELSE 0 END),0) as credit_total
         FROM chart_of_accounts coa
         LEFT JOIN journal_lines jl ON jl.account_code=coa.code
         LEFT JOIN journal_entries je ON je.id=jl.journal_id

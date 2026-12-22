@@ -1949,6 +1949,27 @@ def update_product(pid):
     return jsonify(result), code
 
 
+@app.route('/api/products/cost-backfill/bulk', methods=['GET', 'POST'])
+@token_required
+def product_cost_backfill_bulk():
+    """3.1.119: preview or apply saved buying prices for every eligible product."""
+    if not _tab_open('inventory'):
+        return jsonify({'error': 'Inventory access required'}), 403
+    user = g.current_user or {}
+    from desktop.utils.api_client import APIClient
+    api = APIClient()
+    api._user_id = user.get('id')
+    api._username = user.get('username') or user.get('full_name') or 'web'
+    api._role = (user.get('role') or '').lower()
+    if request.method == 'GET':
+        result = api.bulk_cost_backfill_preview()
+    else:
+        body = request.json or {}
+        result = api.apply_bulk_cost_backfill(body.get('reason') or '')
+    code = 200 if not result.get('error') else int(result.get('status') or 400)
+    return jsonify(result), code
+
+
 @app.route('/api/products/<int:pid>/cost-backfill', methods=['GET', 'POST'])
 @token_required
 def product_cost_backfill(pid):

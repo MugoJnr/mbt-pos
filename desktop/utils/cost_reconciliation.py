@@ -151,6 +151,43 @@ def list_uncosted(db, start: str, end: str, sample_limit: int = 100) -> dict:
     }
 
 
+def _sale_journal_date(db, sale_id: int) -> str:
+    """Business day of the sale, or today when that accounting period is closed.
+
+    Sale journals already use sale_date. A cost recorded later belongs on the
+    same day so Books P&L for October stays October. A closed period cannot
+    take a new journal, so the correction then posts today rather than being
+    dropped.
+    """
+    from datetime import date
+    today = date.today().isoformat()
+    day = today
+    try:
+        cols = {item[1] for item in db.execute("PRAGMA table_info(sales)")}
+        fields = [name for name in ("sale_date", "created_at") if name in cols]
+        if fields:
+            row = db.execute(
+                f"SELECT {', '.join(fields)} FROM sales WHERE id=?", (int(sale_id),)
+            ).fetchone()
+            if row is not None:
+                raw = ""
+                for name in fields:
+                    raw = (row[name] if hasattr(row, "keys") else row[fields.index(name)]) or ""
+                    if raw:
+                        break
+                day = str(raw)[:10] or today
+    except Exception:
+        day = today
+    try:
+        from desktop.utils.accounting_engine import period_for_date
+        period = period_for_date(db, day)
+        if period and (period.get("status") or "") == "closed":
+            return today
+    except Exception:
+        return day
+    return day
+
+
 def _post_cost_journal(db, recon_id, sale_id: int, receipt: str, name: str, qty: float,
                        cost: float, username: str) -> None:
     """Dr Cost of goods sold, Cr Opening Balance Equity for a cost recorded later (3.1.115).
@@ -160,6 +197,7 @@ def _post_cost_journal(db, recon_id, sale_id: int, receipt: str, name: str, qty:
     offset is opening balance equity, the same account opening stock uses.
     A later return reverses COGS back into inventory as usual. Idempotent per
     correction row. The books never block the correction itself.
+    The journal uses the sale's business day when that period is still open.
     """
     db.execute("SAVEPOINT cost_journal")
     try:
@@ -181,6 +219,7 @@ def _post_cost_journal(db, recon_id, sale_id: int, receipt: str, name: str, qty:
             source_id=f"cost_recon:{int(recon_id)}",
             entry_type="cost_correction",
             username=username or "",
+            entry_date=_sale_journal_date(db, int(sale_id)),
         )
         db.execute("RELEASE cost_journal")
     except Exception:

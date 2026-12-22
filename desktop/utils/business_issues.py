@@ -919,14 +919,22 @@ def _detect_scoped(db, accept, ran) -> None:
                 ran.add("BATCH-NEAR-EXPIRY")
         use_cols = _columns(db, "cost_layer_uses") if "cost_layer_uses" in tables else set()
         if {"id", "layer_id", "product_id", "sale_id", "quantity", "unit_cost"} <= use_cols and "id" in cols:
+            # Reconciliation layers are one-off cost records created after the
+            # sale. They were never an open shelf batch the cashier could skip,
+            # so they are not a FIFO choice. cost_fill is current shelf stock
+            # that later gained a buying price, and later sales still follow FIFO.
+            source_sql = "source_type" if "source_type" in cols else "''"
             layers = db.execute(
                 f"""SELECT id, product_id, remaining_qty, unit_cost,
-                           {_expiry_sql(cols) or "''"} AS expiry_date
+                           {_expiry_sql(cols) or "''"} AS expiry_date,
+                           {source_sql} AS source_type
                    FROM cost_layers ORDER BY id"""
             ).fetchall()
             by_product = {}
+            layer_source = {}
             for layer in layers:
                 by_product.setdefault(int(layer["product_id"]), []).append(layer)
+                layer_source[int(layer["id"])] = str(layer["source_type"] or "")
             uses = db.execute(
                 """SELECT u.id, u.layer_id, u.product_id, u.sale_id, u.quantity, u.unit_cost,
                           s.receipt_number
@@ -936,11 +944,15 @@ def _detect_scoped(db, accept, ran) -> None:
             ).fetchall()
             today = shop_today()
             for use in uses:
+                if layer_source.get(int(use["layer_id"])) == "reconciliation":
+                    continue
                 product_layers = by_product.get(int(use["product_id"])) or []
                 older = None
                 for layer in product_layers:
                     if int(layer["id"]) >= int(use["layer_id"]):
                         break
+                    if str(layer["source_type"] or "") == "reconciliation":
+                        continue
                     if float(layer["remaining_qty"] or 0) <= 0.0001:
                         continue
                     if float(layer["unit_cost"] or 0) <= 0:

@@ -557,6 +557,123 @@ function ProductCard({
   );
 }
 
+type BulkPreview = {
+  eligible_products?: number;
+  uncosted_sales?: number;
+  uncosted_lines?: number;
+  uncosted_units?: number;
+  uncosted_revenue?: number;
+  stock_without_cost?: number;
+  skipped_products?: number;
+  skipped_uncosted_sales?: number;
+  skipped_no_buying_price?: number;
+  can_apply?: boolean;
+  error?: string;
+};
+
+type BulkResult = {
+  success?: boolean;
+  error?: string;
+  message?: string;
+  products_updated?: number;
+  sales_updated?: number;
+  units_costed?: number;
+  stock_costed?: number;
+  skipped_products?: number;
+  errors?: { product_id?: number; name?: string; error?: string }[];
+};
+
+function BulkCostBackfill({ onDone }: { onDone: () => void }) {
+  const qc = useQueryClient();
+  const previewQ = useQuery({
+    queryKey: ["bulk-cost-backfill"],
+    queryFn: () => GET<BulkPreview>("/products/cost-backfill/bulk"),
+  });
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<BulkResult | null>(null);
+  const preview = previewQ.data;
+  const eligible = Number(preview?.eligible_products || 0);
+  const skipped = Number(preview?.skipped_no_buying_price || preview?.skipped_products || 0);
+  if (previewQ.isLoading || preview?.error || (eligible <= 0 && !result)) return null;
+
+  async function apply() {
+    const receipts = Number(preview?.uncosted_sales || 0);
+    const stock = Number(preview?.stock_without_cost || 0);
+    const ok = window.confirm(
+      `Use the buying price already saved on ${eligible} product${eligible === 1 ? "" : "s"}?\n\n` +
+        `${receipts} receipt${receipts === 1 ? "" : "s"} and ${stock} shelf units will get that cost. ` +
+        "Sale totals and stock quantities do not change. Products with no buying price are left alone.",
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const res = await POST<BulkResult>("/products/cost-backfill/bulk", {});
+      if (!res || res.error || res.success === false) {
+        toast.error(res?.error || "The buying prices were not applied.");
+        return;
+      }
+      setResult(res);
+      toast.success(res.message || "Costs updated.");
+      await qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
+      await qc.invalidateQueries({ queryKey: ["issues"] });
+      await qc.invalidateQueries({ queryKey: ["products"] });
+      onDone();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card className="mb-4 border-amber-300 bg-amber-50 p-4 text-amber-950" data-testid="bulk-cost-backfill">
+      <div className="font-semibold">Saved buying prices can fill missing costs</div>
+      {eligible > 0 ? (
+        <p className="mt-1 text-sm">
+          <b className="tabular-nums">{eligible}</b> product{eligible === 1 ? "" : "s"},{" "}
+          <b className="tabular-nums">{Number(preview?.uncosted_sales || 0)}</b> receipt
+          {Number(preview?.uncosted_sales || 0) === 1 ? "" : "s"},{" "}
+          <b className="tabular-nums">{qtyText(Number(preview?.uncosted_units || 0))}</b> sold units
+          {Number(preview?.uncosted_revenue || 0) > 0 ? ` (${KES(Number(preview?.uncosted_revenue || 0))})` : ""}
+          {Number(preview?.stock_without_cost || 0) > 0 ? (
+            <>
+              , and <b className="tabular-nums">{qtyText(Number(preview?.stock_without_cost || 0))}</b> shelf units
+            </>
+          ) : null}{" "}
+          can be costed from the buying price already saved on the card.
+        </p>
+      ) : (
+        <p className="mt-1 text-sm">No product with a saved buying price still has uncosted sales or shelf stock.</p>
+      )}
+      {skipped > 0 ? (
+        <p className="mt-1 text-sm">
+          {skipped} product{skipped === 1 ? "" : "s"} still {skipped === 1 ? "needs" : "need"} a buying price first
+          {Number(preview?.skipped_uncosted_sales || 0) > 0
+            ? ` (${preview?.skipped_uncosted_sales} uncosted receipt${Number(preview?.skipped_uncosted_sales) === 1 ? "" : "s"})`
+            : ""}
+          . Those products are left alone.
+        </p>
+      ) : null}
+      {preview?.can_apply && eligible > 0 ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Button variant="primary" className="min-h-[44px]" disabled={busy} onClick={() => void apply()}>
+            {busy ? "Costing saved buying prices…" : "Use saved buying prices"}
+          </Button>
+          <span className="text-xs">Sale totals and stock quantities do not change. This runs once for every eligible product.</span>
+        </div>
+      ) : eligible > 0 ? (
+        <p className="mt-2 text-xs">An administrator can apply the saved buying prices here.</p>
+      ) : null}
+      {result ? (
+        <p className="mt-2 text-sm font-medium" data-testid="bulk-cost-backfill-result">
+          {result.message}
+          {result.errors?.length
+            ? ` ${result.errors.length} product${result.errors.length === 1 ? "" : "s"} could not be updated.`
+            : ""}
+        </p>
+      ) : null}
+    </Card>
+  );
+}
+
 function IssuesPage() {
   const { user } = useAuth();
   const role = String(user?.role || "").toLowerCase();
@@ -567,7 +684,10 @@ function IssuesPage() {
     queryKey: ["issues", status],
     queryFn: () => GET<GroupedPayload>(`/issues/grouped?status=${status}&scan=1`),
   });
-  const refresh = () => qc.invalidateQueries({ queryKey: ["issues"] });
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["issues"] });
+    void qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
+  };
   const dismiss = useMutation({
     mutationFn: (id: number) => POST(`/issues/${id}/dismiss`, { reason }),
     onSuccess: (res: { error?: string; success?: boolean }) => {
@@ -617,6 +737,7 @@ function IssuesPage() {
           </Card>
         ))}
       </div>
+      {status === "open" ? <BulkCostBackfill onDone={refresh} /> : null}
       <div className="mb-4 flex flex-wrap gap-2">
         {["open", "snoozed", "dismissed", "resolved"].map((item) => (
           <Button
