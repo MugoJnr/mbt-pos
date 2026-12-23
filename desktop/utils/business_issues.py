@@ -684,8 +684,7 @@ def _detect(db) -> tuple[list, set]:
                      AND j.status='posted' AND j.deleted_at IS NULL
                      AND j.reversed_by_id IS NULL
                  )
-               ORDER BY s.id DESC
-               LIMIT 100"""
+               ORDER BY s.id"""
         ).fetchall()
         for row in rows:
             sid = int(row[0])
@@ -714,8 +713,7 @@ def _detect(db) -> tuple[list, set]:
                      AND j.status='posted' AND j.deleted_at IS NULL
                      AND j.reversed_by_id IS NULL
                  )
-               ORDER BY s.id DESC
-               LIMIT 100"""
+               ORDER BY s.id"""
         ).fetchall()
         for row in voided:
             sid = int(row[0])
@@ -1064,13 +1062,23 @@ def _detect_scoped(db, accept, ran) -> None:
             ran.add("PERM-DRIFT")
 
     if "cc_backup_history" in tables:
+        _mark_rotated_local_backups(db)
         rows = db.execute(
             "SELECT id, path, size_bytes, status FROM cc_backup_history WHERE lower(COALESCE(status,'')) IN ('ok','success')"
         ).fetchall()
         for row in rows:
             path = str(row["path"] or "")
             size = int(row["size_bytes"] or 0)
+            kind = backup_history_kind(path, size)
+            if kind == "cloud" and size > 0:
+                continue
+            if kind == "empty":
+                continue
+            if kind == "local" and _local_backup_rotated(db, int(row["id"]), path):
+                continue
             missing = (not path) or (not os.path.isfile(path)) or size <= 0 or (path and os.path.isfile(path) and os.path.getsize(path) <= 0)
+            if kind == "cloud":
+                missing = size <= 0
             if not missing:
                 continue
             accept(
@@ -1083,6 +1091,80 @@ def _detect_scoped(db, accept, ran) -> None:
             )
         if rule_mode(db, "BACKUP-UNVERIFIED") != "disabled":
             ran.add("BACKUP-UNVERIFIED")
+
+
+def backup_history_kind(path: str, size_bytes: int = 0) -> str:
+    """cloud, local, empty, or other. Cloud paths are storage objects, not files."""
+    text = str(path or "").strip()
+    if not text:
+        return "empty"
+    lowered = text.replace("\\", "/").lower()
+    if lowered.endswith(".mbtenc"):
+        return "cloud"
+    if "mbt_pos_db_local_" in lowered and lowered.endswith(".zip"):
+        return "local"
+    if os.path.isabs(text) or (len(text) > 2 and text[1] == ":"):
+        return "local"
+    if "/" in lowered and not os.path.isfile(text):
+        return "cloud"
+    return "other"
+
+
+def _local_backup_rotated(db, backup_id: int, path: str) -> bool:
+    """A missing local zip is rotated when a newer local backup row exists."""
+    if path and os.path.isfile(path):
+        return False
+    newer = db.execute(
+        "SELECT id, path FROM cc_backup_history WHERE id>? ORDER BY id",
+        (int(backup_id),),
+    ).fetchall()
+    for row in newer:
+        other = str(row["path"] if hasattr(row, "keys") else row[1] or "")
+        if backup_history_kind(other) == "local":
+            return True
+    return False
+
+
+def _mark_rotated_local_backups(db) -> None:
+    """Old local zips deleted by retention are rotated, not missing."""
+    rows = db.execute(
+        "SELECT id, path, status FROM cc_backup_history "
+        "WHERE lower(COALESCE(status,'')) IN ('ok','success')"
+    ).fetchall()
+    changed = False
+    for row in rows:
+        path = str(row["path"] or "")
+        if backup_history_kind(path) != "local":
+            continue
+        bid = int(row["id"])
+        if not _local_backup_rotated(db, bid, path):
+            continue
+        db.execute("UPDATE cc_backup_history SET status='rotated' WHERE id=?", (bid,))
+        changed = True
+    return changed
+
+
+def backup_repair_blocked(db, backup_id: int) -> str:
+    """Why this backup must not be marked failed. Empty string means the repair may run."""
+    row = db.execute(
+        "SELECT id, path, size_bytes, status FROM cc_backup_history WHERE id=?",
+        (int(backup_id),),
+    ).fetchone()
+    if row is None:
+        return "That backup record was not found."
+    path = str(row["path"] or "")
+    size = int(row["size_bytes"] or 0)
+    status = str(row["status"] or "").lower()
+    kind = backup_history_kind(path, size)
+    if status == "rotated":
+        return "This local backup was removed by normal retention. It is not a missing current backup."
+    if kind == "cloud" and size > 0:
+        return "This is a cloud backup with a recorded size. The file is not on this computer."
+    if kind == "empty":
+        return "This history row has no file path. It is not a current backup."
+    if kind == "local" and _local_backup_rotated(db, int(backup_id), path):
+        return "This local backup was removed by normal retention. It is not a missing current backup."
+    return ""
 
 
 def _event(db, issue_id: int, action: str, actor: str, note: str = "") -> None:
@@ -1254,7 +1336,7 @@ def _public(row) -> dict:
 
 
 def list_issues(db, user: dict, status: str = "open", include_shadow: bool = False,
-                limit: int = 400) -> list:
+                limit: int = 20000) -> list:
     ensure_issue_tables(db)
     limit = max(1, int(limit or 400))
     if status == "all":

@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader, Table } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
@@ -77,6 +78,17 @@ function FinancePage() {
     queryFn: () => GET<any>("/finance/reports/trial-balance", { as_of: end }),
     enabled: canBooks,
   });
+  const saleJournalQ = useQuery({
+    queryKey: ["sale-journal-backfill"],
+    queryFn: () => GET<any>("/finance/sale-journals/backfill"),
+    enabled: canBooks,
+  });
+  const redateQ = useQuery({
+    queryKey: ["cost-correction-redate"],
+    queryFn: () => GET<any>("/finance/cost-corrections/redate"),
+    enabled: canBooks,
+  });
+  const [booksBusy, setBooksBusy] = useState("");
 
   const summary = summaryQ.data?.summary || {};
   const currency = summaryQ.data?.currency || "KES";
@@ -296,6 +308,79 @@ function FinancePage() {
       </div>
       ) : null}
       {summaryQ.data?.error ? <div className="mb-3 text-sm text-err">{summaryQ.data.error}</div> : null}
+      {canBooks && (Number(saleJournalQ.data?.eligible_sales || 0) + Number(saleJournalQ.data?.voided_to_reverse || 0) > 0
+        || Number(redateQ.data?.eligible_journals || 0) > 0) ? (
+        <Card className="mb-4 border-amber-300 bg-amber-50 p-4 text-amber-950" data-testid="finance-books-repair">
+          <div className="font-semibold">Books repairs</div>
+          {Number(saleJournalQ.data?.eligible_sales || 0) > 0 ? (
+            <p className="mt-1 text-sm">
+              {saleJournalQ.data.eligible_sales} completed sale{saleJournalQ.data.eligible_sales === 1 ? "" : "s"}
+              {Number(saleJournalQ.data.revenue || 0) > 0 ? ` (${KES(Number(saleJournalQ.data.revenue || 0), currency)})` : ""} are not in the books.
+              Each journal uses the sale's own business day. Cost already recorded later is not counted twice.
+            </p>
+          ) : null}
+          {Number(redateQ.data?.eligible_journals || 0) > 0 ? (
+            <p className="mt-1 text-sm">
+              {redateQ.data.eligible_journals} cost correction{redateQ.data.eligible_journals === 1 ? "" : "s"}
+              {Number(redateQ.data.amount || 0) > 0 ? ` (${KES(Number(redateQ.data.amount || 0), currency)})` : ""} {redateQ.data.eligible_journals === 1 ? "sits" : "sit"} on the wrong day.
+              Each one is reversed on its original day and posted again on the sale day.
+            </p>
+          ) : null}
+          <div className="mt-3 flex flex-wrap gap-2">
+            {saleJournalQ.data?.can_apply && Number(saleJournalQ.data?.eligible_sales || 0) + Number(saleJournalQ.data?.voided_to_reverse || 0) > 0 ? (
+              <Button
+                variant="primary"
+                className="min-h-[44px]"
+                disabled={!!booksBusy}
+                onClick={async () => {
+                  const n = Number(saleJournalQ.data?.eligible_sales || 0);
+                  if (!window.confirm(`Post journals for ${n} completed sale${n === 1 ? "" : "s"}? Sale totals and stock quantities do not change.`)) return;
+                  setBooksBusy("sales");
+                  const res = await POST<any>("/finance/sale-journals/backfill", {});
+                  setBooksBusy("");
+                  if (!res || res.error) {
+                    toast.error(res?.error || "The sale journals were not posted.");
+                    return;
+                  }
+                  toast.success(res.message || "Journals posted.");
+                  await qc.invalidateQueries({ queryKey: ["sale-journal-backfill"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-tb"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-summary"] });
+                }}
+              >
+                {booksBusy === "sales" ? "Posting sale journals…" : "Post missing sale journals"}
+              </Button>
+            ) : null}
+            {redateQ.data?.can_apply && Number(redateQ.data?.eligible_journals || 0) > 0 ? (
+              <Button
+                variant="primary"
+                className="min-h-[44px]"
+                disabled={!!booksBusy}
+                onClick={async () => {
+                  const n = Number(redateQ.data?.eligible_journals || 0);
+                  if (!window.confirm(`Move ${n} cost correction${n === 1 ? "" : "s"} onto the sale day? Posted dates are not edited.`)) return;
+                  setBooksBusy("dates");
+                  const res = await POST<any>("/finance/cost-corrections/redate", {});
+                  setBooksBusy("");
+                  if (!res || res.error) {
+                    toast.error(res?.error || "The cost-correction dates were not moved.");
+                    return;
+                  }
+                  toast.success(res.message || "Dates moved.");
+                  await qc.invalidateQueries({ queryKey: ["cost-correction-redate"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-tb"] });
+                }}
+              >
+                {booksBusy === "dates" ? "Moving cost corrections…" : "Move cost corrections to the sale day"}
+              </Button>
+            ) : null}
+          </div>
+        </Card>
+      ) : null}
 
       {canRecord ? (
       <Card className="mb-4 p-4">

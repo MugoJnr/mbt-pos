@@ -68,19 +68,154 @@ def current_sale_entry(db, sale_id) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def _sale_cogs_lines(db, sale_id: int) -> tuple[list, float]:
-    """COGS from the cost recorded on this sale. A missing record posts no COGS."""
-    total_cost = D(0)
+def _unreversed_journal(db, source_module: str, source_id: str, entry_type: str):
+    """Posted journal that still carries this source. A reversed entry does not count."""
+    try:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(journal_entries)")}
+    except Exception:
+        return None
+    reversed_clause = "AND reversed_by_id IS NULL" if "reversed_by_id" in cols else ""
+    deleted = "AND deleted_at IS NULL" if "deleted_at" in cols else ""
+    row = db.execute(
+        f"""SELECT id FROM journal_entries
+            WHERE source_module=? AND source_id=? AND entry_type=?
+              AND status='posted' {deleted} {reversed_clause}
+            LIMIT 1""",
+        (source_module, str(source_id), entry_type),
+    ).fetchone()
+    return row
+
+
+def _recon_cogs_already_posted(db, sale_id: int, product_id: int) -> bool:
+    """True when a cost-correction journal already posted COGS for this sale line.
+
+    Those journals debit 5000 and credit 3200. Putting the same units on the
+    sale journal would count cost twice and credit Inventory for stock that
+    was never booked there.
+    """
+    try:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "cost_reconciliations" not in tables or "journal_entries" not in tables:
+            return False
+        rows = db.execute(
+            "SELECT id FROM cost_reconciliations WHERE sale_id=? AND product_id=?",
+            (int(sale_id), int(product_id)),
+        ).fetchall()
+        if not rows:
+            return False
+        from desktop.utils.books_repair import current_cost_correction
+        return any(current_cost_correction(db, int(row[0])) for row in rows)
+    except Exception:
+        return False
+
+
+def _layer_inventory_booked(db, product_id: int, layer_id, source_type: str, source_id: str) -> bool:
+    """True when this batch's cost was already posted to Inventory (1200)."""
+    source = (source_type or "").strip().lower()
+    if source == "reconciliation":
+        return False
+    try:
+        if source == "opening":
+            return _unreversed_journal(db, "inventory", f"opening:{int(product_id)}", "opening_stock") is not None
+        if source == "cost_fill" and layer_id is not None:
+            return _unreversed_journal(db, "inventory", f"cost_fill:{int(layer_id)}", "opening_stock") is not None
+        if source == "purchase":
+            receipt_no = str(source_id or "").split(":")[0]
+            if receipt_no:
+                rec = db.execute(
+                    "SELECT id FROM stock_receipts WHERE receipt_number=? ORDER BY id DESC LIMIT 1",
+                    (receipt_no,),
+                ).fetchone()
+                if rec and _unreversed_journal(db, "stock_receipts", str(rec[0]), "receipt"):
+                    return True
+            return False
+        if source in ("adjust", "stocktake"):
+            row = db.execute(
+                """SELECT 1 FROM journal_entries
+                   WHERE source_module='inventory' AND status='posted'
+                     AND deleted_at IS NULL AND reversed_by_id IS NULL
+                     AND entry_type IN ('stock_adjust', 'stocktake', 'opening_stock')
+                   LIMIT 1"""
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return False
+    # Unknown source: keep the long-standing sale posting against Inventory
+    # when any inventory journal exists; otherwise use opening equity.
     try:
         row = db.execute(
-            """SELECT COALESCE(SUM(quantity * unit_cost), 0)
-               FROM cost_layer_uses
-               WHERE sale_id=? AND COALESCE(reversed, 0)=0""",
-            (sale_id,),
+            """SELECT 1 FROM journal_lines l
+               JOIN journal_entries j ON j.id=l.journal_id
+               WHERE l.account_code='1200' AND j.status='posted' AND j.deleted_at IS NULL
+               LIMIT 1"""
         ).fetchone()
-        total_cost = D(row[0] if row else 0)
+        return row is not None
     except Exception:
-        total_cost = D(0)
+        return True
+
+
+def _sale_cogs_lines(db, sale_id: int) -> tuple[list, float]:
+    """COGS from the cost recorded on this sale. A missing record posts no COGS.
+
+    Reconciliation uses whose cost-correction journal is still posted are left
+    out: that journal already recorded the cost. Remaining cost credits
+    Inventory when that stock was booked there, otherwise Opening Balance
+    Equity, the same account a later cost correction uses.
+    """
+    inventory_cost = D(0)
+    equity_cost = D(0)
+    try:
+        use_cols = {row[1] for row in db.execute("PRAGMA table_info(cost_layer_uses)")}
+        if "layer_id" in use_cols:
+            rows = db.execute(
+                """SELECT u.quantity, u.unit_cost, u.layer_id, u.product_id,
+                          COALESCE(l.source_type, '') AS source_type,
+                          COALESCE(l.source_id, '') AS source_id
+                   FROM cost_layer_uses u
+                   LEFT JOIN cost_layers l ON l.id = u.layer_id
+                   WHERE u.sale_id=? AND COALESCE(u.reversed, 0)=0""",
+                (sale_id,),
+            ).fetchall()
+            for row in rows:
+                qty = D(row["quantity"] if hasattr(row, "keys") else row[0] or 0)
+                cost = D(row["unit_cost"] if hasattr(row, "keys") else row[1] or 0)
+                amount = qty * cost
+                if amount <= 0:
+                    continue
+                product_id = int(row["product_id"] if hasattr(row, "keys") else row[3] or 0)
+                source = str(row["source_type"] if hasattr(row, "keys") else row[4] or "")
+                if source == "reconciliation" and _recon_cogs_already_posted(db, sale_id, product_id):
+                    continue
+                layer_id = row["layer_id"] if hasattr(row, "keys") else row[2]
+                source_id = str(row["source_id"] if hasattr(row, "keys") else row[5] or "")
+                if source == "reconciliation" or not _layer_inventory_booked(
+                    db, product_id, layer_id, source, source_id
+                ):
+                    equity_cost += amount
+                else:
+                    inventory_cost += amount
+        else:
+            row = db.execute(
+                """SELECT COALESCE(SUM(quantity * unit_cost), 0)
+                   FROM cost_layer_uses
+                   WHERE sale_id=? AND COALESCE(reversed, 0)=0""",
+                (sale_id,),
+            ).fetchone()
+            inventory_cost = D(row[0] if row else 0)
+    except Exception:
+        try:
+            row = db.execute(
+                """SELECT COALESCE(SUM(quantity * unit_cost), 0)
+                   FROM cost_layer_uses
+                   WHERE sale_id=? AND COALESCE(reversed, 0)=0""",
+                (sale_id,),
+            ).fetchone()
+            inventory_cost = D(row[0] if row else 0)
+            equity_cost = D(0)
+        except Exception:
+            inventory_cost = D(0)
+            equity_cost = D(0)
+    total_cost = inventory_cost + equity_cost
     lines = []
     if total_cost > 0:
         lines.append({
@@ -88,11 +223,18 @@ def _sale_cogs_lines(db, sale_id: int) -> tuple[list, float]:
             'debit': total_cost,
             'memo': f'COGS sale #{sale_id}',
         })
-        lines.append({
-            'account_code': '1200',
-            'credit': total_cost,
-            'memo': f'Inventory out sale #{sale_id}',
-        })
+        if inventory_cost > 0:
+            lines.append({
+                'account_code': '1200',
+                'credit': inventory_cost,
+                'memo': f'Inventory out sale #{sale_id}',
+            })
+        if equity_cost > 0:
+            lines.append({
+                'account_code': '3200',
+                'credit': equity_cost,
+                'memo': f'Cost not in inventory sale #{sale_id}',
+            })
     return lines, money_float(total_cost)
 
 
@@ -396,45 +538,21 @@ def post_missing_sale_journals(db, *, user_id=None, username='') -> dict:
     """Post a journal for each completed sale that does not have one.
 
     Idempotent. Does not change the receipt total. Cost comes only from the
-    cost already recorded on the sale. Each sale is its own savepoint, so one
-    failure does not keep a half-written journal or undo the others.
+    cost already recorded on the sale, and cost already posted by a
+    cost-correction journal is not counted again. Each sale is its own
+    savepoint, so one failure does not keep a half-written journal or undo
+    the others. Closed months are skipped. Oldest sales go first.
     """
-    from desktop.utils.accounting_engine import ensure_accounting_schema
-    ensure_accounting_schema(db)
-    rows = db.execute(
-        """SELECT id FROM sales
-           WHERE COALESCE(status, 'completed')='completed'
-             AND NOT EXISTS (
-               SELECT 1 FROM journal_entries j
-               WHERE j.source_module='sales'
-                 AND j.source_id=CAST(sales.id AS TEXT)
-                 AND j.entry_type='sale'
-                 AND j.status='posted'
-                 AND j.deleted_at IS NULL
-             )
-           ORDER BY id"""
-    ).fetchall()
-    posted = 0
-    failed = 0
-    for row in rows:
-        sale_id = row[0]
-        db.execute("SAVEPOINT sale_journal")
-        result = post_sale_journal(
-            db, sale_id, user_id=user_id, username=username, safe=True,
-        )
-        if result.get('success') and not result.get('error'):
-            db.execute("RELEASE sale_journal")
-            if not result.get('idempotent'):
-                posted += 1
-        else:
-            db.execute("ROLLBACK TO sale_journal")
-            db.execute("RELEASE sale_journal")
-            failed += 1
-            logger.error(
-                'sale journal missing after repair sale_id=%s result=%s',
-                sale_id, result.get('error') or result.get('reason') or 'not posted',
-            )
-    return {'posted': posted, 'failed': failed, 'checked': len(rows)}
+    from desktop.utils.books_repair import sale_journal_apply
+    result = sale_journal_apply(db, user_id=user_id, username=username or '')
+    return {
+        'posted': int(result.get('posted') or 0),
+        'failed': int(result.get('failed') or 0),
+        'checked': int(result.get('posted') or 0) + int(result.get('failed') or 0)
+        + int(result.get('skipped_closed') or 0),
+        'reversed': int(result.get('reversed') or 0),
+        'skipped_closed': int(result.get('skipped_closed') or 0),
+    }
 
 
 def _simplified_sale_lines(sale, original_total, rounding, credit_applied,

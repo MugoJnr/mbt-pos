@@ -674,6 +674,135 @@ function BulkCostBackfill({ onDone }: { onDone: () => void }) {
   );
 }
 
+type SaleJournalPreview = {
+  eligible_sales?: number;
+  revenue?: number;
+  cogs?: number;
+  voided_to_reverse?: number;
+  skipped_closed?: number;
+  can_apply?: boolean;
+  error?: string;
+};
+
+type RedatePreview = {
+  eligible_journals?: number;
+  amount?: number;
+  skipped_closed?: number;
+  can_apply?: boolean;
+  error?: string;
+};
+
+function BulkBooksRepair({ onDone }: { onDone: () => void }) {
+  const qc = useQueryClient();
+  const salesQ = useQuery({
+    queryKey: ["sale-journal-backfill"],
+    queryFn: () => GET<SaleJournalPreview>("/finance/sale-journals/backfill"),
+  });
+  const datesQ = useQuery({
+    queryKey: ["cost-correction-redate"],
+    queryFn: () => GET<RedatePreview>("/finance/cost-corrections/redate"),
+  });
+  const [busy, setBusy] = useState<"sales" | "dates" | "">("");
+  const [saleMsg, setSaleMsg] = useState("");
+  const [dateMsg, setDateMsg] = useState("");
+  const sales = salesQ.data;
+  const dates = datesQ.data;
+  const saleN = Number(sales?.eligible_sales || 0) + Number(sales?.voided_to_reverse || 0);
+  const dateN = Number(dates?.eligible_journals || 0);
+  if ((salesQ.isLoading && datesQ.isLoading) || (saleN <= 0 && dateN <= 0 && !saleMsg && !dateMsg)) return null;
+
+  async function applySales() {
+    const n = Number(sales?.eligible_sales || 0);
+    const voids = Number(sales?.voided_to_reverse || 0);
+    const ok = window.confirm(
+      `Post journals for ${n} completed sale${n === 1 ? "" : "s"}` +
+        (voids ? ` and reverse ${voids} voided sale${voids === 1 ? "" : "s"} still in the books` : "") +
+        "?\n\nEach journal uses the sale's own business day. Cost already recorded later is not counted twice. Sale totals and stock quantities do not change. Closed months are left alone.",
+    );
+    if (!ok) return;
+    setBusy("sales");
+    try {
+      const res = await POST<{ success?: boolean; error?: string; message?: string }>("/finance/sale-journals/backfill", {});
+      if (!res || res.error || res.success === false) {
+        toast.error(res?.error || "The sale journals were not posted.");
+        return;
+      }
+      setSaleMsg(res.message || "Journals posted.");
+      toast.success(res.message || "Journals posted.");
+      await qc.invalidateQueries({ queryKey: ["sale-journal-backfill"] });
+      await qc.invalidateQueries({ queryKey: ["issues"] });
+      onDone();
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function applyDates() {
+    const n = Number(dates?.eligible_journals || 0);
+    const ok = window.confirm(
+      `Move ${n} cost correction${n === 1 ? "" : "s"} onto the sale day?\n\n` +
+        "The original journal is reversed on its own date. The same lines are posted again on the sale day. Posted dates are not edited. Closed months are left alone.",
+    );
+    if (!ok) return;
+    setBusy("dates");
+    try {
+      const res = await POST<{ success?: boolean; error?: string; message?: string }>("/finance/cost-corrections/redate", {});
+      if (!res || res.error || res.success === false) {
+        toast.error(res?.error || "The cost-correction dates were not moved.");
+        return;
+      }
+      setDateMsg(res.message || "Dates moved.");
+      toast.success(res.message || "Dates moved.");
+      await qc.invalidateQueries({ queryKey: ["cost-correction-redate"] });
+      await qc.invalidateQueries({ queryKey: ["issues"] });
+      onDone();
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return (
+    <Card className="mb-4 border-amber-300 bg-amber-50 p-4 text-amber-950" data-testid="bulk-books-repair">
+      <div className="font-semibold">Books repairs</div>
+      {saleN > 0 ? (
+        <p className="mt-1 text-sm">
+          <b className="tabular-nums">{Number(sales?.eligible_sales || 0)}</b> completed sale
+          {Number(sales?.eligible_sales || 0) === 1 ? "" : "s"}
+          {Number(sales?.revenue || 0) > 0 ? ` (${KES(Number(sales?.revenue || 0))})` : ""} are not in the books.
+          {Number(sales?.voided_to_reverse || 0) > 0
+            ? ` ${sales?.voided_to_reverse} voided sale${Number(sales?.voided_to_reverse) === 1 ? "" : "s"} still in the books will be reversed.`
+            : ""}
+          {Number(sales?.skipped_closed || 0) > 0 ? ` ${sales?.skipped_closed} in a closed month are left alone.` : ""}
+        </p>
+      ) : null}
+      {dateN > 0 ? (
+        <p className="mt-1 text-sm">
+          <b className="tabular-nums">{dateN}</b> cost correction{dateN === 1 ? "" : "s"}
+          {Number(dates?.amount || 0) > 0 ? ` (${KES(Number(dates?.amount || 0))})` : ""} {dateN === 1 ? "sits" : "sit"} on the wrong day.
+          {Number(dates?.skipped_closed || 0) > 0 ? ` ${dates?.skipped_closed} in a closed month are left alone.` : ""}
+        </p>
+      ) : null}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {sales?.can_apply && saleN > 0 ? (
+          <Button variant="primary" className="min-h-[44px]" disabled={!!busy} onClick={() => void applySales()}>
+            {busy === "sales" ? "Posting sale journals…" : "Post missing sale journals"}
+          </Button>
+        ) : null}
+        {dates?.can_apply && dateN > 0 ? (
+          <Button variant="primary" className="min-h-[44px]" disabled={!!busy} onClick={() => void applyDates()}>
+            {busy === "dates" ? "Moving cost corrections…" : "Move cost corrections to the sale day"}
+          </Button>
+        ) : null}
+      </div>
+      {saleN > 0 && !sales?.can_apply ? (
+        <p className="mt-2 text-xs">An administrator can post the missing sale journals here.</p>
+      ) : null}
+      {saleMsg ? <p className="mt-2 text-sm font-medium" data-testid="sale-journal-backfill-result">{saleMsg}</p> : null}
+      {dateMsg ? <p className="mt-2 text-sm font-medium" data-testid="cost-correction-redate-result">{dateMsg}</p> : null}
+    </Card>
+  );
+}
+
 function IssuesPage() {
   const { user } = useAuth();
   const role = String(user?.role || "").toLowerCase();
@@ -687,6 +816,8 @@ function IssuesPage() {
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["issues"] });
     void qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
+    void qc.invalidateQueries({ queryKey: ["sale-journal-backfill"] });
+    void qc.invalidateQueries({ queryKey: ["cost-correction-redate"] });
   };
   const dismiss = useMutation({
     mutationFn: (id: number) => POST(`/issues/${id}/dismiss`, { reason }),
@@ -738,6 +869,7 @@ function IssuesPage() {
         ))}
       </div>
       {status === "open" ? <BulkCostBackfill onDone={refresh} /> : null}
+      {status === "open" ? <BulkBooksRepair onDone={refresh} /> : null}
       <div className="mb-4 flex flex-wrap gap-2">
         {["open", "snoozed", "dismissed", "resolved"].map((item) => (
           <Button

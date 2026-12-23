@@ -279,6 +279,8 @@ class ProfitIntegrityTests(unittest.TestCase):
         finally:
             db.close()
         today = date.today().isoformat()
+        posted = self.api.apply_sale_journal_backfill()
+        self.assertTrue(posted.get("success"), posted)
         report = self.api.accounting_pnl(today, today)
         self.assertAlmostEqual(float(report["total_income"]), 250, places=2)
         self.assertAlmostEqual(float(report["total_cogs"]), 80, places=2)

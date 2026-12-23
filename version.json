@@ -1,8 +1,8 @@
 {
-    "version": "3.1.119",
-    "build": "RC-2026-12-22-v3.1.119",
-    "released": "2026-12-22",
-    "release_notes": "Costing update. When many products already have a buying price but past sales or shelf stock still have no cost, Issues and Inventory on the till and the web dashboard can apply those saved buying prices in one step. Products with no buying price are left alone, sale totals and stock quantities do not change, and the Issues list is checked once at the end instead of once per product. Cost recorded later is posted on the sale's own business day when that month is still open, and a cost-correction batch is not treated as a skipped older shelf batch.",
+    "version": "3.1.120",
+    "build": "RC-2026-12-23-v3.1.120",
+    "released": "2026-12-23",
+    "release_notes": "Books repair. Sales from before journals started posting can be previewed and posted in one step on the till and the web dashboard. Each sale is dated on its own business day. Cost already recorded later is not counted twice. Cost corrections that landed on the wrong day are reversed on that day and posted again on the sale day. Closed months are left alone. Sale totals, stock, and FIFO batches do not change. Cloud backups and local backups that retention already deleted are no longer treated as missing files. The Issues list shows the real number of sales that are not in the books.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.119/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.120/MBT_POS_Setup.exe"
 }

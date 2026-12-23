@@ -1617,6 +1617,24 @@ class InventoryTab(QWidget):
         bulk_box.setVisible(False)
         lay.addWidget(bulk_box)
 
+        books_box = QWidget()
+        books_lay = QVBoxLayout(books_box)
+        books_lay.setContentsMargins(0, 0, 0, 0)
+        sale_caption = Caption('')
+        sale_caption.setWordWrap(True)
+        sale_btn = PrimaryBtn('Post missing sale journals', 40)
+        sale_btn.setToolTip('Post a journal for each completed sale that is not in the books. Sale totals and stock do not change.')
+        redate_caption = Caption('')
+        redate_caption.setWordWrap(True)
+        redate_btn = PrimaryBtn('Move cost corrections to the sale day', 40)
+        redate_btn.setToolTip('Reverse each misdated cost correction on its original day and post it again on the sale day.')
+        books_lay.addWidget(sale_caption)
+        books_lay.addWidget(sale_btn, 0, Qt.AlignLeft)
+        books_lay.addWidget(redate_caption)
+        books_lay.addWidget(redate_btn, 0, Qt.AlignLeft)
+        books_box.setVisible(False)
+        lay.addWidget(books_box)
+
         def _refresh_bulk_offer():
             from desktop.utils.security import has_permission
             if not has_permission(self.user, 'inventory.view_cost'):
@@ -1690,6 +1708,126 @@ class InventoryTab(QWidget):
 
         bulk_btn.clicked.connect(_apply_bulk)
         _refresh_bulk_offer()
+
+        def _refresh_books_offer():
+            try:
+                sales = self.api.sale_journal_backfill_preview() or {}
+                dates = self.api.cost_correction_redate_preview() or {}
+            except Exception:
+                _log.exception('books repair preview')
+                books_box.setVisible(False)
+                return
+            sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
+            date_n = int(dates.get('eligible_journals') or 0)
+            if sales.get('error') and dates.get('error'):
+                books_box.setVisible(False)
+                return
+            parts_sale = []
+            if sale_n:
+                parts_sale.append(
+                    f"{int(sales.get('eligible_sales') or 0)} completed sale(s) are not in the books"
+                    + (f", KES {float(sales.get('revenue') or 0):,.2f}" if float(sales.get('revenue') or 0) else "")
+                    + ". Each journal uses the sale's own business day. Cost already recorded later is not counted twice."
+                )
+                if int(sales.get('voided_to_reverse') or 0):
+                    parts_sale.append(
+                        f"{int(sales.get('voided_to_reverse') or 0)} voided sale(s) are still in the books and will be reversed."
+                    )
+                if int(sales.get('skipped_closed') or 0):
+                    parts_sale.append(
+                        f"{int(sales.get('skipped_closed') or 0)} sale(s) in a closed month are left alone."
+                    )
+            sale_caption.setText(" ".join(parts_sale))
+            sale_btn.setVisible(bool(sales.get('can_apply')) and sale_n > 0)
+            sale_caption.setVisible(sale_n > 0)
+            parts_date = []
+            if date_n:
+                parts_date.append(
+                    f"{date_n} cost correction(s)"
+                    + (f", KES {float(dates.get('amount') or 0):,.2f}" if float(dates.get('amount') or 0) else "")
+                    + " sit on the wrong day. Each one is reversed on its original day and posted again on the sale day."
+                )
+                if int(dates.get('skipped_closed') or 0):
+                    parts_date.append(
+                        f"{int(dates.get('skipped_closed') or 0)} correction(s) in a closed month are left alone."
+                    )
+            redate_caption.setText(" ".join(parts_date))
+            redate_btn.setVisible(bool(dates.get('can_apply')) and date_n > 0)
+            redate_caption.setVisible(date_n > 0)
+            books_box.setVisible(sale_n > 0 or date_n > 0)
+
+        def _apply_sale_journals():
+            try:
+                info = self.api.sale_journal_backfill_preview() or {}
+            except Exception as e:
+                QMessageBox.warning(dlg, 'Sale journals', str(e))
+                return
+            sale_n = int(info.get('eligible_sales') or 0)
+            void_n = int(info.get('voided_to_reverse') or 0)
+            if sale_n <= 0 and void_n <= 0:
+                QMessageBox.information(dlg, 'Sale journals', 'Nothing to post. Every completed sale already has a journal.')
+                _refresh_books_offer()
+                return
+            ask = QMessageBox.question(
+                dlg, 'Sale journals',
+                f"Post journals for {sale_n} completed sale(s)"
+                + (f" and reverse {void_n} voided sale(s) still in the books" if void_n else "")
+                + "?\n\nEach journal uses the sale's own business day. "
+                "Cost already recorded later is not counted twice. "
+                "Sale totals and stock quantities do not change. Closed months are left alone.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ask != QMessageBox.Yes:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                done = self.api.apply_sale_journal_backfill()
+            finally:
+                QApplication.restoreOverrideCursor()
+            if done.get('error'):
+                QMessageBox.warning(dlg, 'Sale journals', done['error'])
+                return
+            QMessageBox.information(dlg, 'Sale journals', done.get('message') or 'Journals posted.')
+            dlg.accept()
+            self.refresh()
+            self._open_issues()
+
+        def _apply_cost_redate():
+            try:
+                info = self.api.cost_correction_redate_preview() or {}
+            except Exception as e:
+                QMessageBox.warning(dlg, 'Cost correction dates', str(e))
+                return
+            n = int(info.get('eligible_journals') or 0)
+            if n <= 0:
+                QMessageBox.information(dlg, 'Cost correction dates', 'Nothing to move. Every cost correction already sits on the sale day.')
+                _refresh_books_offer()
+                return
+            ask = QMessageBox.question(
+                dlg, 'Cost correction dates',
+                f"Move {n} cost correction(s) onto the sale day?\n\n"
+                "The original journal is reversed on its own date. The same lines are posted again on the sale day. "
+                "Posted dates are not edited. Closed months are left alone.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ask != QMessageBox.Yes:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                done = self.api.apply_cost_correction_redate()
+            finally:
+                QApplication.restoreOverrideCursor()
+            if done.get('error'):
+                QMessageBox.warning(dlg, 'Cost correction dates', done['error'])
+                return
+            QMessageBox.information(dlg, 'Cost correction dates', done.get('message') or 'Dates moved.')
+            dlg.accept()
+            self.refresh()
+            self._open_issues()
+
+        sale_btn.clicked.connect(_apply_sale_journals)
+        redate_btn.clicked.connect(_apply_cost_redate)
+        _refresh_books_offer()
         table = make_table(['Severity', 'Issue', 'Since'], stretch_col=1)
         header = table.horizontalHeader()
         header.setStretchLastSection(False)
@@ -1758,7 +1896,7 @@ class InventoryTab(QWidget):
                 if not ok:
                     return
                 payload = {'action': 'write_off', 'reason': reason}
-            elif code in ('FIFO-SKIPPED', 'PERM-DRIFT', 'BACKUP-UNVERIFIED'):
+            elif code in ('FIFO-SKIPPED', 'PERM-DRIFT', 'BACKUP-UNVERIFIED', 'ACCT-SALE-NO-JOURNAL'):
                 payload = {'confirm': True}
             elif code == 'RETURN-OVER':
                 value, ok = QInputDialog.getDouble(dlg, 'Returned quantity', 'Returned quantity', 0, 0, 10000000, 3)

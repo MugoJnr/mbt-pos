@@ -3520,6 +3520,96 @@ class APIClient:
                    f"errors={len(result.get('errors') or [])}")
         return result
 
+    def _books_admin(self) -> bool:
+        return (self._role or '').lower() in ('admin', 'superadmin')
+
+    def sale_journal_backfill_preview(self) -> dict:
+        """Completed sales with no journal, oldest first (3.1.120). Writes nothing."""
+        if not self._acc_perm('accounting.view'):
+            return {'error': 'You cannot view the books.', 'status': 403}
+        from desktop.utils.books_repair import sale_journal_preview
+        db = _db()
+        try:
+            out = sale_journal_preview(db)
+            out.pop('sales', None)
+            out.pop('voided', None)
+            out.pop('closed', None)
+            out['can_apply'] = self._books_admin() and self._acc_perm('accounting.create_journal')
+            return out
+        finally:
+            db.close()
+
+    def apply_sale_journal_backfill(self) -> dict:
+        """Post missing sale journals after preview. Admin or superadmin only."""
+        if not self._books_admin() or not self._acc_perm('accounting.create_journal'):
+            return {'error': 'Only an administrator can post missing sale journals.', 'status': 403}
+        from desktop.utils.books_repair import refresh_issues, sale_journal_apply
+        db = _db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            result = sale_journal_apply(
+                db, user_id=self._user_id, username=self._username or '',
+            )
+            db.commit()
+            refresh_issues(db, self._username or 'system')
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('sale journal backfill failed')
+            return {'error': f'Could not post the missing sale journals: {exc}', 'status': 500}
+        finally:
+            db.close()
+        if result.get('posted') or result.get('reversed'):
+            _audit(self._user_id, self._username, 'SALE_JOURNAL_BACKFILL', 'accounting',
+                   f"posted={result.get('posted')} reversed={result.get('reversed')} "
+                   f"failed={result.get('failed')} closed={result.get('skipped_closed')}")
+        return result
+
+    def cost_correction_redate_preview(self) -> dict:
+        """Cost-correction journals that are not on the sale day (3.1.120). Writes nothing."""
+        if not self._acc_perm('accounting.view'):
+            return {'error': 'You cannot view the books.', 'status': 403}
+        from desktop.utils.books_repair import cost_redate_preview
+        db = _db()
+        try:
+            out = cost_redate_preview(db)
+            out.pop('journals', None)
+            out.pop('closed', None)
+            out['can_apply'] = self._books_admin() and self._acc_perm('accounting.create_journal')
+            return out
+        finally:
+            db.close()
+
+    def apply_cost_correction_redate(self) -> dict:
+        """Reverse misdated cost corrections and post them on the sale day."""
+        if not self._books_admin() or not self._acc_perm('accounting.create_journal'):
+            return {'error': 'Only an administrator can move cost-correction dates.', 'status': 403}
+        from desktop.utils.books_repair import cost_redate_apply, refresh_issues
+        db = _db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            result = cost_redate_apply(
+                db, user_id=self._user_id, username=self._username or '',
+            )
+            db.commit()
+            refresh_issues(db, self._username or 'system')
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('cost correction redate failed')
+            return {'error': f'Could not move the cost-correction dates: {exc}', 'status': 500}
+        finally:
+            db.close()
+        if result.get('moved'):
+            _audit(self._user_id, self._username, 'COST_CORRECTION_REDATE', 'accounting',
+                   f"moved={result.get('moved')} amount={result.get('amount')} "
+                   f"failed={result.get('failed')} closed={result.get('skipped_closed')}")
+        return result
+
     def _backfill_added_cost(self, db, old, data: dict):
         """A buying price saved for a product that had none (3.1.115).
 
@@ -13439,19 +13529,13 @@ class APIClient:
         return has_permission(client_actor(self), action)
 
     def _repair_sale_journals(self, db) -> dict:
-        if not self._acc_perm('accounting.create_journal'):
-            return {'posted': 0, 'failed': 0, 'skipped': True}
-        from desktop.utils.accounting_hooks import post_missing_sale_journals
-        try:
-            result = post_missing_sale_journals(
-                db, user_id=self._user_id, username=self._username or '',
-            )
-        except Exception as exc:
-            logger.error('sale journal repair: %s', exc, exc_info=True)
-            return {'posted': 0, 'failed': 0, 'error': str(exc)}
-        if result.get('posted'):
-            db.commit()
-        return result
+        """Opening Finance used to post every missing sale journal with no preview.
+
+        That hid hundreds of older receipts and, before 3.1.120, could count
+        cost twice when a cost correction was already in the books. Missing
+        journals are posted only from the preview-then-apply action.
+        """
+        return {'posted': 0, 'failed': 0, 'skipped': True}
 
     def accounting_dashboard(self) -> dict:
         if not self._acc_perm('accounting.view'):

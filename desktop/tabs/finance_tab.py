@@ -456,6 +456,18 @@ class _OverviewPage(QWidget):
         actions.addStretch(1)
         actions.addWidget(a4)
         lay.addLayout(actions)
+        self._books_caption = Caption('')
+        self._books_caption.setWordWrap(True)
+        self._sale_jnl_btn = PrimaryBtn('Post missing sale journals', 40)
+        self._sale_jnl_btn.clicked.connect(self._apply_sale_journals)
+        self._redate_btn = SecondaryBtn('Move cost corrections to the sale day', 40)
+        self._redate_btn.clicked.connect(self._apply_cost_redate)
+        books_row = QHBoxLayout()
+        books_row.addWidget(self._sale_jnl_btn)
+        books_row.addWidget(self._redate_btn)
+        books_row.addStretch(1)
+        lay.addWidget(self._books_caption)
+        lay.addLayout(books_row)
         lay.addStretch(1)
 
     def _clear_row(self, row: QHBoxLayout):
@@ -500,6 +512,7 @@ class _OverviewPage(QWidget):
         overdue = float((debt.get('overdue') or {}).get('total') or 0)
         collected = float((debt.get('today_collected') or {}).get('total') or 0)
 
+        self._refresh_books_offer()
         missing_cost = int(dash.get('register_uncosted_lines') or 0)
         gross_value = dash.get('register_gross')
         if gross_value is None:
@@ -641,6 +654,84 @@ class _OverviewPage(QWidget):
             self._health_grid.addWidget(vl, i // 3, (i % 3) * 2 + 1)
 
         self._insight.setText(' · '.join(notes[:4]) if notes else 'No issues flagged from current data.')
+
+    def _refresh_books_offer(self):
+        try:
+            sales = self.p.api.sale_journal_backfill_preview() or {}
+            dates = self.p.api.cost_correction_redate_preview() or {}
+        except Exception:
+            _log.exception('books repair preview')
+            self._books_caption.setVisible(False)
+            self._sale_jnl_btn.setVisible(False)
+            self._redate_btn.setVisible(False)
+            return
+        sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
+        date_n = int(dates.get('eligible_journals') or 0)
+        parts = []
+        if sale_n:
+            parts.append(
+                f"{int(sales.get('eligible_sales') or 0)} completed sale(s) are not in the books"
+                + (f" (KES {float(sales.get('revenue') or 0):,.2f})" if float(sales.get('revenue') or 0) else "")
+                + "."
+            )
+        if date_n:
+            parts.append(
+                f"{date_n} cost correction(s) sit on the wrong day"
+                + (f" (KES {float(dates.get('amount') or 0):,.2f})" if float(dates.get('amount') or 0) else "")
+                + "."
+            )
+        self._books_caption.setText(" ".join(parts))
+        self._books_caption.setVisible(bool(parts))
+        self._sale_jnl_btn.setVisible(bool(sales.get('can_apply')) and sale_n > 0)
+        self._redate_btn.setVisible(bool(dates.get('can_apply')) and date_n > 0)
+
+    def _apply_sale_journals(self):
+        info = self.p.api.sale_journal_backfill_preview() or {}
+        sale_n = int(info.get('eligible_sales') or 0)
+        void_n = int(info.get('voided_to_reverse') or 0)
+        if sale_n <= 0 and void_n <= 0:
+            QMessageBox.information(self, 'Sale journals', 'Nothing to post. Every completed sale already has a journal.')
+            self._refresh_books_offer()
+            return
+        ask = QMessageBox.question(
+            self, 'Sale journals',
+            f"Post journals for {sale_n} completed sale(s)"
+            + (f" and reverse {void_n} voided sale(s) still in the books" if void_n else "")
+            + "?\n\nEach journal uses the sale's own business day. Cost already recorded later is not counted twice. "
+            "Sale totals and stock quantities do not change.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.p.api.apply_sale_journal_backfill() or {}
+        if done.get('error'):
+            QMessageBox.warning(self, 'Sale journals', done['error'])
+            return
+        QMessageBox.information(self, 'Sale journals', done.get('message') or 'Journals posted.')
+        self.refresh()
+
+    def _apply_cost_redate(self):
+        info = self.p.api.cost_correction_redate_preview() or {}
+        n = int(info.get('eligible_journals') or 0)
+        if n <= 0:
+            QMessageBox.information(self, 'Cost correction dates', 'Nothing to move. Every cost correction already sits on the sale day.')
+            self._refresh_books_offer()
+            return
+        ask = QMessageBox.question(
+            self, 'Cost correction dates',
+            f"Move {n} cost correction(s) onto the sale day?\n\n"
+            "The original journal is reversed on its own date. The same lines are posted again on the sale day. "
+            "Posted dates are not edited.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.p.api.apply_cost_correction_redate() or {}
+        if done.get('error'):
+            QMessageBox.warning(self, 'Cost correction dates', done['error'])
+            return
+        QMessageBox.information(self, 'Cost correction dates', done.get('message') or 'Dates moved.')
+        self.refresh()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1288,6 +1379,18 @@ class _JournalsPage(QWidget):
         bar.addWidget(ref)
         bar.addStretch(1)
         lay.addLayout(bar)
+        self._books_caption = Caption('')
+        self._books_caption.setWordWrap(True)
+        books_row = QHBoxLayout()
+        self._sale_jnl_btn = PrimaryBtn('Post missing sale journals', 36)
+        self._sale_jnl_btn.clicked.connect(self._apply_sale_journals)
+        self._redate_btn = SecondaryBtn('Move cost corrections to the sale day', 36)
+        self._redate_btn.clicked.connect(self._apply_cost_redate)
+        books_row.addWidget(self._sale_jnl_btn)
+        books_row.addWidget(self._redate_btn)
+        books_row.addStretch(1)
+        lay.addWidget(self._books_caption)
+        lay.addLayout(books_row)
         self._tbl = make_table(
             ['#', 'Date', 'Entry #', 'Description', 'Source', 'Type', 'Debit', 'Credit'])
         lay.addWidget(wrap_table_card(self._tbl), 1)
@@ -1295,6 +1398,7 @@ class _JournalsPage(QWidget):
         self._ids = []
 
     def refresh(self):
+        self._refresh_books_offer()
         rows = self.p.api.accounting_journals() or []
         cur = self.p._currency
         self._tbl.setRowCount(0)
@@ -1312,6 +1416,68 @@ class _JournalsPage(QWidget):
             self._tbl.setItem(i, 5, tbl_center(r.get('entry_type')))
             self._tbl.setItem(i, 6, tbl_right(_fmt(r.get('total_debit'), cur)))
             self._tbl.setItem(i, 7, tbl_right(_fmt(r.get('total_credit'), cur)))
+
+    def _refresh_books_offer(self):
+        try:
+            sales = self.p.api.sale_journal_backfill_preview() or {}
+            dates = self.p.api.cost_correction_redate_preview() or {}
+        except Exception:
+            _log.exception('books repair preview')
+            self._books_caption.setVisible(False)
+            self._sale_jnl_btn.setVisible(False)
+            self._redate_btn.setVisible(False)
+            return
+        sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
+        date_n = int(dates.get('eligible_journals') or 0)
+        parts = []
+        if sale_n:
+            parts.append(f"{int(sales.get('eligible_sales') or 0)} completed sale(s) are not in the books.")
+        if date_n:
+            parts.append(f"{date_n} cost correction(s) sit on the wrong day.")
+        self._books_caption.setText(" ".join(parts))
+        self._books_caption.setVisible(bool(parts))
+        self._sale_jnl_btn.setVisible(bool(sales.get('can_apply')) and sale_n > 0)
+        self._redate_btn.setVisible(bool(dates.get('can_apply')) and date_n > 0)
+
+    def _apply_sale_journals(self):
+        info = self.p.api.sale_journal_backfill_preview() or {}
+        sale_n = int(info.get('eligible_sales') or 0)
+        if sale_n <= 0 and int(info.get('voided_to_reverse') or 0) <= 0:
+            QMessageBox.information(self, 'Sale journals', 'Nothing to post. Every completed sale already has a journal.')
+            return
+        ask = QMessageBox.question(
+            self, 'Sale journals',
+            f"Post journals for {sale_n} completed sale(s)? Sale totals and stock quantities do not change.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.p.api.apply_sale_journal_backfill() or {}
+        if done.get('error'):
+            QMessageBox.warning(self, 'Sale journals', done['error'])
+            return
+        QMessageBox.information(self, 'Sale journals', done.get('message') or 'Journals posted.')
+        self.refresh()
+
+    def _apply_cost_redate(self):
+        info = self.p.api.cost_correction_redate_preview() or {}
+        n = int(info.get('eligible_journals') or 0)
+        if n <= 0:
+            QMessageBox.information(self, 'Cost correction dates', 'Nothing to move.')
+            return
+        ask = QMessageBox.question(
+            self, 'Cost correction dates',
+            f"Move {n} cost correction(s) onto the sale day? Posted dates are not edited.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.p.api.apply_cost_correction_redate() or {}
+        if done.get('error'):
+            QMessageBox.warning(self, 'Cost correction dates', done['error'])
+            return
+        QMessageBox.information(self, 'Cost correction dates', done.get('message') or 'Dates moved.')
+        self.refresh()
 
     def _detail(self):
         row = self._tbl.currentRow()
