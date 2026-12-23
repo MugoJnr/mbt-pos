@@ -8192,6 +8192,44 @@ def finance_transfer_http():
     return _inner()
 
 
+@web.route('/api/finance/sale-journals/backfill', methods=['GET', 'POST'])
+def finance_sale_journal_backfill_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _finance_api()
+        if request.method == 'GET':
+            result = api.sale_journal_backfill_preview()
+        else:
+            result = api.apply_sale_journal_backfill()
+        if isinstance(result, dict) and result.get('error') and not result.get('success'):
+            code = int(result.get('status') or 400)
+            return jsonify(result), code
+        return jsonify(result), 200
+
+    return _inner()
+
+
+@web.route('/api/finance/cost-corrections/redate', methods=['GET', 'POST'])
+def finance_cost_correction_redate_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _finance_api()
+        if request.method == 'GET':
+            result = api.cost_correction_redate_preview()
+        else:
+            result = api.apply_cost_correction_redate()
+        if isinstance(result, dict) and result.get('error') and not result.get('success'):
+            code = int(result.get('status') or 400)
+            return jsonify(result), code
+        return jsonify(result), 200
+
+    return _inner()
+
+
 @web.route('/api/finance/journals', methods=['GET', 'POST'])
 def finance_journals_http():
     from backend.app import token_required

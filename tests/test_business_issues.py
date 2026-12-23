@@ -414,12 +414,16 @@ class IssueRuleTests(unittest.TestCase):
                 id INTEGER PRIMARY KEY, status TEXT, path TEXT, size_bytes INTEGER, detail TEXT)"""
         )
         self.db.execute("INSERT INTO cc_backup_history VALUES (1,'ok','C:/missing/backup.mbtenc',100,'')")
+        self.db.execute("INSERT INTO cc_backup_history VALUES (2,'ok','C:/missing/MBT_POS_DB_local_now.zip',100,'')")
         self.db.commit()
         scan(self.db)
-        issue = next(item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "BACKUP-UNVERIFIED")
-        saved = repair_issue(self.db, ADMIN, issue["id"], {"confirm": True})
+        issues = [item for item in list_issues(self.db, ADMIN) if item["rule_code"] == "BACKUP-UNVERIFIED"]
+        self.assertEqual([item["entity_id"] for item in issues], ["2"])
+        saved = repair_issue(self.db, ADMIN, issues[0]["id"], {"confirm": True})
         self.assertTrue(saved["resolved"])
-        row = self.db.execute("SELECT status, detail FROM cc_backup_history WHERE id=1").fetchone()
+        cloud = self.db.execute("SELECT status FROM cc_backup_history WHERE id=1").fetchone()
+        row = self.db.execute("SELECT status, detail FROM cc_backup_history WHERE id=2").fetchone()
+        self.assertEqual(cloud[0], "ok")
         self.assertEqual(row[0], "failed")
         self.assertIn("Not restored", row[1])
 

@@ -132,8 +132,28 @@ def _prune(dest_dir: str) -> None:
     for old in files[KEEP_COUNT:]:
         try:
             os.remove(old)
+            _mark_history_rotated(old)
         except OSError:
             pass
+
+
+def _mark_history_rotated(path: str) -> None:
+    """Retention deleted this zip. The history row is rotated, not a missing backup."""
+    try:
+        import sqlite3
+        from mbt_paths import get_db_path
+        db = sqlite3.connect(get_db_path(), timeout=5)
+        try:
+            db.execute(
+                "UPDATE cc_backup_history SET status='rotated' WHERE path=? "
+                "AND lower(COALESCE(status,'')) IN ('ok','success')",
+                (path,),
+            )
+            db.commit()
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.debug('rotated backup history was not marked: %s', exc)
 
 
 def _interval_seconds(config_getter) -> int:

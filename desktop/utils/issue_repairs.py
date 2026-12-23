@@ -564,6 +564,10 @@ def _apply(db, code: str, row, evidence: dict, payload: dict) -> dict:
         current = db.execute("SELECT id, status FROM cc_backup_history WHERE id=?", (backup_id,)).fetchone()
         if current is None:
             return {"error": "That backup record was not found.", "status": 404}
+        from desktop.utils.business_issues import backup_repair_blocked
+        blocked = backup_repair_blocked(db, backup_id)
+        if blocked:
+            return {"error": blocked, "status": 409}
         sets = ["status='failed'"]
         cols = _columns(db, "cc_backup_history")
         params = []
