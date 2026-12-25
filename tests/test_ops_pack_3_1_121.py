@@ -42,7 +42,8 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertIn('stock.flags() & ~Qt.ItemIsEditable', dialog)
         self.assertNotIn('__class__.ItemIsEditable', dialog)
         panel = open(os.path.join(ROOT, 'desktop', 'pos', 'panel_factory.py'), encoding='utf-8').read()
-        self.assertIn('btn.setFixedHeight(20)', panel)
+        self.assertIn('btn.setFixedHeight(18)', panel)
+        self.assertIn('tender_row.addWidget(tab._amount_paid_cap)', panel)
         self.assertIn("for amount in (50, 100, 200, 500, 1000, 2000):", panel)
 
 

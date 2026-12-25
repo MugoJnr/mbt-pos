@@ -1122,8 +1122,8 @@ def build_shared_panels(tab) -> None:
     body = QWidget(actions)
     body.setStyleSheet('background:transparent;')
     bl = QVBoxLayout(body)
-    bl.setContentsMargins(16, 12, 16, 12)
-    bl.setSpacing(10)
+    bl.setContentsMargins(16, 8, 16, 8)
+    bl.setSpacing(6)
 
     tab._cust_card = CustomerCard()
     tab._cust_card.set_api(tab.api)
@@ -1224,16 +1224,18 @@ def build_shared_panels(tab) -> None:
         f"border-color:{C['border']};}}"
         f"QDoubleSpinBox#posAmountPaid::up-button,QDoubleSpinBox#posAmountPaid::down-button{{"
         f"width:0;border:none;}}")
-    abl.addWidget(tab._amount_paid_cap)
-    abl.addWidget(tab._paid)
+    # Keep KES quick tender on the Amount Paid caption row so checkout_pro
+    # at 1024x768 / 125% still shows Bank and Split without scrolling.
     tender_row = QHBoxLayout()
     tender_row.setContentsMargins(0, 0, 0, 0)
     tender_row.setSpacing(2)
+    tender_row.addWidget(tab._amount_paid_cap)
+    tender_row.addStretch(1)
     tab._cash_tender_btns = []
     tender_qss = (
         f"QPushButton{{background:{C['card2']};color:{C['text']};"
         f"border:1px solid {C['border']};border-radius:4px;"
-        f"padding:0 3px;font-size:10px;font-weight:700;min-height:18px;max-height:20px;}}"
+        f"padding:0 2px;font-size:10px;font-weight:700;min-height:18px;max-height:18px;}}"
         f"QPushButton:hover{{border-color:{C['gold']};}}"
     )
     def _set_paid(value):
@@ -1241,7 +1243,8 @@ def build_shared_panels(tab) -> None:
     def _tender_btn(label, name):
         btn = QPushButton(label)
         btn.setObjectName(name)
-        btn.setFixedHeight(20)
+        btn.setFixedHeight(18)
+        btn.setMinimumWidth(32 if label == 'Exact' else 26)
         btn.setStyleSheet(tender_qss)
         btn.setCursor(Qt.PointingHandCursor)
         return btn
@@ -1254,8 +1257,10 @@ def build_shared_panels(tab) -> None:
         btn.clicked.connect(lambda _checked=False, n=amount: _set_paid(n))
         tender_row.addWidget(btn)
         tab._cash_tender_btns.append(btn)
+    abl.setContentsMargins(0, 0, 0, 0)
     abl.setSpacing(2)
     abl.addLayout(tender_row)
+    abl.addWidget(tab._paid)
     bl.addWidget(amt_block)
     tab._amount_paid_block = amt_block
     tab._amount_block = amt_block
