@@ -96,6 +96,11 @@ def receipt_text(detail: dict) -> str:
     )
     for warning in detail.get('warnings') or []:
         lines.append(f"Warning: {warning}")
+    for item in detail.get('stock_shortfalls') or []:
+        lines.append(
+            f"Shortfall: {item.get('name')} in stock {item.get('current_stock')}, "
+            f"needed {item.get('needed')}, short {item.get('shortfall')}"
+        )
     if detail.get('events'):
         lines.append('')
         lines.append('History')
@@ -285,17 +290,19 @@ class BackdateDialog(QDialog):
         right.addWidget(self.receipt, 1)
         actions = QHBoxLayout()
         self.approve_btn = QPushButton('Approve and post')
+        self.adjust_approve_btn = QPushButton('Adjust Stock & Approve')
         self.reject_btn = QPushButton('Reject')
         self.return_btn = QPushButton('Return for correction')
         self.withdraw_btn = QPushButton('Withdraw')
         self.disapprove_btn = QPushButton('Disapprove approved sale')
         self.approve_btn.clicked.connect(self._approve)
+        self.adjust_approve_btn.clicked.connect(self._adjust_and_approve)
         self.reject_btn.clicked.connect(lambda: self._decide('reject'))
         self.return_btn.clicked.connect(lambda: self._decide('return'))
         self.withdraw_btn.clicked.connect(self._withdraw)
         self.disapprove_btn.clicked.connect(self._disapprove)
         for button in (
-            self.approve_btn, self.return_btn, self.reject_btn,
+            self.approve_btn, self.adjust_approve_btn, self.return_btn, self.reject_btn,
             self.disapprove_btn, self.withdraw_btn,
         ):
             actions.addWidget(button)
@@ -427,6 +434,10 @@ class BackdateDialog(QDialog):
             own = int(detail.get('cashier_id') or 0) == self._user_id()
         can_review = self._role() in _REVIEW_ROLES and status == 'submitted' and not own
         self.approve_btn.setEnabled(can_review)
+        shortfalls = (detail or {}).get('stock_shortfalls') or []
+        self.adjust_approve_btn.setEnabled(
+            can_review and self._role() in ('admin', 'superadmin') and bool(shortfalls)
+        )
         self.reject_btn.setEnabled(can_review)
         self.return_btn.setEnabled(can_review)
         self.withdraw_btn.setEnabled(
@@ -565,6 +576,28 @@ class BackdateDialog(QDialog):
             return
         result = self.api.approve_backdate_request(detail['id'], detail.get('version'))
         self._after(result, 'Approved. The sale was posted once.')
+
+    def _adjust_and_approve(self):
+        detail = self._current
+        if not detail:
+            return
+        payload = {'version': detail.get('version')}
+        if self._role() != 'superadmin':
+            pin, ok = QInputDialog.getText(self, 'Super Admin PIN', 'Enter a Super Admin PIN to top up stock:')
+            if not ok or not str(pin).strip():
+                return
+            user, ok_user = QInputDialog.getText(self, 'Super Admin', 'Super Admin username:')
+            if not ok_user:
+                return
+            payload['pin'] = str(pin).strip()
+            payload['pin_username'] = str(user).strip()
+        if QMessageBox.question(
+            self, 'Adjust Stock & Approve',
+            'Top up the missing stock, then post this backdated sale once?',
+        ) != QMessageBox.Yes:
+            return
+        result = self.api.adjust_and_approve_backdate_request(detail['id'], payload)
+        self._after(result, 'Stock was topped up and the sale was posted once.')
 
     def _decide(self, action):
         detail = self._current

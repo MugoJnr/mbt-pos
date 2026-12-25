@@ -138,7 +138,7 @@ function isCreditMethod(name: string) {
   const key = name.trim().toLowerCase().replace(/_/g, " ");
   return key === "credit" || key === "credit sale" || key === "on account" || key === "customer credit";
 }
-const QUICK_AMOUNTS = [500, 1000, 2000, 5000] as const;
+const QUICK_AMOUNTS = [50, 100, 200, 500, 1000, 2000] as const;
 
 function POS() {
   const qc = useQueryClient();

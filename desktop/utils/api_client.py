@@ -5959,6 +5959,60 @@ class APIClient:
         from backend.backdate_requests import approve_request
         return self._backdate(approve_request, int(request_id), {'version': version, 'note': note})
 
+    def adjust_and_approve_backdate_request(self, request_id: int, data: dict | None = None) -> dict:
+        from backend.backdate_requests import BackdateError
+        from backend.backdate_stock import adjust_and_approve
+        from desktop.utils.security import client_actor
+        db = _db()
+        try:
+            return adjust_and_approve(db, client_actor(self), int(request_id), data or {})
+        except BackdateError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {'error': exc.message, 'status': exc.status}
+        finally:
+            db.close()
+
+    def bulk_list_products(self, filters: dict | None = None) -> dict:
+        from backend.bulk_products import can_edit, list_products
+        from desktop.utils.security import client_actor
+        actor = client_actor(self)
+        if not can_edit(actor):
+            return {'error': 'Only an admin can open the bulk product editor.', 'status': 403}
+        db = _db()
+        try:
+            return list_products(db, filters or {})
+        finally:
+            db.close()
+
+    def bulk_update_products(self, items: list) -> dict:
+        from backend.bulk_products import apply_updates
+        from desktop.utils.security import client_actor
+        db = _db()
+        try:
+            return apply_updates(db, client_actor(self), items or [])
+        finally:
+            db.close()
+
+    def shop_health_summary(self, day: str | None = None) -> dict:
+        from backend.shop_health import build_summary
+        db = _db()
+        try:
+            return build_summary(db, day)
+        finally:
+            db.close()
+
+    def smart_restock_list(self) -> dict:
+        from backend.smart_restock import build_list
+        from desktop.utils.security import client_actor
+        db = _db()
+        try:
+            return build_list(db, client_actor(self))
+        finally:
+            db.close()
+
     def bulk_approve_backdate_requests(self, scope: str = 'all', business_date: str = '') -> dict:
         from backend.backdate_requests import bulk_approve
         return self._backdate(bulk_approve, {'scope': scope, 'business_date': business_date})

@@ -96,6 +96,10 @@ function Test-ReleaseSignature([string]$Ver, [string]$Sha, [string]$SigB64) {
 
 function Get-InstalledVersion {
     try {
+        $hkcu = [string](Get-ItemProperty -LiteralPath 'HKCU:\Software\MugoByte\MBT POS' -Name Version -ErrorAction Stop).Version
+        if ($hkcu) { return $hkcu }
+    } catch {}
+    try {
         return [string](Get-ItemProperty -LiteralPath 'HKLM:\Software\MugoByte\MBT POS' -Name Version -ErrorAction Stop).Version
     } catch { return '' }
 }

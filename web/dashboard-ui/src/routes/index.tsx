@@ -38,6 +38,7 @@ import {
   YAxis,
 } from "recharts";
 import { AppShell, ThemeToggle } from "@/components/app-shell";
+import { ShopHealthPanel } from "@/components/shop-health-panel";
 import { SaleReceiptDialog } from "@/components/sale-receipt-dialog";
 import {
   Badge,
@@ -439,6 +440,7 @@ function Dashboard() {
 
   return (
     <AppShell title="Dashboard">
+      {canManage ? <ShopHealthPanel /> : null}
       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-5">
         <div className="min-w-0">
           <div className="text-xs text-text2">

@@ -31,6 +31,7 @@ import { Route as FinanceRouteImport } from './routes/finance'
 import { Route as DiagnosticsRouteImport } from './routes/diagnostics'
 import { Route as DebtRouteImport } from './routes/debt'
 import { Route as ConsumptionRouteImport } from './routes/consumption'
+import { Route as BulkProductsRouteImport } from './routes/bulk-products'
 import { Route as BranchesRouteImport } from './routes/branches'
 import { Route as BackupRouteImport } from './routes/backup'
 import { Route as BackdatingRouteImport } from './routes/backdating'
@@ -148,6 +149,11 @@ const ConsumptionRoute = ConsumptionRouteImport.update({
   path: '/consumption',
   getParentRoute: () => rootRouteImport,
 } as any)
+const BulkProductsRoute = BulkProductsRouteImport.update({
+  id: '/bulk-products',
+  path: '/bulk-products',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const BranchesRoute = BranchesRouteImport.update({
   id: '/branches',
   path: '/branches',
@@ -186,6 +192,7 @@ export interface FileRoutesByFullPath {
   '/backdating': typeof BackdatingRoute
   '/backup': typeof BackupRoute
   '/branches': typeof BranchesRoute
+  '/bulk-products': typeof BulkProductsRoute
   '/consumption': typeof ConsumptionRoute
   '/debt': typeof DebtRoute
   '/diagnostics': typeof DiagnosticsRoute
@@ -216,6 +223,7 @@ export interface FileRoutesByTo {
   '/backdating': typeof BackdatingRoute
   '/backup': typeof BackupRoute
   '/branches': typeof BranchesRoute
+  '/bulk-products': typeof BulkProductsRoute
   '/consumption': typeof ConsumptionRoute
   '/debt': typeof DebtRoute
   '/diagnostics': typeof DiagnosticsRoute
@@ -247,6 +255,7 @@ export interface FileRoutesById {
   '/backdating': typeof BackdatingRoute
   '/backup': typeof BackupRoute
   '/branches': typeof BranchesRoute
+  '/bulk-products': typeof BulkProductsRoute
   '/consumption': typeof ConsumptionRoute
   '/debt': typeof DebtRoute
   '/diagnostics': typeof DiagnosticsRoute
@@ -279,6 +288,7 @@ export interface FileRouteTypes {
     | '/backdating'
     | '/backup'
     | '/branches'
+    | '/bulk-products'
     | '/consumption'
     | '/debt'
     | '/diagnostics'
@@ -309,6 +319,7 @@ export interface FileRouteTypes {
     | '/backdating'
     | '/backup'
     | '/branches'
+    | '/bulk-products'
     | '/consumption'
     | '/debt'
     | '/diagnostics'
@@ -339,6 +350,7 @@ export interface FileRouteTypes {
     | '/backdating'
     | '/backup'
     | '/branches'
+    | '/bulk-products'
     | '/consumption'
     | '/debt'
     | '/diagnostics'
@@ -370,6 +382,7 @@ export interface RootRouteChildren {
   BackdatingRoute: typeof BackdatingRoute
   BackupRoute: typeof BackupRoute
   BranchesRoute: typeof BranchesRoute
+  BulkProductsRoute: typeof BulkProductsRoute
   ConsumptionRoute: typeof ConsumptionRoute
   DebtRoute: typeof DebtRoute
   DiagnosticsRoute: typeof DiagnosticsRoute
@@ -550,6 +563,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ConsumptionRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/bulk-products': {
+      id: '/bulk-products'
+      path: '/bulk-products'
+      fullPath: '/bulk-products'
+      preLoaderRoute: typeof BulkProductsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/branches': {
       id: '/branches'
       path: '/branches'
@@ -602,6 +622,7 @@ const rootRouteChildren: RootRouteChildren = {
   BackdatingRoute: BackdatingRoute,
   BackupRoute: BackupRoute,
   BranchesRoute: BranchesRoute,
+  BulkProductsRoute: BulkProductsRoute,
   ConsumptionRoute: ConsumptionRoute,
   DebtRoute: DebtRoute,
   DiagnosticsRoute: DiagnosticsRoute,

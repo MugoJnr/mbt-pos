@@ -1226,6 +1226,23 @@ def build_shared_panels(tab) -> None:
         f"width:0;border:none;}}")
     abl.addWidget(tab._amount_paid_cap)
     abl.addWidget(tab._paid)
+    tender_row = QHBoxLayout()
+    tender_row.setSpacing(4)
+    tab._cash_tender_btns = []
+    def _set_paid(value):
+        tab._paid.setValue(float(value))
+    exact_btn = QPushButton('Exact')
+    exact_btn.setObjectName('posCashExact')
+    exact_btn.clicked.connect(lambda: _set_paid(tab._cash_due_amount() if hasattr(tab, '_cash_due_amount') else tab._total()))
+    tender_row.addWidget(exact_btn)
+    tab._cash_tender_btns.append(exact_btn)
+    for amount in (50, 100, 200, 500, 1000, 2000):
+        btn = QPushButton(str(amount))
+        btn.setObjectName(f'posCash{amount}')
+        btn.clicked.connect(lambda _checked=False, n=amount: _set_paid(n))
+        tender_row.addWidget(btn)
+        tab._cash_tender_btns.append(btn)
+    abl.addLayout(tender_row)
     bl.addWidget(amt_block)
     tab._amount_paid_block = amt_block
     tab._amount_block = amt_block

@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-23-v3.1.120"
-APP_VERSION   = "3.1.120"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-25-v3.1.121"
+APP_VERSION   = "3.1.121"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -1349,6 +1349,10 @@ class MainWindow(QMainWindow):
             self._updater.on_download_progress = self._on_download_progress
             self._updater.on_up_to_date       = self._on_update_up_to_date
             self._updater.start()
+            self._remote_update_timer = QTimer(self)
+            self._remote_update_timer.setInterval(5000)
+            self._remote_update_timer.timeout.connect(self._poll_remote_update)
+            self._remote_update_timer.start()
         except Exception as e:
             log.warning(f"UpdateChecker: {e}")
 
@@ -1585,14 +1589,77 @@ class MainWindow(QMainWindow):
                     break
         except Exception:
             pass
-        idle, _reason = evaluate_idle_window(
+        idle, reason = evaluate_idle_window(
             has_modal=has_modal,
             has_popup=has_popup,
             cart_items=cart_items,
             critical_operation=critical,
             backup_busy=backup_busy,
         )
+        try:
+            from backend.remote_update import write_till_idle
+            write_till_idle(
+                idle=idle, reason=reason, cart_items=cart_items,
+                processing_sale=critical,
+            )
+        except Exception:
+            pass
         return idle
+
+    def _poll_remote_update(self):
+        """Dashboard asked for an install. Download, wait for idle, then reuse the till installer."""
+        from backend.remote_update import read_request, set_request_state, clear_request
+        from backend.update_progress import write_update_progress
+        req = read_request()
+        if not req or req.get('state') in ('failed',):
+            return
+        updater = getattr(self, '_updater', None)
+        if updater is None:
+            return
+        version = req.get('to_version') or getattr(self, '_pending_update_version', '') or ''
+        path = getattr(self, '_pending_installer_path', None) or updater.get_cached_installer()
+        if path and os.path.isfile(path):
+            updater._installer_path = path
+            updater._pending_version = version or updater.get_pending_version()
+        if not path or not os.path.isfile(path):
+            set_request_state('downloading', 'Downloading the signed update.')
+            write_update_progress(state='downloading', version=version, message='Downloading the signed update.')
+            self._show_update_session('downloading', version)
+            try:
+                updater.check_now()
+            except Exception as exc:
+                log.warning('Remote update download: %s', exc)
+            return
+        if not self.is_safe_to_auto_update():
+            set_request_state('waiting_idle', 'Waiting for the open sale to finish.')
+            write_update_progress(state='waiting_idle', version=version, message='Waiting for the open sale to finish.')
+            self._show_update_session('waiting_idle', version, detail='Waiting for the open sale to finish.')
+            return
+        can, reason = updater.can_unattended_install()
+        if not can:
+            if reason in ('no_installer',):
+                return
+            set_request_state('failed', reason)
+            write_update_progress(state='failed', version=version, message=reason)
+            self._show_update_session('failed', version, detail=reason)
+            return
+        set_request_state('installing', 'Installing the verified update.')
+        write_update_progress(state='installing', version=version, message='Installing the verified update.')
+        self._show_update_session('installing', version)
+        try:
+            ok, err = updater.install_and_restart(path, unattended=True)
+        except Exception as exc:
+            ok, err = False, str(exc)
+        if not ok:
+            set_request_state('failed', err or 'Install failed')
+            write_update_progress(state='failed', version=version, message=(err or 'Install failed')[:240])
+            self._show_update_session('failed', version, detail=(err or 'Try again.')[:120])
+            return
+        set_request_state('restarting', 'The till is restarting.')
+        write_update_progress(state='restarting', version=version, message='The till is restarting.')
+        clear_request()
+        self._stop_services()
+        QApplication.instance().quit()
 
     def _schedule_unattended_install(self):
         """Poll for a stable idle window, then silent-install + restart."""

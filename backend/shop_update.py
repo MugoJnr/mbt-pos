@@ -85,7 +85,7 @@ def classify_release(installed_version: str, release: dict | None, *, reachable:
             **shared,
             "state": "available",
             "message": f"Version {shared['available_version']} is available. This shop is still on {installed_version}.",
-            "action": "Install the update on this shop till. The dashboard does not install it and does not change the licence.",
+            "action": "An admin can install this update from the dashboard. The till waits until the cart is empty. The licence is not changed.",
             "download_url": str(release.get("download_url") or ""),
         }
     return {

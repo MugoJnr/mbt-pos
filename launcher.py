@@ -13,6 +13,19 @@ if getattr(sys, 'frozen', False):
 else:
     BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+if __name__ == '__main__' and getattr(sys, 'frozen', False):
+    try:
+        from backend.windows_install import should_relaunch_per_user, per_user_exe
+        if should_relaunch_per_user(sys.executable):
+            import subprocess
+            target = per_user_exe()
+            subprocess.Popen([target, *sys.argv[1:]], close_fds=True)
+            raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+
 if __name__ == '__main__' and '--repair-license-store' in sys.argv:
     # Runs elevated from the installer. Handled before any per-profile data
     # directory is created so an alternate UAC admin leaves no shop folders.

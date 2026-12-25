@@ -92,9 +92,17 @@ def session_view(state: str, version: str = '', percent=None, detail: str = '') 
         secondary = "Later"
         bar = 'percent'
         pct = 100
+    elif kind == 'waiting_idle':
+        title = f"{ver} is ready"
+        line = (detail or "Waiting for the open sale to finish.").replace('\n', ' ').strip()[:120]
+        bar = 'busy'
+    elif kind == 'restarting':
+        title = f"Restarting {ver}"
+        line = "The till will reopen on this desktop."
+        bar = 'busy'
     elif kind == 'installing':
         title = f"Installing {ver}"
-        line = "The till will close and reopen. Windows may ask once. Click Yes."
+        line = "The till will close and reopen."
         bar = 'busy'
     elif kind == 'failed':
         title = "Update did not finish"

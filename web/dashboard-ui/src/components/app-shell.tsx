@@ -41,7 +41,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTheme } from "./theme";
 import { useAuth } from "@/lib/auth";
-import { GET } from "@/lib/api";
+import { GET, POST } from "@/lib/api";
 import { installWheelScroll, scrollInterval } from "@/lib/wheel-scroll";
 import { updateSessionCopy } from "@/lib/update-session";
 import { KES } from "@/lib/format";
@@ -70,6 +70,7 @@ const ROUTE_TAB: Record<string, string> = {
   "/pos": "sales",
   "/receipts": "receipts",
   "/inventory": "inventory",
+  "/bulk-products": "inventory",
   "/restock": "inventory",
   "/issues": "inventory",
   "/consumption": "consumption",
@@ -158,6 +159,7 @@ const NAV: NavItem[] = [
   { to: "/pos", label: "Point of Sale", icon: ShoppingCart, group: "Operations", roles: ["cashier", "manager", "admin", "superadmin"] },
   { to: "/receipts", label: "All Receipts", icon: Receipt, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
   { to: "/inventory", label: "Inventory", icon: Package, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
+  { to: "/bulk-products", label: "Bulk Prices", icon: Package, group: "Operations", roles: ["admin", "superadmin"] },
   { to: "/restock", label: "Restock Lists", icon: ListChecks, group: "Operations", roles: ["viewer", "manager", "admin", "superadmin"] },
   { to: "/issues", label: "Issues", icon: AlertTriangle, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
   { to: "/consumption", label: "Internal Consumption", icon: ClipboardList, group: "Operations", roles: ["cashier", "viewer", "manager", "admin", "superadmin"] },
@@ -598,6 +600,10 @@ function GlobalSearch({ wide = false }: { wide?: boolean }) {
 }
 
 function TillUpdateNotice() {
+  const { user } = useAuth();
+  const role = String(user?.role || "").toLowerCase();
+  const canInstall = role === "admin" || role === "superadmin";
+  const [installing, setInstalling] = useState(false);
   const updateQ = useQuery({
     queryKey: ["update-status"],
     queryFn: () => GET<{
@@ -607,6 +613,7 @@ function TillUpdateNotice() {
       available_version?: string;
       action?: string;
       download_url?: string;
+      can_install?: boolean;
       till_download?: {
         state?: string;
         percent?: number | null;
@@ -621,24 +628,45 @@ function TillUpdateNotice() {
   const data = updateQ.data;
   const download = data?.till_download;
   const downloadState = download?.state || "idle";
-  const active = ["downloading", "verifying", "failed", "complete", "installing"].includes(downloadState);
+  const active = ["downloading", "verifying", "failed", "complete", "installing", "waiting_idle", "restarting", "requested"].includes(downloadState);
   const available = data?.state === "available" && !active;
   const state = active ? downloadState : available ? "available" : "idle";
   const version = download?.version || data?.available_version || "";
-  const view = updateSessionCopy(state, version, download?.percent, download?.message || "");
-  if (!view.visible) return null;
+  const view = updateSessionCopy(state, version, download?.percent, download?.message || data?.action || "");
+  if (!view.visible && !(canInstall && data?.state === "available")) return null;
   return (
     <div
       role="status"
       className="border-b border-gold/50 bg-gold/10 px-4 py-2.5"
     >
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm font-semibold text-text">{view.title}</p>
-        {view.bar === "percent" && view.percent != null ? (
-          <span className="font-mono text-xs font-semibold text-text">{view.percent}%</span>
-        ) : null}
+        <p className="text-sm font-semibold text-text">{view.title || `Update v${version} found`}</p>
+        <div className="flex items-center gap-2">
+          {view.bar === "percent" && view.percent != null ? (
+            <span className="font-mono text-xs font-semibold text-text">{view.percent}%</span>
+          ) : null}
+          {canInstall && data?.state === "available" && !["installing", "restarting", "downloading", "verifying", "waiting_idle"].includes(downloadState) ? (
+            <button
+              type="button"
+              disabled={installing}
+              className="rounded-md bg-gold px-3 py-1 text-xs font-bold text-black"
+              onClick={async () => {
+                setInstalling(true);
+                try {
+                  const res = await POST<{ success?: boolean; error?: string }>("/updates/install", {});
+                  if (!res?.success) toast.error(res?.error || "The update was not started.");
+                  else toast.success("The till will install the update when it is safe.");
+                } finally {
+                  setInstalling(false);
+                }
+              }}
+            >
+              {installing ? "Starting…" : "Update Now"}
+            </button>
+          ) : null}
+        </div>
       </div>
-      <p className="mt-0.5 text-xs text-text2">{view.detail}</p>
+      <p className="mt-0.5 text-xs text-text2">{view.detail || data?.action}</p>
       {view.bar !== "hidden" ? (
         <div
           className="mt-2 h-2 overflow-hidden rounded-full bg-panel"

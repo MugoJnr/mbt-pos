@@ -395,6 +395,17 @@ class DashboardTab(QWidget):
             f"color:{p['muted']}; font-size:10px; font-weight:600; "
             f"background:transparent; border:none; padding:0 4px 0 4px;")
         self._sticky_lay.addWidget(self._kpi_legend)
+        health_row = QHBoxLayout()
+        self._health_summary = QLabel('')
+        self._health_summary.setWordWrap(True)
+        self._health_summary.setStyleSheet(
+            f"color:{p['text2']}; font-size:12px; background:transparent;")
+        copy_btn = QPushButton('Copy WhatsApp Summary')
+        copy_btn.clicked.connect(self._copy_whatsapp_summary)
+        health_row.addWidget(self._health_summary, 1)
+        health_row.addWidget(copy_btn)
+        self._sticky_lay.addLayout(health_row)
+        self._whatsapp_summary = ''
 
         # Collected revenue tender breakdown — chip strip (not a dense text line)
         self._rev_break_host = QWidget()
@@ -1165,8 +1176,32 @@ class DashboardTab(QWidget):
             return
         self._load()
 
+    def _copy_whatsapp_summary(self):
+        text = getattr(self, '_whatsapp_summary', '') or ''
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+
+    def _refresh_shop_health(self):
+        try:
+            summary = self.api.shop_health_summary()
+        except Exception:
+            return
+        if not summary or summary.get('error'):
+            return
+        self._whatsapp_summary = summary.get('whatsapp_summary') or ''
+        alerts = summary.get('alerts') or []
+        alert_text = '; '.join(item.get('label') or '' for item in alerts) or 'No health alerts'
+        self._health_summary.setText(
+            f"Today {summary.get('receipt_count') or 0} receipts · "
+            f"sales {summary.get('sales_total') or 0} · "
+            f"cash {((summary.get('tenders') or {}).get('Cash') or 0)} · "
+            f"{alert_text}"
+        )
+
     def _load(self):
         self._refresh_pending_banner()
+        self._refresh_shop_health()
         if not is_alive(self) or not is_alive(getattr(self, '_k_sales', None)):
             return
         from desktop.utils.security import dashboard_locked_to_today

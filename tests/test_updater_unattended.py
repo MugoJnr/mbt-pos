@@ -256,6 +256,8 @@ class UnattendedFallbackTests(unittest.TestCase):
             uc._pending_checksum = digest
             with patch('backend.updater.is_update_helper_registered',
                        return_value=False), \
+                 patch('backend.windows_install.install_requires_elevation',
+                       return_value=True), \
                  patch('backend.updater.can_attempt_auto_install',
                        return_value=(True, '')), \
                  patch('backend.updater.is_safe_installer_path',

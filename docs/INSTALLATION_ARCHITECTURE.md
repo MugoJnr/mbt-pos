@@ -6,7 +6,7 @@
 No `MBT_POS.exe` at install dir / registry → install files → first launch → Setup Wizard → Portal activation → SQLite init → Ready.
 
 ### Upgrade installation
-Existing install detected → backup AppData DB + license → update Program Files → preserve AppData settings/license → launch POS (wizard skipped) → Done.
+Existing install detected → backup AppData DB + license → update the per-user program folder (`%LOCALAPPDATA%\Programs\MugoByte\MBT POS`) → preserve AppData settings/license → launch POS (wizard skipped) → Done. A leftover Program Files tree is refreshed only during the one-time elevated migration, then the till hands off to the per-user copy.
 
 User never chooses Upgrade vs Fresh.
 
