@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 from datetime import datetime
 
 ADMIN_ROLES = frozenset({'admin', 'superadmin'})
@@ -24,12 +25,52 @@ def can_edit(actor: dict | None) -> bool:
 
 
 def _num(value, default=0.0) -> float:
+    """Display helper for values already stored in the database."""
     try:
         if value in (None, ''):
             return float(default)
         return float(value)
     except (TypeError, ValueError):
         return float(default)
+
+
+class BulkValueError(ValueError):
+    pass
+
+
+def parse_number(value, field: str) -> float:
+    """Strict write-path parser. Commas are thousands separators, not decimals."""
+    if value in (None, ''):
+        raise BulkValueError(f'{field} is required.')
+    if isinstance(value, bool):
+        raise BulkValueError(f'{field} must be a number.')
+    text = str(value).strip().replace(',', '').replace(' ', '')
+    if not text:
+        raise BulkValueError(f'{field} must be a number.')
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        raise BulkValueError(f'{field} must be a number.')
+    if not math.isfinite(number):
+        raise BulkValueError(f'{field} must be a number.')
+    if number < 0:
+        raise BulkValueError(f'{field} cannot be negative.')
+    return number
+
+
+def parse_active(value) -> int:
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value in (0, 1, 0.0, 1.0):
+            return 1 if int(value) else 0
+        raise BulkValueError('is_active must be true or false.')
+    text = str(value).strip().lower()
+    if text in ('1', 'true', 'yes', 'y', 'active'):
+        return 1
+    if text in ('0', 'false', 'no', 'n', 'archived', 'inactive'):
+        return 0
+    raise BulkValueError('is_active must be true or false.')
 
 
 def margin_percent(price, cost) -> float | None:
@@ -155,22 +196,19 @@ def apply_updates(db, actor: dict, items: list) -> dict:
         if not current:
             return {'error': f'Product {pid} was not found.', 'status': 404}
         patch = {}
-        if 'price' in raw or 'selling_price' in raw:
-            patch['price'] = _num(raw.get('price', raw.get('selling_price')))
-            if patch['price'] < 0:
-                return {'error': 'Price and cost cannot be negative.', 'status': 400}
-        if 'cost_price' in raw or 'buying_price' in raw:
-            patch['cost_price'] = _num(raw.get('cost_price', raw.get('buying_price')))
-            if patch['cost_price'] < 0:
-                return {'error': 'Price and cost cannot be negative.', 'status': 400}
-            if patch['cost_price'] == 0:
-                patch['explicit_zero'] = True
-        if 'min_stock' in raw or 'reorder_level' in raw:
-            patch['min_stock'] = _num(raw.get('min_stock', raw.get('reorder_level')))
-            if patch['min_stock'] < 0:
-                return {'error': 'Reorder level cannot be negative.', 'status': 400}
-        if 'is_active' in raw:
-            patch['is_active'] = 1 if int(raw.get('is_active') or 0) else 0
+        try:
+            if 'price' in raw or 'selling_price' in raw:
+                patch['price'] = parse_number(raw.get('price', raw.get('selling_price')), 'Selling price')
+            if 'cost_price' in raw or 'buying_price' in raw:
+                patch['cost_price'] = parse_number(raw.get('cost_price', raw.get('buying_price')), 'Buying price')
+                if patch['cost_price'] == 0:
+                    patch['explicit_zero'] = True
+            if 'min_stock' in raw or 'reorder_level' in raw:
+                patch['min_stock'] = parse_number(raw.get('min_stock', raw.get('reorder_level')), 'Reorder level')
+            if 'is_active' in raw:
+                patch['is_active'] = parse_active(raw.get('is_active'))
+        except BulkValueError as exc:
+            return {'error': str(exc), 'status': 400}
         if not patch:
             continue
         planned.append((pid, patch, dict(current)))

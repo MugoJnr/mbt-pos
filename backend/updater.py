@@ -1204,6 +1204,7 @@ class UpdateChecker:
         # Last install failure: category, line (plain words), detail, soft, redownload.
         self.last_install_failure = {}
         self._checking = False
+        self._check_lock = threading.Lock()
 
         # Callbacks — set by caller (MainWindow)
         self.on_update_available = None   # (version, notes, url)
@@ -1286,13 +1287,32 @@ class UpdateChecker:
             target=self._run, daemon=True, name='UpdateChecker')
         self._thread.start()
 
+    def download_in_progress(self) -> bool:
+        thread = getattr(self, '_dl_thread', None)
+        return bool(thread and thread.is_alive())
+
+    def is_busy(self) -> bool:
+        return bool(self._checking) or self.download_in_progress()
+
     def check_now(self):
         """Manual / on-demand check (e.g. from Settings)."""
         if updates_suppressed_for_isolated_test():
             logger.info('Isolated test instance — manual update check skipped')
             return
+        with self._check_lock:
+            if self._checking or self.download_in_progress():
+                logger.info('Update check already in progress — skipped duplicate check_now')
+                return
+            self._checking = True
+
+        def _run_now():
+            try:
+                self._check()
+            finally:
+                self._checking = False
+
         threading.Thread(
-            target=self._check, daemon=True, name='UpdateCheckerNow'
+            target=_run_now, daemon=True, name='UpdateCheckerNow'
         ).start()
 
     def stop(self):

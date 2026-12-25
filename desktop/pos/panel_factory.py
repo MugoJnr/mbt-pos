@@ -1227,21 +1227,34 @@ def build_shared_panels(tab) -> None:
     abl.addWidget(tab._amount_paid_cap)
     abl.addWidget(tab._paid)
     tender_row = QHBoxLayout()
-    tender_row.setSpacing(4)
+    tender_row.setContentsMargins(0, 0, 0, 0)
+    tender_row.setSpacing(2)
     tab._cash_tender_btns = []
+    tender_qss = (
+        f"QPushButton{{background:{C['card2']};color:{C['text']};"
+        f"border:1px solid {C['border']};border-radius:4px;"
+        f"padding:0 3px;font-size:10px;font-weight:700;min-height:18px;max-height:20px;}}"
+        f"QPushButton:hover{{border-color:{C['gold']};}}"
+    )
     def _set_paid(value):
         tab._paid.setValue(float(value))
-    exact_btn = QPushButton('Exact')
-    exact_btn.setObjectName('posCashExact')
+    def _tender_btn(label, name):
+        btn = QPushButton(label)
+        btn.setObjectName(name)
+        btn.setFixedHeight(20)
+        btn.setStyleSheet(tender_qss)
+        btn.setCursor(Qt.PointingHandCursor)
+        return btn
+    exact_btn = _tender_btn('Exact', 'posCashExact')
     exact_btn.clicked.connect(lambda: _set_paid(tab._cash_due_amount() if hasattr(tab, '_cash_due_amount') else tab._total()))
     tender_row.addWidget(exact_btn)
     tab._cash_tender_btns.append(exact_btn)
     for amount in (50, 100, 200, 500, 1000, 2000):
-        btn = QPushButton(str(amount))
-        btn.setObjectName(f'posCash{amount}')
+        btn = _tender_btn(str(amount), f'posCash{amount}')
         btn.clicked.connect(lambda _checked=False, n=amount: _set_paid(n))
         tender_row.addWidget(btn)
         tab._cash_tender_btns.append(btn)
+    abl.setSpacing(2)
     abl.addLayout(tender_row)
     bl.addWidget(amt_block)
     tab._amount_paid_block = amt_block

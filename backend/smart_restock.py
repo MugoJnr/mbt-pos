@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 
 
@@ -70,35 +71,39 @@ def export_csv(payload: dict) -> str:
     return buf.getvalue()
 
 
+def _esc(value) -> str:
+    return html.escape(str(value if value is not None else ''), quote=True)
+
+
 def printable_html(payload: dict, shop_name: str = 'MBT POS') -> str:
     rows = []
     for item in payload.get('items') or []:
         cost = ''
         if payload.get('sees_cost'):
             cost = (
-                f"<td>{item.get('buying_price') or 0}</td>"
-                f"<td>{item.get('estimated_cost') or 0}</td>"
+                f"<td>{_esc(item.get('buying_price') or 0)}</td>"
+                f"<td>{_esc(item.get('estimated_cost') or 0)}</td>"
             )
         rows.append(
             '<tr>'
-            f"<td>{item.get('name') or ''}</td>"
-            f"<td>{item.get('sku') or ''}</td>"
-            f"<td>{item.get('stock')}</td>"
-            f"<td>{item.get('reorder_level')}</td>"
-            f"<td>{item.get('suggested_qty')}</td>"
-            f"<td>{item.get('unit') or ''}</td>"
+            f"<td>{_esc(item.get('name') or '')}</td>"
+            f"<td>{_esc(item.get('sku') or '')}</td>"
+            f"<td>{_esc(item.get('stock'))}</td>"
+            f"<td>{_esc(item.get('reorder_level'))}</td>"
+            f"<td>{_esc(item.get('suggested_qty'))}</td>"
+            f"<td>{_esc(item.get('unit') or '')}</td>"
             f'{cost}'
             '</tr>'
         )
     cost_heads = '<th>Buying price</th><th>Est. cost</th>' if payload.get('sees_cost') else ''
     total = ''
     if payload.get('sees_cost'):
-        total = f"<p>Estimated restock cost: {payload.get('estimated_cost') or 0}</p>"
+        total = f"<p>Estimated restock cost: {_esc(payload.get('estimated_cost') or 0)}</p>"
     return (
         '<!doctype html><html><head><meta charset="utf-8"><title>Supplier order list</title>'
         '<style>body{font-family:sans-serif;padding:24px}table{border-collapse:collapse;width:100%}'
         'th,td{border:1px solid #ccc;padding:6px;text-align:left}</style></head><body>'
-        f'<h1>{shop_name} supplier order list</h1>{total}'
+        f'<h1>{_esc(shop_name)} supplier order list</h1>{total}'
         '<table><thead><tr><th>Product</th><th>SKU</th><th>Stock</th><th>Reorder</th>'
         f'<th>Suggested qty</th><th>Unit</th>{cost_heads}</tr></thead><tbody>'
         + ''.join(rows) +

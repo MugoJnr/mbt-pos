@@ -1,4 +1,5 @@
 """Admin bulk price and product editor for the Main Till."""
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QComboBox, QDialog, QHBoxLayout, QHeaderView, QLineEdit, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
@@ -80,7 +81,7 @@ class BulkProductsDialog(QDialog):
             self.table.setItem(i, 3, QTableWidgetItem('' if margin is None else str(margin)))
             self.table.setItem(i, 4, QTableWidgetItem(str(row.get('min_stock') or 0)))
             stock = QTableWidgetItem(str(row.get('stock') or 0))
-            stock.setFlags(stock.flags() & ~stock.flags().__class__.ItemIsEditable)
+            stock.setFlags(stock.flags() & ~Qt.ItemIsEditable)
             self.table.setItem(i, 5, stock)
             self.table.setItem(i, 6, QTableWidgetItem('1' if int(row.get('is_active') or 0) else '0'))
             self.table.setItem(i, 7, QTableWidgetItem('; '.join(row.get('warnings') or [])))

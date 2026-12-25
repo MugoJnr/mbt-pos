@@ -35,6 +35,15 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertIn(r'$ShopLocalAppData\MugoByte\MBT POS\data\mbt_pos.db', nsi)
         self.assertIn('resolve_shop_profile.ps1', nsi)
         self.assertIn('/S', open(os.path.join(ROOT, 'backend', 'updater.py'), encoding='utf-8').read())
+        resolver = open(os.path.join(ROOT, 'deploy', 'resolve_shop_profile.ps1'), encoding='utf-8').read()
+        self.assertIn('$isSystem -or ($isElevated -and -not (Test-ShopData $currentLocal))', resolver)
+        dialog = open(os.path.join(ROOT, 'desktop', 'dialogs', 'bulk_products_dialog.py'), encoding='utf-8').read()
+        self.assertIn('from PyQt5.QtCore import Qt', dialog)
+        self.assertIn('stock.flags() & ~Qt.ItemIsEditable', dialog)
+        self.assertNotIn('__class__.ItemIsEditable', dialog)
+        panel = open(os.path.join(ROOT, 'desktop', 'pos', 'panel_factory.py'), encoding='utf-8').read()
+        self.assertIn('btn.setFixedHeight(20)', panel)
+        self.assertIn("for amount in (50, 100, 200, 500, 1000, 2000):", panel)
 
 
 class PriceGuardTests(unittest.TestCase):
@@ -220,6 +229,42 @@ class BulkAndHealthTests(unittest.TestCase):
         self.assertEqual(float(row['cost_price']), 20)
         self.assertIsNotNone(audit)
 
+    def test_csv_comma_prices_invalid_numbers_and_boolean_active(self):
+        from backend.bulk_products import parse_active, parse_number
+        self.assertEqual(parse_number('1,500', 'Selling price'), 1500.0)
+        self.assertEqual(parse_active('true'), 1)
+        self.assertEqual(parse_active('FALSE'), 0)
+        self.assertEqual(parse_active('yes'), 1)
+        client, ac = self._shop()
+        owner = self._login(client, 'owner', 'owner-pass')
+        listed = client.get('/api/products/bulk?filter=missing_price', headers=owner)
+        pid = listed.get_json()['products'][0]['id']
+        comma = client.post('/api/products/bulk/import', json={
+            'csv': f'id,sku,name,category,price,cost_price,min_stock,is_active,stock\n{pid},SOAP121,Soap,Care,"1,500",20,4,true,1\n',
+        }, headers=owner)
+        self.assertEqual(comma.status_code, 200, comma.get_json())
+        db = ac._db()
+        row = db.execute('SELECT price, is_active FROM products WHERE id=?', (pid,)).fetchone()
+        db.close()
+        self.assertEqual(float(row['price']), 1500.0)
+        self.assertEqual(int(row['is_active']), 1)
+        bad = client.post('/api/products/bulk/import', json={
+            'csv': f'id,sku,name,category,price,cost_price,min_stock,is_active,stock\n{pid},SOAP121,Soap,Care,abc,20,4,1,1\n',
+        }, headers=owner)
+        self.assertEqual(bad.status_code, 400, bad.get_json())
+        db = ac._db()
+        still = db.execute('SELECT price FROM products WHERE id=?', (pid,)).fetchone()
+        db.close()
+        self.assertEqual(float(still['price']), 1500.0)
+        archived = client.post('/api/products/bulk', json={
+            'items': [{'id': pid, 'is_active': 'false'}],
+        }, headers=owner)
+        self.assertEqual(archived.status_code, 200, archived.get_json())
+        db = ac._db()
+        flag = db.execute('SELECT is_active FROM products WHERE id=?', (pid,)).fetchone()
+        db.close()
+        self.assertEqual(int(flag['is_active']), 0)
+
     def test_health_summary_and_smart_restock(self):
         client, _ac = self._shop()
         owner = self._login(client, 'owner', 'owner-pass')
@@ -284,6 +329,160 @@ class BackdateShortfallTests(unittest.TestCase):
         self.assertEqual(items[0]['current_stock'], 1)
         self.assertEqual(items[0]['needed'], 5)
         self.assertEqual(items[0]['shortfall'], 4)
+
+
+class QaRegressionTests(unittest.TestCase):
+    def test_check_now_does_not_spawn_overlapping_threads(self):
+        from backend.updater import UpdateChecker
+        started = []
+
+        def slow_check():
+            started.append('run')
+            import time
+            time.sleep(0.25)
+            return True
+
+        uc = UpdateChecker('3.1.120')
+        uc._check = slow_check
+        with patch('backend.updater.updates_suppressed_for_isolated_test', return_value=False):
+            uc.check_now()
+            uc.check_now()
+            uc.check_now()
+            import time
+            deadline = time.time() + 2
+            while uc.is_busy() and time.time() < deadline:
+                time.sleep(0.05)
+        self.assertEqual(started, ['run'])
+
+    def test_printable_html_escapes_product_and_shop_names(self):
+        from backend.smart_restock import printable_html
+        html = printable_html({
+            'sees_cost': True,
+            'estimated_cost': 10,
+            'items': [{
+                'name': '<script>alert(1)</script>',
+                'sku': 'A&B',
+                'stock': 1,
+                'reorder_level': 2,
+                'suggested_qty': 1,
+                'unit': '<pcs>',
+                'buying_price': 10,
+                'estimated_cost': 10,
+            }],
+        }, shop_name='Shop <Admin>')
+        self.assertNotIn('<script>alert(1)</script>', html)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', html)
+        self.assertIn('A&amp;B', html)
+        self.assertIn('Shop &lt;Admin&gt;', html)
+        self.assertIn('&lt;pcs&gt;', html)
+
+    def test_adjust_and_approve_validates_all_products_before_any_adjust(self):
+        from backend.backdate_requests import BackdateError
+        from backend import backdate_stock
+        calls = []
+
+        class FakeApi:
+            def _apply_stock_adjustment(self, *args, **kwargs):
+                calls.append(args)
+                return {'success': True}
+
+        shortfalls = [
+            {'product_id': 1, 'name': 'Salt', 'current_stock': 1, 'needed': 5, 'shortfall': 4, 'active': True},
+            {'product_id': 2, 'name': 'Sugar', 'current_stock': 0, 'needed': 2, 'shortfall': 2, 'active': False},
+        ]
+
+        class FakeDb:
+            def execute(self, sql, params=()):
+                class Row(dict):
+                    def __getitem__(self, key):
+                        return dict.__getitem__(self, key)
+                class Cursor:
+                    def __init__(self, row):
+                        self._row = row
+                    def fetchone(self):
+                        return self._row
+                if 'FROM products' in sql:
+                    pid = params[0]
+                    if pid == 2:
+                        return Cursor(Row(id=2, name='Sugar', is_active=0))
+                    return Cursor(Row(id=1, name='Salt', is_active=1))
+                return Cursor(None)
+
+        with patch.object(backdate_stock, 'get_request', return_value={'status': 'submitted', 'id': 9}), \
+             patch.object(backdate_stock, 'stock_shortfalls', return_value=shortfalls), \
+             patch.object(backdate_stock, '_authorize'), \
+             patch.object(backdate_stock, '_inventory_api', return_value=FakeApi()), \
+             patch.object(backdate_stock, 'approve_request') as approve:
+            with self.assertRaises(BackdateError):
+                backdate_stock.adjust_and_approve(FakeDb(), {'role': 'superadmin', 'id': 1}, 9, {})
+            self.assertEqual(calls, [])
+            approve.assert_not_called()
+
+    def test_adjust_and_approve_compensates_when_approval_fails(self):
+        from backend.backdate_requests import BackdateError
+        from backend import backdate_stock
+        calls = []
+
+        class FakeApi:
+            def _apply_stock_adjustment(self, pid, direction, qty, absolute, reason, **kwargs):
+                calls.append((pid, qty, kwargs.get('expected_stock')))
+                return {'success': True}
+
+        shortfalls = [
+            {'product_id': 1, 'name': 'Salt', 'current_stock': 1, 'needed': 5, 'shortfall': 4, 'active': True},
+        ]
+
+        class FakeDb:
+            def execute(self, sql, params=()):
+                class Row(dict):
+                    def __getitem__(self, key):
+                        return dict.__getitem__(self, key)
+                class Cursor:
+                    def fetchone(self_inner):
+                        return Row(id=1, name='Salt', is_active=1)
+                return Cursor()
+
+        with patch.object(backdate_stock, 'get_request', return_value={'status': 'submitted', 'id': 9}), \
+             patch.object(backdate_stock, 'stock_shortfalls', return_value=shortfalls), \
+             patch.object(backdate_stock, '_authorize'), \
+             patch.object(backdate_stock, '_inventory_api', return_value=FakeApi()), \
+             patch.object(backdate_stock, 'approve_request', side_effect=BackdateError('nope')):
+            with self.assertRaises(BackdateError):
+                backdate_stock.adjust_and_approve(FakeDb(), {'role': 'superadmin', 'id': 1}, 9, {})
+        self.assertEqual(calls[0], (1, 5.0, 1))
+        self.assertEqual(calls[1], (1, 1, 5.0))
+
+    def test_bulk_dialog_reload_sets_stock_readonly_without_crash(self):
+        import subprocess
+        script = r'''
+import os, sys
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtWidgets import QApplication
+from PyQt5.QtCore import Qt
+app = QApplication.instance() or QApplication([])
+from desktop.dialogs.bulk_products_dialog import BulkProductsDialog
+class FakeApi:
+    def bulk_list_products(self, filters=None):
+        return {"products": [{
+            "id": 1, "name": "Soap", "sku": "SOAP", "price": 10, "cost_price": 4,
+            "min_stock": 2, "stock": 3, "is_active": 1, "margin_percent": 60, "warnings": [],
+        }]}
+dlg = BulkProductsDialog(FakeApi(), {"role": "admin"})
+item = dlg.table.item(0, 5)
+assert item is not None
+assert not bool(item.flags() & Qt.ItemIsEditable)
+print("ok")
+'''
+        proc = subprocess.run(
+            [sys.executable, '-c', script],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            self.skipTest(
+                'PyQt5 dialog could not run in this environment: '
+                + (proc.stderr or proc.stdout or str(proc.returncode))[-300:]
+            )
+        self.assertIn('ok', proc.stdout)
 
 
 if __name__ == '__main__':

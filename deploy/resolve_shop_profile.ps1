@@ -16,12 +16,16 @@ $currentLocal = [Environment]::GetFolderPath('LocalApplicationData')
 $currentProfile = $env:USERPROFILE
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $isSystem = ($sid -eq 'S-1-5-18') -or ($currentLocal -match '\\systemprofile\\')
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 $chosenProfile = $currentProfile
 $chosenLocal = $currentLocal
 $chosenRoaming = [Environment]::GetFolderPath('ApplicationData')
 
-if ($isSystem) {
+# SYSTEM, or an elevated alternate admin whose own profile has no shop DB,
+# must resolve the cashier profile that actually holds mbt_pos.db.
+if ($isSystem -or ($isElevated -and -not (Test-ShopData $currentLocal))) {
     $bestTime = [datetime]::MinValue
     $usersRoot = Join-Path $env:SystemDrive 'Users'
     Get-ChildItem -LiteralPath $usersRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {

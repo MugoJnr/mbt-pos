@@ -1626,6 +1626,8 @@ class MainWindow(QMainWindow):
             write_update_progress(state='downloading', version=version, message='Downloading the signed update.')
             self._show_update_session('downloading', version)
             try:
+                if getattr(updater, 'is_busy', lambda: False)():
+                    return
                 updater.check_now()
             except Exception as exc:
                 log.warning('Remote update download: %s', exc)

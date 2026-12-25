@@ -95,34 +95,61 @@ def adjust_and_approve(db, actor: dict, request_id: int, data: dict | None = Non
     if body.get('status') != 'submitted':
         raise BackdateError('Only a submitted request can be approved.')
     shortfalls = stock_shortfalls(db, request_id)
+    for item in shortfalls:
+        product = db.execute(
+            'SELECT id, name, is_active FROM products WHERE id=?',
+            (int(item['product_id']),),
+        ).fetchone()
+        if not product:
+            raise BackdateError(f"{item.get('name') or 'A product'} was not found.")
+        if int(product['is_active'] or 0) != 1:
+            raise BackdateError(f"{product['name'] or item.get('name') or 'A product'} is not an active product.")
+        item['active'] = True
+        item['name'] = product['name'] or item.get('name') or ''
     api = _inventory_api(actor)
     adjustments = []
-    for item in shortfalls:
-        if not item.get('active'):
-            raise BackdateError(f"{item.get('name') or 'A product'} is not an active product.")
-        target = float(item['needed'])
-        result = api._apply_stock_adjustment(
-            int(item['product_id']),
-            'set',
-            target,
-            None,
-            'System Correction',
-            pin=None,
-            expected_stock=item['current_stock'],
-        )
-        if not result or result.get('error'):
-            raise BackdateError(
-                (result or {}).get('error') or f"Could not top up {item.get('name')}.",
-                int((result or {}).get('status') or 400),
+
+    def _compensate():
+        for done in reversed(adjustments):
+            api._apply_stock_adjustment(
+                int(done['product_id']),
+                'set',
+                done['from_stock'],
+                None,
+                'System Correction',
+                pin=None,
+                expected_stock=done['to_stock'],
             )
-        adjustments.append({
-            'product_id': item['product_id'],
-            'name': item['name'],
-            'from_stock': item['current_stock'],
-            'to_stock': target,
-            'shortfall': item['shortfall'],
-        })
-    approved = approve_request(db, actor, request_id, data)
+
+    try:
+        for item in shortfalls:
+            target = float(item['needed'])
+            result = api._apply_stock_adjustment(
+                int(item['product_id']),
+                'set',
+                target,
+                None,
+                'System Correction',
+                pin=None,
+                expected_stock=item['current_stock'],
+            )
+            if not result or result.get('error'):
+                raise BackdateError(
+                    (result or {}).get('error') or f"Could not top up {item.get('name')}.",
+                    int((result or {}).get('status') or 400),
+                )
+            adjustments.append({
+                'product_id': item['product_id'],
+                'name': item['name'],
+                'from_stock': item['current_stock'],
+                'to_stock': target,
+                'shortfall': item['shortfall'],
+            })
+        approved = approve_request(db, actor, request_id, data)
+    except Exception:
+        if adjustments:
+            _compensate()
+        raise
     approved['stock_adjustments'] = adjustments
     approved['adjusted_and_approved'] = True
     return approved

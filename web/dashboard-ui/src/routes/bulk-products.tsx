@@ -126,7 +126,7 @@ function BulkProductsPage() {
 
   return (
     <AppShell title="Bulk prices">
-      <PageHeader title="Bulk Price & Product Editor" subtitle="Change buying price, selling price, reorder level, and archive status. Stock quantity is not edited here." />
+      <PageHeader title="Bulk Price & Product Editor" description="Change buying price, selling price, reorder level, and archive status. Stock quantity is not edited here." />
       <div className="mb-4 flex flex-wrap gap-2">
         <select className="h-10 rounded-lg border border-border bg-card px-3 text-sm" value={filter} onChange={(e) => setFilter(e.target.value)}>
           {FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
