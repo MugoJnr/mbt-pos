@@ -72,7 +72,7 @@ jobs:
       - name: Unit tests for the updater and release scripts
         run: |
           python -m pip install pytest
-          python -m pytest -q tests/test_public_release_feed.py tests/test_release_signing_pipeline.py tests/test_authz_hardening_mbt009_update_signature.py
+          python -m pytest -q tests/test_public_release_feed.py tests/test_release_signing_pipeline.py tests/test_authz_hardening_mbt009_update_signature.py tests/test_updater_unattended.py tests/test_release_integrity.py tests/test_ops_pack_3_1_121.py
 
       - name: Download cloudflared
         shell: pwsh

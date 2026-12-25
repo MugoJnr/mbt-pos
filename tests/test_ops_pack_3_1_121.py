@@ -27,6 +27,54 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertTrue(cmd[2].startswith('/D='))
         self.assertIn('Programs', cmd[2])
 
+    def _windows_env(self):
+        return {
+            'LOCALAPPDATA': r'C:\Users\shop\AppData\Local',
+            'ProgramFiles': r'C:\Program Files',
+            'ProgramFiles(x86)': r'C:\Program Files (x86)',
+        }
+
+    def test_non_frozen_python_requires_elevation_on_windows_and_linux(self):
+        from backend.windows_install import install_requires_elevation
+        self.assertTrue(install_requires_elevation())
+        with patch('backend.windows_install.sys.platform', 'win32'), \
+             patch('backend.windows_install.os.name', 'nt'), \
+             patch.object(sys, 'frozen', False, create=True), \
+             patch('backend.windows_install.sys.frozen', False, create=True), \
+             patch.dict(os.environ, self._windows_env()):
+            self.assertTrue(install_requires_elevation())
+
+    def test_per_user_localappdata_install_does_not_require_elevation(self):
+        from backend.windows_install import install_requires_elevation
+        per_user = r'C:\Users\shop\AppData\Local\Programs\MugoByte\MBT POS\MBT_POS.exe'
+        with patch('backend.windows_install.sys.platform', 'win32'), \
+             patch('backend.windows_install.os.name', 'nt'), \
+             patch.dict(os.environ, self._windows_env()), \
+             patch('backend.windows_install.install_dir_writable', return_value=True):
+            self.assertFalse(install_requires_elevation(per_user))
+            with patch.object(sys, 'frozen', True, create=True), \
+                 patch.object(sys, 'executable', per_user), \
+                 patch('backend.windows_install.sys.frozen', True, create=True), \
+                 patch('backend.windows_install.sys.executable', per_user):
+                self.assertFalse(install_requires_elevation())
+
+    def test_program_files_install_requires_elevation(self):
+        from backend.windows_install import install_requires_elevation
+        machine = r'C:\Program Files\MugoByte\MBT POS\MBT_POS.exe'
+        machine86 = r'C:\Program Files (x86)\MugoByte\MBT POS\MBT_POS.exe'
+        other = r'C:\MBT POS\MBT_POS.exe'
+        with patch('backend.windows_install.sys.platform', 'win32'), \
+             patch('backend.windows_install.os.name', 'nt'), \
+             patch.dict(os.environ, self._windows_env()):
+            self.assertTrue(install_requires_elevation(machine))
+            self.assertTrue(install_requires_elevation(machine86))
+            self.assertTrue(install_requires_elevation(other))
+            with patch.object(sys, 'frozen', True, create=True), \
+                 patch.object(sys, 'executable', machine), \
+                 patch('backend.windows_install.sys.frozen', True, create=True), \
+                 patch('backend.windows_install.sys.executable', machine):
+                self.assertTrue(install_requires_elevation())
+
     def test_installer_is_per_user_and_keeps_data_paths(self):
         nsi = open(os.path.join(ROOT, 'installer.nsi'), encoding='utf-8').read()
         self.assertIn('RequestExecutionLevel user', nsi)

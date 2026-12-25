@@ -124,6 +124,40 @@ def test_manual_update_of_unsigned_release_falls_back_to_uac(tmp_path):
     assert (tmp_path / 'mbt_run_install.ps1').exists()
 
 
+def test_non_frozen_windows_python_keeps_helper_and_uac_paths(tmp_path, release_key):
+    """Windows CI runs pytest under python.exe, not a frozen shop install."""
+    from backend.windows_install import install_requires_elevation
+
+    with patch('backend.windows_install.sys.platform', 'win32'), \
+            patch('backend.windows_install.os.name', 'nt'), \
+            patch.dict(os.environ, {
+                'LOCALAPPDATA': r'C:\Users\shop\AppData\Local',
+                'ProgramFiles': r'C:\Program Files',
+            }):
+        assert install_requires_elevation() is True
+        sig = _sign(release_key, '3.1.0', DIGEST)
+        uc, path = _checker(tmp_path, signature=sig)
+        with patch('backend.update_signing.PINNED_PUBLIC_KEYS_PEM', (_pem(release_key),)):
+            ok, err, jobs = _install(uc, path, tmp_path, unattended=True)
+        assert len(jobs) == 1, err
+        uc, path = _checker(tmp_path)
+        ok, err, jobs = _install(uc, path, tmp_path, unattended=False)
+        assert jobs == []
+        assert 'signature' not in (err or '').lower()
+        assert (tmp_path / 'mbt_run_install.ps1').exists()
+
+
+def test_manual_unsigned_update_on_per_user_install_is_blocked(tmp_path):
+    """Per-user silent installs never run an unsigned installer."""
+    uc, path = _checker(tmp_path)
+    with patch('backend.windows_install.install_requires_elevation', return_value=False):
+        ok, err, jobs = _install(uc, path, tmp_path, unattended=False)
+    assert not ok
+    assert jobs == []
+    assert 'signed' in (err or '').lower()
+    assert not (tmp_path / 'mbt_run_install.ps1').exists()
+
+
 def test_job_file_carries_signature(tmp_path):
     from backend import updater
     inst = tmp_path / 'updates' / 'MBT_POS_Setup_v3.1.0.exe'
