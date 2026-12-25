@@ -313,6 +313,11 @@ class InventoryTab(QWidget):
                 restock_btn.setToolTip('Lists of products to buy. This does not change stock or the open sale.')
                 restock_btn.clicked.connect(self._open_restock)
                 tools.addWidget(restock_btn)
+            if self._role() in ('admin', 'superadmin'):
+                bulk_btn = SecondaryBtn('Bulk Prices', 40)
+                bulk_btn.setToolTip('Edit buying price, selling price, reorder level, and archive status')
+                bulk_btn.clicked.connect(self._open_bulk_editor)
+                tools.addWidget(bulk_btn)
             issues_btn = SecondaryBtn('Issues', 40)
             issues_btn.setToolTip('Business issues for stock and products. A sale is not blocked.')
             issues_btn.clicked.connect(self._open_issues)
@@ -1561,7 +1566,14 @@ class InventoryTab(QWidget):
             dlg = _ProdDlg(self, role=self._role(), user=self.user, config_getter=self.config_getter)
             if dlg.exec_() != QDialog.Accepted:
                 return
-            res = self.api.create_product(dlg.data())
+            payload = dlg.data()
+            from backend.price_guard import price_warnings
+            warns = price_warnings(payload.get('price'), payload.get('cost_price'))
+            if warns:
+                text = '\n'.join(item['message'] for item in warns)
+                if QMessageBox.question(self, 'Check the price', text + '\n\nSave anyway?') != QMessageBox.Yes:
+                    return
+            res = self.api.create_product(payload)
             if res and res.get('success'):
                 if res.get('pending_approval'):
                     QMessageBox.information(
@@ -1583,6 +1595,11 @@ class InventoryTab(QWidget):
             QMessageBox.critical(
                 self, 'Error',
                 f'Could not add product:\n\n{e}')
+
+    def _open_bulk_editor(self):
+        from desktop.dialogs.bulk_products_dialog import BulkProductsDialog
+        BulkProductsDialog(self.api, self.user, self).exec_()
+        self.refresh()
 
     def _open_issues(self):
         from desktop.utils.api_client import _db
@@ -1972,7 +1989,14 @@ class InventoryTab(QWidget):
             dlg = _ProdDlg(self, p, role=self._role(), user=self.user, edit_level=level)
             if dlg.exec_() != QDialog.Accepted:
                 return
-            res = self.api.update_product(pid, dlg.data(), pin_verified=False)
+            payload = dlg.data()
+            from backend.price_guard import price_warnings
+            warns = price_warnings(payload.get('price', p.get('price')), payload.get('cost_price', p.get('cost_price')))
+            if warns:
+                text = '\n'.join(item['message'] for item in warns)
+                if QMessageBox.question(self, 'Check the price', text + '\n\nSave anyway?') != QMessageBox.Yes:
+                    return
+            res = self.api.update_product(pid, payload, pin_verified=False)
             if res and res.get('success'):
                 if res.get('pending_approval'):
                     QMessageBox.information(

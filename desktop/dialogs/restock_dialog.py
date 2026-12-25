@@ -173,6 +173,7 @@ class RestockDialog(QDialog):
             ("Change qty", self._change_qty),
             ("Remove", self._remove),
             ("Low stock", self._low_stock),
+            ("Export restock CSV", self._export_smart_list),
         )))
         actions_lay.addLayout(self._action_row("Buying", (
             ("Record purchase", self._purchase),
@@ -653,6 +654,21 @@ class RestockDialog(QDialog):
 
         ok.clicked.connect(save)
         dialog.exec_()
+
+    def _export_smart_list(self):
+        from backend.smart_restock import build_list, export_csv
+        from desktop.utils.api_client import _db
+        from PyQt5.QtWidgets import QFileDialog
+        db = _db()
+        try:
+            payload = build_list(db, self.actor)
+        finally:
+            db.close()
+        path, _ = QFileDialog.getSaveFileName(self, 'Export restock list', 'mbt-restock-list.csv', 'CSV (*.csv)')
+        if not path:
+            return
+        with open(path, 'w', encoding='utf-8', newline='') as handle:
+            handle.write(export_csv(payload))
 
     def _low_stock(self):
         if not self.current:

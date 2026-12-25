@@ -1204,6 +1204,7 @@ class UpdateChecker:
         # Last install failure: category, line (plain words), detail, soft, redownload.
         self.last_install_failure = {}
         self._checking = False
+        self._check_lock = threading.Lock()
 
         # Callbacks — set by caller (MainWindow)
         self.on_update_available = None   # (version, notes, url)
@@ -1286,13 +1287,32 @@ class UpdateChecker:
             target=self._run, daemon=True, name='UpdateChecker')
         self._thread.start()
 
+    def download_in_progress(self) -> bool:
+        thread = getattr(self, '_dl_thread', None)
+        return bool(thread and thread.is_alive())
+
+    def is_busy(self) -> bool:
+        return bool(self._checking) or self.download_in_progress()
+
     def check_now(self):
         """Manual / on-demand check (e.g. from Settings)."""
         if updates_suppressed_for_isolated_test():
             logger.info('Isolated test instance — manual update check skipped')
             return
+        with self._check_lock:
+            if self._checking or self.download_in_progress():
+                logger.info('Update check already in progress — skipped duplicate check_now')
+                return
+            self._checking = True
+
+        def _run_now():
+            try:
+                self._check()
+            finally:
+                self._checking = False
+
         threading.Thread(
-            target=self._check, daemon=True, name='UpdateCheckerNow'
+            target=_run_now, daemon=True, name='UpdateCheckerNow'
         ).start()
 
     def stop(self):
@@ -1338,7 +1358,8 @@ class UpdateChecker:
             self._installer_path, self._pending_checksum)
         if not ok_hash:
             return False, detail
-        if not is_update_helper_registered():
+        from backend.windows_install import install_requires_elevation
+        if install_requires_elevation() and not is_update_helper_registered():
             return False, 'helper_not_registered'
         ok_sig, sig_detail = self.release_signature_status()
         if not ok_sig:
@@ -2224,24 +2245,30 @@ class UpdateChecker:
                 'Update file failed signature verification.\n\n'
                 'The installer will not run. MBT POS will re-download it.'))
 
-        use_helper = is_update_helper_registered()
-        if use_helper and not ok_sig:
-            if unattended:
+        from backend.windows_install import (
+            install_requires_elevation,
+            per_user_install_dir,
+            preferred_relaunch_exe,
+            silent_install_command,
+        )
+        needs_elevation = install_requires_elevation()
+        use_helper = needs_elevation and is_update_helper_registered()
+        per_user_silent = not needs_elevation
+        if unattended and needs_elevation and not use_helper:
+            return self._install_failed('helper_missing', (
+                'Automatic install blocked: this PC still needs the one-time '
+                'Program Files migration helper.\n\n'
+                'Click Update once. After this release is installed per-user, '
+                'later updates run without a Windows permission prompt.'))
+        if not ok_sig:
+            if unattended or per_user_silent:
                 return self._install_failed('not_signed', (
                     'Automatic install blocked: this release is not signed '
                     f'with the MBT POS release key ({sig_detail}).\n\n'
-                    'Click Update and approve the Windows permission prompt '
-                    'to install it.'))
-            # Manual Update: the elevated helper only runs signed releases,
-            # so fall back to the Windows UAC prompt the user approves.
+                    'The installer will not run until the release signature matches.'))
+            # Manual Update on a leftover Program Files install: the elevated
+            # helper only runs signed releases, so fall back to UAC.
             use_helper = False
-        if unattended and not use_helper:
-            return self._install_failed('helper_missing', (
-                'Automatic install blocked: elevated update helper is not '
-                'installed on this PC.\n\n'
-                'Click Update once and approve the Windows permission prompt. '
-                'That one-time approval stages the helper so future updates '
-                'can install silently. See docs/UNATTENDED_UPDATES.md.'))
 
         logger.info(
             f"Installing update: {installer_path} "
@@ -2259,7 +2286,39 @@ class UpdateChecker:
             install_ver = version or 'unknown'
             update_log = UPDATE_LOG
 
-            if use_helper:
+            if per_user_silent:
+                target_dir = per_user_install_dir()
+                cmd = silent_install_command(installer_path, target_dir)
+                quoted = ' '.join(f'"{part}"' if i == 0 else part for i, part in enumerate(cmd))
+                relaunch = preferred_relaunch_exe(restart_exe)
+                relaunch_dir = os.path.dirname(relaunch) if relaunch else inst_dir
+                lines = [
+                    '@echo off',
+                    f':: MBT POS per-user silent update — PID {pid}',
+                    f'echo [%date% %time%] Per-user install start v{install_ver} >> "{update_log}"',
+                    ':waitloop',
+                    f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
+                    'if not errorlevel 1 ( timeout /t 1 /nobreak >nul & goto waitloop )',
+                    'taskkill /F /IM MBT_POS.exe >nul 2>&1',
+                    'timeout /t 2 /nobreak >nul',
+                    ':waitall',
+                    'tasklist /FI "IMAGENAME eq MBT_POS.exe" 2>nul | find "MBT_POS.exe" >nul',
+                    'if not errorlevel 1 ( timeout /t 1 /nobreak >nul & goto waitall )',
+                    f'{quoted} >> "{update_log}" 2>&1',
+                    'set INSTALL_ERR=%ERRORLEVEL%',
+                    'if %INSTALL_ERR% neq 0 (',
+                    f'  echo [%date% %time%] Install FAILED v{install_ver} err=%INSTALL_ERR% >> "{update_log}"',
+                    '  goto end',
+                    ')',
+                    f'echo [%date% %time%] Install OK v{install_ver} >> "{update_log}"',
+                    f'del /f /q "{installer_path}" 2>nul',
+                    'timeout /t 3 /nobreak >nul',
+                    'for /d %%D in ("%TEMP%\\_MEI*") do rd /s /q "%%D" 2>nul',
+                ]
+                if relaunch:
+                    lines.append(f'start "" /D "{relaunch_dir}" "{relaunch}"')
+                lines += [':end', 'del "%~f0"']
+            elif use_helper:
                 # Job file + schtasks — no UAC
                 try:
                     if not checksum:
@@ -2316,8 +2375,10 @@ class UpdateChecker:
                     'timeout /t 3 /nobreak >nul',
                     'for /d %%D in ("%TEMP%\\_MEI*") do rd /s /q "%%D" 2>nul',
                 ]
-                if restart_exe:
-                    lines.append(f'start "" /D "{inst_dir}" "{restart_exe}"')
+                relaunch = preferred_relaunch_exe(restart_exe)
+                relaunch_dir = os.path.dirname(relaunch) if relaunch else inst_dir
+                if relaunch:
+                    lines.append(f'start "" /D "{relaunch_dir}" "{relaunch}"')
                 lines += [':end', 'del "%~f0"']
             else:
                 # Legacy fallback: one-time UAC via RunAs + optionally stage helper
@@ -2401,8 +2462,10 @@ class UpdateChecker:
                     'timeout /t 5 /nobreak >nul',
                     'for /d %%D in ("%TEMP%\\_MEI*") do rd /s /q "%%D" 2>nul',
                 ]
-                if restart_exe:
-                    lines.append(f'start "" /D "{inst_dir}" "{restart_exe}"')
+                relaunch = preferred_relaunch_exe(restart_exe)
+                relaunch_dir = os.path.dirname(relaunch) if relaunch else inst_dir
+                if relaunch:
+                    lines.append(f'start "" /D "{relaunch_dir}" "{relaunch}"')
                 lines += [':end', 'del "%~f0"']
 
             with open(launcher_script, 'w') as f:

@@ -2,6 +2,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarClock } from "lucide-react";
+import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST, PUT } from "@/lib/api";
@@ -49,6 +50,7 @@ type RequestRow = {
   summary?: Record<string, number>;
   sales?: Sale[];
   warnings?: string[];
+  stock_shortfalls?: { product_id: number; name: string; current_stock: number; needed: number; shortfall: number }[];
   events?: { action: string; actor_name?: string; note?: string; created_at?: string }[];
   disapproval?: {
     headline?: string;
@@ -382,6 +384,14 @@ function BackdatingPage() {
               </div>
             ) : null}
             {(detail?.warnings || []).map((warning) => <div key={warning} className="text-sm text-err">{warning}</div>)}
+            {(detail?.stock_shortfalls || []).length ? (
+              <div className="rounded-lg border border-err/40 bg-err/5 p-3 text-sm">
+                <div className="font-semibold text-err">Stock shortfall</div>
+                {(detail.stock_shortfalls || []).map((item: { product_id: number; name: string; current_stock: number; needed: number; shortfall: number }) => (
+                  <div key={item.product_id}>{item.name}: in stock {item.current_stock}, needed {item.needed}, short {item.shortfall}</div>
+                ))}
+              </div>
+            ) : null}
             </div>
             ) : detail && (detail.status === "draft" || detail.status === "returned") ? (
               <Button onClick={() => setCorrecting(true)}>Correct this request</Button>
@@ -395,6 +405,20 @@ function BackdatingPage() {
               {canReview && detail?.status === "submitted" && !ownRequest ? (
                 <>
                   <Button variant="success" onClick={() => act("approve")}>Approve and post</Button>
+                  {["admin", "superadmin"].includes(String(user?.role || "").toLowerCase()) && (detail?.stock_shortfalls || []).length ? (
+                    <Button variant="secondary" onClick={async () => {
+                      const pin = role === "superadmin" ? "" : window.prompt("Super Admin PIN") || "";
+                      const pinUser = role === "superadmin" ? "" : window.prompt("Super Admin username") || "";
+                      const res = await POST<{ error?: string; status?: string }>(`/backdate-requests/${detail.id}/adjust-and-approve`, {
+                        version: detail.version, pin, pin_username: pinUser,
+                      });
+                      if (res?.error) toast.error(res.error);
+                      else {
+                        toast.success("Stock was topped up and the sale was posted.");
+                        if (selected) void loadDetail({ id: selected } as RequestRow);
+                      }
+                    }}>Adjust Stock & Approve</Button>
+                  ) : null}
                   <Button onClick={() => act("return")}>Return for correction</Button>
                   <Button variant="danger" onClick={() => act("reject")}>Reject</Button>
                 </>

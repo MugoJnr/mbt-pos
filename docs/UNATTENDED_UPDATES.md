@@ -3,47 +3,33 @@
 ## Behavior
 
 1. POS downloads `MBT_POS_Setup.exe` in the background (resumable + retries).
-2. SHA-256 is resolved from cloud metadata, release notes (`[checksum_sha256: …]`), or a `.sha256` sidecar asset.
-3. When the POS is idle (empty cart, no modal/popup, no critical/backup busy) for ~60 seconds, it installs silently and restarts **only if install succeeds**.
-4. Shop database and config stay in `%LOCALAPPDATA%\MugoByte\MBT POS` (NSIS upgrade also snapshots them under `backups\pre_upgrade`).
+2. SHA-256 and the RSA-3072 PKCS1v15 release signature are checked against `deploy/update_pubkey.pem` before anything runs.
+3. When the POS is idle (empty cart, no modal/popup, no critical/backup busy), it installs silently and restarts **only if install succeeds**.
+4. Shop database and config stay in `%LOCALAPPDATA%\MugoByte\MBT POS`. Program files for new installs live in `%LOCALAPPDATA%\Programs\MugoByte\MBT POS`.
 
-## Elevation without surprise UAC
+## Per-user install, no UAC
 
-Fresh installs register scheduled task **`MBT_POS_UpdateHelper`** (SYSTEM / Highest, on-demand — not an always-running service).
+From 3.1.121 the Windows installer uses `RequestExecutionLevel user`. Fresh installs and later silent updates write only to the cashier profile, so Windows does not show a UAC prompt.
 
-- Unprivileged POS writes a constrained job file (`update_job.json`) with installer path + SHA-256.
-- Helper runs only `MBT_POS_Setup*.exe /S` after path allowlist + checksum checks.
-- No arbitrary command execution is accepted from the job file.
+Existing Program Files shops:
 
-## Legacy PCs / staged fallback
+- The 3.1.120 updater still launches the new setup through the already-registered `MBT_POS_UpdateHelper` task (SYSTEM, no UAC).
+- That elevated run writes the per-user copy, refreshes the leftover Program Files tree so the old launcher can restart, and retargets shortcuts.
+- 3.1.121 started from Program Files immediately hands off to the per-user `MBT_POS.exe`.
+- After that, updates run as the cashier with `/S` and do not need the helper.
 
-PCs installed before the helper task:
+Shop data, license, settings, and backups are not moved. `%LOCALAPPDATA%\MugoByte\MBT POS` stays the data root.
 
-- **Unattended install is blocked** until the helper exists (avoids surprise UAC).
-- Manual **Update** button still works via one-time UAC (`RunAs`).
-- After that elevated install succeeds, the helper task is registered for future silent updates.
+## Dashboard Update Now
 
-## Loop / concurrency guards
+`POST /api/updates/install` is admin/superadmin only. It records who asked, from/to versions, and status. The till downloads, verifies, waits if a cart or sale is open, then installs and reopens. The dashboard polls `/api/updates/status` for downloading, verifying, waiting for the sale, installing, restarting, or failed.
 
-- Named mutex `Global\MBT_POS_UpdateEngine` — one updater engine per PC.
-- Install state file tracks in-progress / fail counts; auto-install cools down after repeated failures.
-- Concurrent `install_and_restart` calls are rejected.
+## Legacy helper
+
+The SYSTEM helper remains only for leftover Program Files installs that have not yet migrated. It still refuses unsigned or downgrade jobs.
 
 ## Publishing a release
 
 Installers are served from the public repository `MugoJnr/mbt-pos-releases` (no source code). The till tries that feed first and falls back to `MugoJnr/mbt-pos` while the source repository is still public.
 
-`python scripts/publish_release_3.py --publish` creates the source release (so tills on the previous updater can install it) and, when `RELEASES_REPO_TOKEN` is set, copies the installer and checksum to the public repository. The same copy runs in GitHub Actions (`.github/workflows/mirror-public-release.yml`) using the repository secret `RELEASES_REPO_TOKEN`: a fine-grained PAT with Contents read/write on `MugoJnr/mbt-pos-releases` only. Do not commit that token.
-
-The workflow file has to be on the default branch (`main`) or GitHub will not start it when a release is published.
-
-Always publish checksum with the installer:
-
-```
-[checksum_sha256: <64-hex>]
-[min_version: 1.0.0]
-```
-
-And/or upload `MBT_POS_Setup.exe.sha256` next to the setup EXE.
-
-Portal `app_updates.download_url` is the public versioned URL (`.../mbt-pos-releases/releases/download/vX.Y.Z/MBT_POS_Setup.exe`), not the source repository.
+Always publish checksum and signature with the installer.

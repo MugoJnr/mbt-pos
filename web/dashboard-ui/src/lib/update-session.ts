@@ -7,6 +7,8 @@ export type UpdateSessionState =
   | "verifying"
   | "complete"
   | "installing"
+  | "waiting_idle"
+  | "restarting"
   | "failed";
 
 export type UpdateSessionView = {
@@ -54,6 +56,20 @@ export function updateSessionCopy(
       state, title: `${ver} is ready`,
       detail: "Install it on the till. The till will close and reopen. Your sales stay.",
       percent: 100, bar: "percent", visible: true,
+    };
+  }
+  if (state === "waiting_idle") {
+    return {
+      state, title: `${ver} is ready`,
+      detail: (detail || "Waiting for the open sale to finish.").replace(/\s+/g, " ").slice(0, 120),
+      percent: null, bar: "busy", visible: true,
+    };
+  }
+  if (state === "restarting") {
+    return {
+      state, title: `Restarting ${ver}`,
+      detail: "The till will reopen on this desktop.",
+      percent: null, bar: "busy", visible: true,
     };
   }
   if (state === "installing") {

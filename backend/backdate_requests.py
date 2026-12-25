@@ -455,6 +455,12 @@ def get_request(db, actor: dict, request_id: int) -> dict:
     for event in record['events']:
         event.pop('snapshot', None)
     record['disapproval'] = _disapproval_banner(record['events'], record['status'])
+    try:
+        from backend.backdate_stock import attach_shortfalls
+        attach_shortfalls(db, record)
+    except Exception:
+        record['stock_shortfalls'] = []
+        record['blocked_by_stock'] = False
     return record
 
 

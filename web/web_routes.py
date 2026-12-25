@@ -5979,7 +5979,7 @@ def dashboard_version():
 
 @web.route('/api/updates/status', methods=['GET'])
 def updates_status():
-    """Tell the dashboard whether a newer till release exists. Does not install it."""
+    """Tell the dashboard whether a newer till release exists, and the till install state."""
     from backend.app import token_required
 
     @token_required
@@ -6011,8 +6011,31 @@ def updates_status():
             'version': progress.get('version') or '',
             'message': progress.get('message') or '',
         }
+        from backend.remote_update import actor_may_install, public_status
+        remote = public_status(progress)
+        body['remote_update'] = remote
+        body['can_install'] = bool(
+            actor_may_install(g.current_user) and classified_available(body)
+        )
+        if body.get('state') == 'available':
+            body['action'] = (
+                'An admin can install this update from the dashboard. '
+                'The till waits until the cart is empty, then closes and reopens. '
+                'The licence is not changed.'
+            )
+        if remote.get('state') not in ('idle', '', None):
+            body['till_download'] = {
+                'state': remote.get('state') or body['till_download']['state'],
+                'percent': remote.get('percent') if remote.get('percent') is not None else body['till_download']['percent'],
+                'version': remote.get('to_version') or body['till_download']['version'],
+                'message': remote.get('message') or body['till_download']['message'],
+            }
         return jsonify(body)
     return _inner()
+
+
+def classified_available(body: dict) -> bool:
+    return (body or {}).get('state') == 'available'
 
 
 def _void_json(result: dict):
@@ -8397,3 +8420,10 @@ try:
 except Exception:
     import logging
     logging.getLogger('web').exception('Restock list routes were not registered')
+
+try:
+    from backend.ops_routes import register_ops_routes
+    register_ops_routes(web)
+except Exception:
+    import logging
+    logging.getLogger('web').exception('Shop operations routes were not registered')

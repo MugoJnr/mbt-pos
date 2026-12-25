@@ -11,6 +11,56 @@ export const Route = createFileRoute("/restock")({
   component: RestockPage,
 });
 
+function SmartRestockPanel() {
+  const [items, setItems] = useState<{ name: string; sku?: string; stock: number; reorder_level: number; suggested_qty: number; buying_price?: number; estimated_cost?: number }[]>([]);
+  const [total, setTotal] = useState<number | null>(null);
+  useEffect(() => {
+    GET<{ items?: typeof items; estimated_cost?: number | null }>("/restock/smart-list").then((data) => {
+      setItems(data?.items || []);
+      setTotal(data?.estimated_cost ?? null);
+    });
+  }, []);
+  async function download(format: "csv" | "html") {
+    const token = localStorage.getItem("mbt_token") || "";
+    const res = await fetch(`/api/restock/smart-list/export?format=${format}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (format === "html") {
+      const html = await res.text();
+      const win = window.open("", "_blank");
+      if (win) { win.document.write(html); win.document.close(); win.print(); }
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "mbt-restock-list.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+  if (!items.length) return null;
+  return (
+    <Card className="mb-4 p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="font-semibold">Low-stock restock list · {items.length} item(s){total != null ? ` · est. ${total}` : ""}</div>
+        <div className="flex gap-2">
+          <Button variant="secondary" onClick={() => void download("csv")}>Export CSV</Button>
+          <Button variant="secondary" onClick={() => void download("html")}>Print supplier order</Button>
+        </div>
+      </div>
+      <div className="overflow-x-auto text-sm">
+        <table className="min-w-full">
+          <thead><tr className="text-left text-text2"><th className="p-1">Product</th><th>Stock</th><th>Reorder</th><th>Suggested</th><th>Buy</th><th>Est. cost</th></tr></thead>
+          <tbody>
+            {items.map((item) => (
+              <tr key={item.name + (item.sku || "")}><td className="p-1">{item.name}</td><td>{item.stock}</td><td>{item.reorder_level}</td><td>{item.suggested_qty}</td><td>{item.buying_price ?? "—"}</td><td>{item.estimated_cost ?? "—"}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
 type RestockLine = {
   id: number;
   line_id?: number;
@@ -307,6 +357,7 @@ function RestockPage() {
         description="Create and manage lists of products the shop needs to purchase. A list does not change stock. This shop's till and this dashboard read the same saved lists."
         actions={null}
       />
+      <SmartRestockPanel />
       <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
         <Card className="p-3 space-y-3">
           {canCreate ? <Button variant="primary" className="w-full" onClick={createList}>New Restock List</Button> : null}

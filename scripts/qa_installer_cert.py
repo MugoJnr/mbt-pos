@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = ROOT / "dist" / "MBT_POS_Setup.exe"
-EXPECTED_VERSION = "3.1.120"
+EXPECTED_VERSION = "3.1.121"
 OUT = Path(r"C:\Users\mugoj\OneDrive\Desktop\QA_INSTALLER_CERT")
 if not OUT.parent.exists():
     OUT = Path(os.environ.get("USERPROFILE", "")) / "Desktop" / "QA_INSTALLER_CERT"
@@ -115,6 +115,9 @@ def run_elevated(cmd: list[str], timeout: int = 600) -> int:
 
 
 def install_dir() -> Path:
+    local = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "MugoByte" / "MBT POS"
+    if (local / "MBT_POS.exe").is_file():
+        return local
     return Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "MugoByte" / "MBT POS"
 
 
@@ -160,6 +163,7 @@ def verify_install_layout(snap: dict) -> None:
     # Registry (NSIS may write WOW6432Node unless SetRegView 64)
     ps = r"""
 $cands = @(
+  'HKCU:\Software\MugoByte\MBT POS',
   'HKLM:\Software\MugoByte\MBT POS',
   'HKLM:\Software\WOW6432Node\MugoByte\MBT POS'
 )

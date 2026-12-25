@@ -24,6 +24,8 @@ class ReleaseIntegrityTests(unittest.TestCase):
         updater = (ROOT / "backend" / "updater.py").read_text(
             encoding="utf-8")
         self.assertIn('SetOutPath "$INSTDIR\\deploy"', installer)
+        self.assertIn('RequestExecutionLevel user', installer)
+        self.assertIn('$LOCALAPPDATA\\Programs\\MugoByte\\MBT POS', installer)
         self.assertIn(
             '-File "$INSTDIR\\deploy\\register_update_helper.ps1"',
             installer,
@@ -43,6 +45,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
     def test_installer_repairs_machine_wide_license_before_first_launch(self):
         installer = (ROOT / "installer.nsi").read_text(encoding="utf-8")
         self.assertNotIn('MUI_FINISHPAGE_RUN "', installer)
+        self.assertIn('$ShopProfile\\Desktop\\MBT POS.lnk', installer)
         self.assertIn('SetShellVarContext all', installer)
         self.assertNotIn('$COMMONAPPDATA', installer)
         self.assertIn('ReadEnvStr $LicenseMachineDir "PROGRAMDATA"', installer)

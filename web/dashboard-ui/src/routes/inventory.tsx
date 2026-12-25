@@ -560,6 +560,13 @@ function Inventory() {
         if (cost === 0) body.explicit_zero = true;
       }
     }
+    const costForWarn = seeCost && !priceOnly ? Number(editForm.cost_price || 0) : Number((products.find((p) => p.id === editId) as { cost_price?: number } | undefined)?.cost_price || 0);
+    if (price <= 0 || (Number.isFinite(costForWarn) && price < costForWarn)) {
+      const warn = price <= 0
+        ? "Selling price is zero. The till will sell this item for nothing."
+        : "Selling price is below the buying price. This item loses money.";
+      if (!window.confirm(`${warn}\n\nSave anyway?`)) return;
+    }
     setEditBusy(true);
     try {
       const res = await PUT<{ success?: boolean; error?: string; pending_approval?: boolean; message?: string }>(`/products/${editId}`, body);
