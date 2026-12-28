@@ -88,6 +88,11 @@ function FinancePage() {
     queryFn: () => GET<any>("/finance/cost-corrections/redate"),
     enabled: canBooks,
   });
+  const dupCogsQ = useQuery({
+    queryKey: ["duplicate-cogs-repair"],
+    queryFn: () => GET<any>("/finance/duplicate-cogs/repair"),
+    enabled: canBooks,
+  });
   const [booksBusy, setBooksBusy] = useState("");
 
   const summary = summaryQ.data?.summary || {};
@@ -309,7 +314,8 @@ function FinancePage() {
       ) : null}
       {summaryQ.data?.error ? <div className="mb-3 text-sm text-err">{summaryQ.data.error}</div> : null}
       {canBooks && (Number(saleJournalQ.data?.eligible_sales || 0) + Number(saleJournalQ.data?.voided_to_reverse || 0) > 0
-        || Number(redateQ.data?.eligible_journals || 0) > 0) ? (
+        || Number(redateQ.data?.eligible_journals || 0) > 0
+        || Number(dupCogsQ.data?.eligible_sales || 0) > 0) ? (
         <Card className="mb-4 border-amber-300 bg-amber-50 p-4 text-amber-950" data-testid="finance-books-repair">
           <div className="font-semibold">Books repairs</div>
           {Number(saleJournalQ.data?.eligible_sales || 0) > 0 ? (
@@ -324,6 +330,13 @@ function FinancePage() {
               {redateQ.data.eligible_journals} cost correction{redateQ.data.eligible_journals === 1 ? "" : "s"}
               {Number(redateQ.data.amount || 0) > 0 ? ` (${KES(Number(redateQ.data.amount || 0), currency)})` : ""} {redateQ.data.eligible_journals === 1 ? "sits" : "sit"} on the wrong day.
               Each one is reversed on its original day and posted again on the sale day.
+            </p>
+          ) : null}
+          {Number(dupCogsQ.data?.eligible_sales || 0) > 0 ? (
+            <p className="mt-1 text-sm">
+              {dupCogsQ.data.eligible_sales} sale{dupCogsQ.data.eligible_sales === 1 ? "" : "s"}
+              {Number(dupCogsQ.data.amount || 0) > 0 ? ` (${KES(Number(dupCogsQ.data.amount || 0), currency)})` : ""} {dupCogsQ.data.eligible_sales === 1 ? "has" : "have"} cost of goods counted twice.
+              Only the extra cost is reversed, on each sale's own business day. Later cost corrections stay.
             </p>
           ) : null}
           <div className="mt-3 flex flex-wrap gap-2">
@@ -376,6 +389,32 @@ function FinancePage() {
                 }}
               >
                 {booksBusy === "dates" ? "Moving cost corrections…" : "Move cost corrections to the sale day"}
+              </Button>
+            ) : null}
+            {dupCogsQ.data?.can_apply && Number(dupCogsQ.data?.eligible_sales || 0) > 0 ? (
+              <Button
+                variant="primary"
+                className="min-h-[44px]"
+                disabled={!!booksBusy}
+                onClick={async () => {
+                  const n = Number(dupCogsQ.data?.eligible_sales || 0);
+                  if (!window.confirm(`Remove duplicate cost of goods for ${n} sale${n === 1 ? "" : "s"}? Sale totals and stock quantities do not change.`)) return;
+                  setBooksBusy("cogs");
+                  const res = await POST<any>("/finance/duplicate-cogs/repair", {});
+                  setBooksBusy("");
+                  if (!res || res.error) {
+                    toast.error(res?.error || "The duplicate cost of goods was not repaired.");
+                    return;
+                  }
+                  toast.success(res.message || "Duplicate cost repaired.");
+                  await qc.invalidateQueries({ queryKey: ["duplicate-cogs-repair"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-tb"] });
+                  await qc.invalidateQueries({ queryKey: ["finance-summary"] });
+                }}
+              >
+                {booksBusy === "cogs" ? "Repairing duplicate cost…" : "Repair duplicate cost of goods"}
               </Button>
             ) : null}
           </div>

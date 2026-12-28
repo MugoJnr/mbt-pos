@@ -2441,9 +2441,10 @@ def create_sale():
         if mpesa_prepared.get('note') and mpesa_prepared['note'] not in notes:
             notes = (notes + ' | ' + mpesa_prepared['note']).strip(' |')
 
-        original_total = data.get('original_total')
-        if original_total is None:
-            original_total = data['total']
+        from desktop.utils.accounting_hooks import stored_original_total
+        original_total = stored_original_total(
+            data.get('original_total'), data['total'], data.get('cash_rounding_adj') or 0,
+        )
         db.execute("""INSERT INTO sales (receipt_number, cashier_id, cashier_name, subtotal, discount,
                   tax, total, original_total, payment_method, amount_paid, change_amount, notes, mpesa_ref,
                   sale_date, created_at, customer_id, electronic_paid, electronic_method,

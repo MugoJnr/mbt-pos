@@ -692,6 +692,14 @@ type RedatePreview = {
   error?: string;
 };
 
+type DuplicateCogsPreview = {
+  eligible_sales?: number;
+  amount?: number;
+  skipped_closed?: number;
+  can_apply?: boolean;
+  error?: string;
+};
+
 function BulkBooksRepair({ onDone }: { onDone: () => void }) {
   const qc = useQueryClient();
   const salesQ = useQuery({
@@ -702,14 +710,21 @@ function BulkBooksRepair({ onDone }: { onDone: () => void }) {
     queryKey: ["cost-correction-redate"],
     queryFn: () => GET<RedatePreview>("/finance/cost-corrections/redate"),
   });
-  const [busy, setBusy] = useState<"sales" | "dates" | "">("");
+  const dupsQ = useQuery({
+    queryKey: ["duplicate-cogs-repair"],
+    queryFn: () => GET<DuplicateCogsPreview>("/finance/duplicate-cogs/repair"),
+  });
+  const [busy, setBusy] = useState<"sales" | "dates" | "cogs" | "">("");
   const [saleMsg, setSaleMsg] = useState("");
   const [dateMsg, setDateMsg] = useState("");
+  const [dupMsg, setDupMsg] = useState("");
   const sales = salesQ.data;
   const dates = datesQ.data;
+  const dups = dupsQ.data;
   const saleN = Number(sales?.eligible_sales || 0) + Number(sales?.voided_to_reverse || 0);
   const dateN = Number(dates?.eligible_journals || 0);
-  if ((salesQ.isLoading && datesQ.isLoading) || (saleN <= 0 && dateN <= 0 && !saleMsg && !dateMsg)) return null;
+  const dupN = Number(dups?.eligible_sales || 0);
+  if ((salesQ.isLoading && datesQ.isLoading && dupsQ.isLoading) || (saleN <= 0 && dateN <= 0 && dupN <= 0 && !saleMsg && !dateMsg && !dupMsg)) return null;
 
   async function applySales() {
     const n = Number(sales?.eligible_sales || 0);
@@ -761,6 +776,30 @@ function BulkBooksRepair({ onDone }: { onDone: () => void }) {
     }
   }
 
+  async function applyDups() {
+    const n = Number(dups?.eligible_sales || 0);
+    const ok = window.confirm(
+      `Remove duplicate cost of goods for ${n} sale${n === 1 ? "" : "s"}?\n\n` +
+        "Only the extra cost is reversed, on each sale's own business day. Later cost corrections stay, because they match the register. Sale totals and stock quantities do not change. Closed months are left alone.",
+    );
+    if (!ok) return;
+    setBusy("cogs");
+    try {
+      const res = await POST<{ success?: boolean; error?: string; message?: string }>("/finance/duplicate-cogs/repair", {});
+      if (!res || res.error || res.success === false) {
+        toast.error(res?.error || "The duplicate cost of goods was not repaired.");
+        return;
+      }
+      setDupMsg(res.message || "Duplicate cost repaired.");
+      toast.success(res.message || "Duplicate cost repaired.");
+      await qc.invalidateQueries({ queryKey: ["duplicate-cogs-repair"] });
+      await qc.invalidateQueries({ queryKey: ["issues"] });
+      onDone();
+    } finally {
+      setBusy("");
+    }
+  }
+
   return (
     <Card className="mb-4 border-amber-300 bg-amber-50 p-4 text-amber-950" data-testid="bulk-books-repair">
       <div className="font-semibold">Books repairs</div>
@@ -782,6 +821,14 @@ function BulkBooksRepair({ onDone }: { onDone: () => void }) {
           {Number(dates?.skipped_closed || 0) > 0 ? ` ${dates?.skipped_closed} in a closed month are left alone.` : ""}
         </p>
       ) : null}
+      {dupN > 0 ? (
+        <p className="mt-1 text-sm">
+          <b className="tabular-nums">{dupN}</b> sale{dupN === 1 ? "" : "s"}
+          {Number(dups?.amount || 0) > 0 ? ` (${KES(Number(dups?.amount || 0))})` : ""} {dupN === 1 ? "has" : "have"} cost of goods counted twice.
+          Only the extra cost is reversed, on the sale day. Later cost corrections stay.
+          {Number(dups?.skipped_closed || 0) > 0 ? ` ${dups?.skipped_closed} in a closed month are left alone.` : ""}
+        </p>
+      ) : null}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {sales?.can_apply && saleN > 0 ? (
           <Button variant="primary" className="min-h-[44px]" disabled={!!busy} onClick={() => void applySales()}>
@@ -793,12 +840,18 @@ function BulkBooksRepair({ onDone }: { onDone: () => void }) {
             {busy === "dates" ? "Moving cost corrections…" : "Move cost corrections to the sale day"}
           </Button>
         ) : null}
+        {dups?.can_apply && dupN > 0 ? (
+          <Button variant="primary" className="min-h-[44px]" disabled={!!busy} onClick={() => void applyDups()}>
+            {busy === "cogs" ? "Repairing duplicate cost…" : "Repair duplicate cost of goods"}
+          </Button>
+        ) : null}
       </div>
       {saleN > 0 && !sales?.can_apply ? (
         <p className="mt-2 text-xs">An administrator can post the missing sale journals here.</p>
       ) : null}
       {saleMsg ? <p className="mt-2 text-sm font-medium" data-testid="sale-journal-backfill-result">{saleMsg}</p> : null}
       {dateMsg ? <p className="mt-2 text-sm font-medium" data-testid="cost-correction-redate-result">{dateMsg}</p> : null}
+      {dupMsg ? <p className="mt-2 text-sm font-medium" data-testid="duplicate-cogs-repair-result">{dupMsg}</p> : null}
     </Card>
   );
 }
@@ -818,6 +871,7 @@ function IssuesPage() {
     void qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
     void qc.invalidateQueries({ queryKey: ["sale-journal-backfill"] });
     void qc.invalidateQueries({ queryKey: ["cost-correction-redate"] });
+    void qc.invalidateQueries({ queryKey: ["duplicate-cogs-repair"] });
   };
   const dismiss = useMutation({
     mutationFn: (id: number) => POST(`/issues/${id}/dismiss`, { reason }),
