@@ -462,9 +462,12 @@ class _OverviewPage(QWidget):
         self._sale_jnl_btn.clicked.connect(self._apply_sale_journals)
         self._redate_btn = SecondaryBtn('Move cost corrections to the sale day', 40)
         self._redate_btn.clicked.connect(self._apply_cost_redate)
+        self._dup_cogs_btn = SecondaryBtn('Repair duplicate cost of goods', 40)
+        self._dup_cogs_btn.clicked.connect(self._apply_duplicate_cogs)
         books_row = QHBoxLayout()
         books_row.addWidget(self._sale_jnl_btn)
         books_row.addWidget(self._redate_btn)
+        books_row.addWidget(self._dup_cogs_btn)
         books_row.addStretch(1)
         lay.addWidget(self._books_caption)
         lay.addLayout(books_row)
@@ -659,14 +662,17 @@ class _OverviewPage(QWidget):
         try:
             sales = self.p.api.sale_journal_backfill_preview() or {}
             dates = self.p.api.cost_correction_redate_preview() or {}
+            dups = self.p.api.duplicate_cogs_repair_preview() or {}
         except Exception:
             _log.exception('books repair preview')
             self._books_caption.setVisible(False)
             self._sale_jnl_btn.setVisible(False)
             self._redate_btn.setVisible(False)
+            self._dup_cogs_btn.setVisible(False)
             return
         sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
         date_n = int(dates.get('eligible_journals') or 0)
+        dup_n = int(dups.get('eligible_sales') or 0)
         parts = []
         if sale_n:
             parts.append(
@@ -680,10 +686,17 @@ class _OverviewPage(QWidget):
                 + (f" (KES {float(dates.get('amount') or 0):,.2f})" if float(dates.get('amount') or 0) else "")
                 + "."
             )
+        if dup_n:
+            parts.append(
+                f"{dup_n} sale(s) have duplicate cost of goods"
+                + (f" (KES {float(dups.get('amount') or 0):,.2f})" if float(dups.get('amount') or 0) else "")
+                + "."
+            )
         self._books_caption.setText(" ".join(parts))
         self._books_caption.setVisible(bool(parts))
         self._sale_jnl_btn.setVisible(bool(sales.get('can_apply')) and sale_n > 0)
         self._redate_btn.setVisible(bool(dates.get('can_apply')) and date_n > 0)
+        self._dup_cogs_btn.setVisible(bool(dups.get('can_apply')) and dup_n > 0)
 
     def _apply_sale_journals(self):
         info = self.p.api.sale_journal_backfill_preview() or {}
@@ -731,6 +744,30 @@ class _OverviewPage(QWidget):
             QMessageBox.warning(self, 'Cost correction dates', done['error'])
             return
         QMessageBox.information(self, 'Cost correction dates', done.get('message') or 'Dates moved.')
+        self.refresh()
+
+    def _apply_duplicate_cogs(self):
+        info = self.p.api.duplicate_cogs_repair_preview() or {}
+        n = int(info.get('eligible_sales') or 0)
+        if n <= 0:
+            QMessageBox.information(self, 'Duplicate cost of goods', 'Nothing to repair. Books cost of goods already matches the cost layers.')
+            self._refresh_books_offer()
+            return
+        ask = QMessageBox.question(
+            self, 'Duplicate cost of goods',
+            f"Remove duplicate cost of goods for {n} sale(s)?\n\n"
+            "Only the extra cost is reversed, on each sale's own business day. "
+            "Later cost corrections stay, because they match the register. "
+            "Sale totals and stock quantities do not change.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.p.api.apply_duplicate_cogs_repair() or {}
+        if done.get('error'):
+            QMessageBox.warning(self, 'Duplicate cost of goods', done['error'])
+            return
+        QMessageBox.information(self, 'Duplicate cost of goods', done.get('message') or 'Duplicate cost repaired.')
         self.refresh()
 
 
@@ -1386,8 +1423,11 @@ class _JournalsPage(QWidget):
         self._sale_jnl_btn.clicked.connect(self._apply_sale_journals)
         self._redate_btn = SecondaryBtn('Move cost corrections to the sale day', 36)
         self._redate_btn.clicked.connect(self._apply_cost_redate)
+        self._dup_cogs_btn = SecondaryBtn('Repair duplicate cost of goods', 36)
+        self._dup_cogs_btn.clicked.connect(self._apply_duplicate_cogs)
         books_row.addWidget(self._sale_jnl_btn)
         books_row.addWidget(self._redate_btn)
+        books_row.addWidget(self._dup_cogs_btn)
         books_row.addStretch(1)
         lay.addWidget(self._books_caption)
         lay.addLayout(books_row)
@@ -1421,23 +1461,29 @@ class _JournalsPage(QWidget):
         try:
             sales = self.p.api.sale_journal_backfill_preview() or {}
             dates = self.p.api.cost_correction_redate_preview() or {}
+            dups = self.p.api.duplicate_cogs_repair_preview() or {}
         except Exception:
             _log.exception('books repair preview')
             self._books_caption.setVisible(False)
             self._sale_jnl_btn.setVisible(False)
             self._redate_btn.setVisible(False)
+            self._dup_cogs_btn.setVisible(False)
             return
         sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
         date_n = int(dates.get('eligible_journals') or 0)
+        dup_n = int(dups.get('eligible_sales') or 0)
         parts = []
         if sale_n:
             parts.append(f"{int(sales.get('eligible_sales') or 0)} completed sale(s) are not in the books.")
         if date_n:
             parts.append(f"{date_n} cost correction(s) sit on the wrong day.")
+        if dup_n:
+            parts.append(f"{dup_n} sale(s) have duplicate cost of goods.")
         self._books_caption.setText(" ".join(parts))
         self._books_caption.setVisible(bool(parts))
         self._sale_jnl_btn.setVisible(bool(sales.get('can_apply')) and sale_n > 0)
         self._redate_btn.setVisible(bool(dates.get('can_apply')) and date_n > 0)
+        self._dup_cogs_btn.setVisible(bool(dups.get('can_apply')) and dup_n > 0)
 
     def _apply_sale_journals(self):
         info = self.p.api.sale_journal_backfill_preview() or {}
@@ -1477,6 +1523,26 @@ class _JournalsPage(QWidget):
             QMessageBox.warning(self, 'Cost correction dates', done['error'])
             return
         QMessageBox.information(self, 'Cost correction dates', done.get('message') or 'Dates moved.')
+        self.refresh()
+
+    def _apply_duplicate_cogs(self):
+        info = self.p.api.duplicate_cogs_repair_preview() or {}
+        n = int(info.get('eligible_sales') or 0)
+        if n <= 0:
+            QMessageBox.information(self, 'Duplicate cost of goods', 'Nothing to repair.')
+            return
+        ask = QMessageBox.question(
+            self, 'Duplicate cost of goods',
+            f"Remove duplicate cost of goods for {n} sale(s)? Sale totals and stock quantities do not change.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ask != QMessageBox.Yes:
+            return
+        done = self.p.api.apply_duplicate_cogs_repair() or {}
+        if done.get('error'):
+            QMessageBox.warning(self, 'Duplicate cost of goods', done['error'])
+            return
+        QMessageBox.information(self, 'Duplicate cost of goods', done.get('message') or 'Duplicate cost repaired.')
         self.refresh()
 
     def _detail(self):

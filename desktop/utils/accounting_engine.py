@@ -804,8 +804,8 @@ def trial_balance(conn, as_of=None, start=None) -> dict:
     where = " AND ".join(clauses)
     rows = conn.execute(
         f"SELECT coa.code, coa.name, coa.account_type, coa.normal_balance,"
-        f" COALESCE(SUM(jl.debit),0) as debit_total,"
-        f" COALESCE(SUM(jl.credit),0) as credit_total "
+        f" COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit ELSE 0 END),0) as debit_total,"
+        f" COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit ELSE 0 END),0) as credit_total "
         f"FROM chart_of_accounts coa "
         f"LEFT JOIN journal_lines jl ON jl.account_code=coa.code "
         f"LEFT JOIN journal_entries je ON je.id=jl.journal_id AND {where} "
@@ -922,8 +922,8 @@ def balance_sheet(conn, as_of=None) -> dict:
     rows = conn.execute(
         """
         SELECT coa.code, coa.name, coa.account_type, coa.normal_balance,
-               COALESCE(SUM(jl.debit),0) as debit_total,
-               COALESCE(SUM(jl.credit),0) as credit_total
+               COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit ELSE 0 END),0) as debit_total,
+               COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit ELSE 0 END),0) as credit_total
         FROM chart_of_accounts coa
         LEFT JOIN journal_lines jl ON jl.account_code=coa.code
         LEFT JOIN journal_entries je ON je.id=jl.journal_id

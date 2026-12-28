@@ -207,6 +207,22 @@ def _post_cost_journal(db, recon_id, sale_id: int, receipt: str, name: str, qty:
         if amount <= 0:
             db.execute("RELEASE cost_journal")
             return
+        # Older sale journals posted COGS from the product card without cost
+        # layers. A later correction must not debit 5000 again for cost the
+        # sale journal already recorded. Only the uncovered remainder posts.
+        try:
+            from desktop.utils.books_repair import uncovered_sale_cogs
+            uncovered = uncovered_sale_cogs(db, int(sale_id))
+        except Exception:
+            uncovered = float(amount)
+        if uncovered <= 0.02:
+            db.execute("RELEASE cost_journal")
+            return
+        if float(amount) - uncovered > 0.02:
+            amount = D(uncovered)
+        if amount <= 0:
+            db.execute("RELEASE cost_journal")
+            return
         label = receipt or f"sale #{int(sale_id)}"
         post_journal(
             db,

@@ -8234,6 +8234,25 @@ def finance_sale_journal_backfill_http():
     return _inner()
 
 
+@web.route('/api/finance/duplicate-cogs/repair', methods=['GET', 'POST'])
+def finance_duplicate_cogs_repair_http():
+    from backend.app import token_required
+
+    @token_required
+    def _inner():
+        api = _finance_api()
+        if request.method == 'GET':
+            result = api.duplicate_cogs_repair_preview()
+        else:
+            result = api.apply_duplicate_cogs_repair()
+        if isinstance(result, dict) and result.get('error') and not result.get('success'):
+            code = int(result.get('status') or 400)
+            return jsonify(result), code
+        return jsonify(result), 200
+
+    return _inner()
+
+
 @web.route('/api/finance/cost-corrections/redate', methods=['GET', 'POST'])
 def finance_cost_correction_redate_http():
     from backend.app import token_required

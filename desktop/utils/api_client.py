@@ -3561,7 +3561,7 @@ class APIClient:
             return {'error': f'Could not post the missing sale journals: {exc}', 'status': 500}
         finally:
             db.close()
-        if result.get('posted') or result.get('reversed'):
+        if result.get('posted') or result.get('reversed') or result.get('failed'):
             _audit(self._user_id, self._username, 'SALE_JOURNAL_BACKFILL', 'accounting',
                    f"posted={result.get('posted')} reversed={result.get('reversed')} "
                    f"failed={result.get('failed')} closed={result.get('skipped_closed')}")
@@ -3607,6 +3607,49 @@ class APIClient:
         if result.get('moved'):
             _audit(self._user_id, self._username, 'COST_CORRECTION_REDATE', 'accounting',
                    f"moved={result.get('moved')} amount={result.get('amount')} "
+                   f"failed={result.get('failed')} closed={result.get('skipped_closed')}")
+        return result
+
+    def duplicate_cogs_repair_preview(self) -> dict:
+        """Sales whose books COGS is higher than the cost layers (3.1.122). Writes nothing."""
+        if not self._acc_perm('accounting.view'):
+            return {'error': 'You cannot view the books.', 'status': 403}
+        from desktop.utils.books_repair import duplicate_cogs_preview
+        db = _db()
+        try:
+            out = duplicate_cogs_preview(db)
+            out.pop('sales', None)
+            out.pop('closed', None)
+            out['can_apply'] = self._books_admin() and self._acc_perm('accounting.create_journal')
+            return out
+        finally:
+            db.close()
+
+    def apply_duplicate_cogs_repair(self) -> dict:
+        """Remove duplicate COGS after preview. Admin or superadmin only."""
+        if not self._books_admin() or not self._acc_perm('accounting.create_journal'):
+            return {'error': 'Only an administrator can repair duplicate cost of goods.', 'status': 403}
+        from desktop.utils.books_repair import duplicate_cogs_apply, refresh_issues
+        db = _db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            result = duplicate_cogs_apply(
+                db, user_id=self._user_id, username=self._username or '',
+            )
+            db.commit()
+            refresh_issues(db, self._username or 'system')
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.exception('duplicate cogs repair failed')
+            return {'error': f'Could not repair duplicate cost of goods: {exc}', 'status': 500}
+        finally:
+            db.close()
+        if result.get('repaired') or result.get('failed'):
+            _audit(self._user_id, self._username, 'DUPLICATE_COGS_REPAIR', 'accounting',
+                   f"repaired={result.get('repaired')} amount={result.get('amount')} "
                    f"failed={result.get('failed')} closed={result.get('skipped_closed')}")
         return result
 
@@ -7110,11 +7153,11 @@ class APIClient:
             customer_id = data.get('customer_id')
             variance = data.get('variance') or {}
             variance_handling = (variance.get('handling') or data.get('variance_handling') or '').strip() or None
-            original_total = round(float(
-                data.get('original_total') if data.get('original_total') is not None
-                else (total - float(data.get('cash_rounding_adj') or 0))
-            ), 2)
             cash_rounding_adj = round(float(data.get('cash_rounding_adj') or 0), 2)
+            from desktop.utils.accounting_hooks import stored_original_total
+            original_total = stored_original_total(
+                data.get('original_total'), total, cash_rounding_adj,
+            )
             electronic_paid = round(float(data.get('electronic_paid') or 0), 2)
             # Product revenue stays at original_total; payable may include rounding
             # Persist `total` as final payable (original + rounding) for amount-due compatibility
@@ -8165,8 +8208,8 @@ class APIClient:
                 )
             if abs(rounding_adj) > 0.009 or rnd_rows:
                 # Insert offsetting ledger row so reports net to zero
-                orig_t = float(sale['original_total'] if 'original_total' in sale_keys and sale['original_total'] is not None
-                               else (float(sale['total'] or 0) - rounding_adj))
+                from desktop.utils.accounting_hooks import effective_original_total
+                orig_t = float(effective_original_total(sale))
                 db.execute(
                     "INSERT INTO cash_rounding_adjustments "
                     "(sale_id,receipt_number,original_amount,rounded_amount,adjustment,"

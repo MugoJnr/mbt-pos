@@ -1645,10 +1645,16 @@ class InventoryTab(QWidget):
         redate_caption.setWordWrap(True)
         redate_btn = PrimaryBtn('Move cost corrections to the sale day', 40)
         redate_btn.setToolTip('Reverse each misdated cost correction on its original day and post it again on the sale day.')
+        dup_caption = Caption('')
+        dup_caption.setWordWrap(True)
+        dup_btn = PrimaryBtn('Repair duplicate cost of goods', 40)
+        dup_btn.setToolTip('Remove only the extra cost of goods when a sale journal and a later cost correction both recorded the same cost.')
         books_lay.addWidget(sale_caption)
         books_lay.addWidget(sale_btn, 0, Qt.AlignLeft)
         books_lay.addWidget(redate_caption)
         books_lay.addWidget(redate_btn, 0, Qt.AlignLeft)
+        books_lay.addWidget(dup_caption)
+        books_lay.addWidget(dup_btn, 0, Qt.AlignLeft)
         books_box.setVisible(False)
         lay.addWidget(books_box)
 
@@ -1730,13 +1736,15 @@ class InventoryTab(QWidget):
             try:
                 sales = self.api.sale_journal_backfill_preview() or {}
                 dates = self.api.cost_correction_redate_preview() or {}
+                dups = self.api.duplicate_cogs_repair_preview() or {}
             except Exception:
                 _log.exception('books repair preview')
                 books_box.setVisible(False)
                 return
             sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
             date_n = int(dates.get('eligible_journals') or 0)
-            if sales.get('error') and dates.get('error'):
+            dup_n = int(dups.get('eligible_sales') or 0)
+            if sales.get('error') and dates.get('error') and dups.get('error'):
                 books_box.setVisible(False)
                 return
             parts_sale = []
@@ -1771,7 +1779,21 @@ class InventoryTab(QWidget):
             redate_caption.setText(" ".join(parts_date))
             redate_btn.setVisible(bool(dates.get('can_apply')) and date_n > 0)
             redate_caption.setVisible(date_n > 0)
-            books_box.setVisible(sale_n > 0 or date_n > 0)
+            parts_dup = []
+            if dup_n:
+                parts_dup.append(
+                    f"{dup_n} sale(s)"
+                    + (f", KES {float(dups.get('amount') or 0):,.2f}" if float(dups.get('amount') or 0) else "")
+                    + " have cost of goods counted twice. Only the extra cost is reversed, on the sale day. Later cost corrections stay."
+                )
+                if int(dups.get('skipped_closed') or 0):
+                    parts_dup.append(
+                        f"{int(dups.get('skipped_closed') or 0)} sale(s) in a closed month are left alone."
+                    )
+            dup_caption.setText(" ".join(parts_dup))
+            dup_btn.setVisible(bool(dups.get('can_apply')) and dup_n > 0)
+            dup_caption.setVisible(dup_n > 0)
+            books_box.setVisible(sale_n > 0 or date_n > 0 or dup_n > 0)
 
         def _apply_sale_journals():
             try:
@@ -1842,8 +1864,43 @@ class InventoryTab(QWidget):
             self.refresh()
             self._open_issues()
 
+        def _apply_duplicate_cogs():
+            try:
+                info = self.api.duplicate_cogs_repair_preview() or {}
+            except Exception as e:
+                QMessageBox.warning(dlg, 'Duplicate cost of goods', str(e))
+                return
+            n = int(info.get('eligible_sales') or 0)
+            if n <= 0:
+                QMessageBox.information(dlg, 'Duplicate cost of goods', 'Nothing to repair. Books cost of goods already matches the cost layers.')
+                _refresh_books_offer()
+                return
+            ask = QMessageBox.question(
+                dlg, 'Duplicate cost of goods',
+                f"Remove duplicate cost of goods for {n} sale(s)?\n\n"
+                "Only the extra cost is reversed, on each sale's own business day. "
+                "Later cost corrections stay, because they match the register. "
+                "Sale totals and stock quantities do not change. Closed months are left alone.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ask != QMessageBox.Yes:
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                done = self.api.apply_duplicate_cogs_repair()
+            finally:
+                QApplication.restoreOverrideCursor()
+            if done.get('error'):
+                QMessageBox.warning(dlg, 'Duplicate cost of goods', done['error'])
+                return
+            QMessageBox.information(dlg, 'Duplicate cost of goods', done.get('message') or 'Duplicate cost repaired.')
+            dlg.accept()
+            self.refresh()
+            self._open_issues()
+
         sale_btn.clicked.connect(_apply_sale_journals)
         redate_btn.clicked.connect(_apply_cost_redate)
+        dup_btn.clicked.connect(_apply_duplicate_cogs)
         _refresh_books_offer()
         table = make_table(['Severity', 'Issue', 'Since'], stretch_col=1)
         header = table.horizontalHeader()

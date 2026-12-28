@@ -1,6 +1,6 @@
 """Books repairs that existing one-sale actions cannot do safely (3.1.120).
 
-Two shop-wide jobs:
+Shop-wide jobs:
 
 1. Completed sales that never received a journal. Accounting auto-posting
    started partway through a later day, so earlier receipts stayed out of
@@ -11,6 +11,12 @@ Two shop-wide jobs:
 2. Cost-correction journals posted on the day a buying price was filled in,
    not on the sale day. The posted date is never edited. The original is
    reversed on its own date, then the same lines are posted on the sale day.
+
+3. Duplicate cost of goods (3.1.122). An older sale journal posted COGS from
+   the product card, then a later cost correction posted the same cost again
+   because the register only reads cost layers. Only the excess is reversed.
+   A later sale that has sale-journal COGS for some items and corrections for
+   others is left alone when the books already match the layers.
 
 Each item uses a savepoint. Running either job twice writes nothing.
 Stock, sale totals, and FIFO batches are not changed.
@@ -265,8 +271,9 @@ def sale_journal_apply(db, *, user_id=None, username: str = "") -> dict:
         parts.append(f"{failed} sale{'s' if failed != 1 else ''} could not be posted.")
     if not parts:
         parts.append("Nothing to post. Every completed sale already has a journal.")
-    return {
-        "success": True,
+    all_failed = failed > 0 and posted == 0 and reversed_n == 0
+    result = {
+        "success": not all_failed,
         "posted": posted,
         "reversed": reversed_n,
         "failed": failed,
@@ -275,6 +282,10 @@ def sale_journal_apply(db, *, user_id=None, username: str = "") -> dict:
         "errors": errors,
         "message": " ".join(parts),
     }
+    if all_failed:
+        result["error"] = result["message"]
+        result["status"] = 400
+    return result
 
 
 def _recon_id_from_source(source_id: str) -> int | None:
@@ -499,6 +510,292 @@ def cost_redate_apply(db, *, user_id=None, username: str = "") -> dict:
         "errors": errors,
         "message": " ".join(parts),
     }
+
+
+def _live_entry_clause(db) -> str:
+    cols = _columns(db, "journal_entries")
+    reversed_clause = "AND j.reversed_by_id IS NULL" if "reversed_by_id" in cols else ""
+    deleted = "AND j.deleted_at IS NULL" if "deleted_at" in cols else ""
+    return f"j.status='posted' {deleted} {reversed_clause}"
+
+
+def _net_cogs(db, journal_ids: list) -> float:
+    if not journal_ids:
+        return 0.0
+    marks = ",".join("?" * len(journal_ids))
+    row = db.execute(
+        f"SELECT COALESCE(SUM(debit - credit),0) FROM journal_lines "
+        f"WHERE account_code='5000' AND journal_id IN ({marks})",
+        tuple(int(jid) for jid in journal_ids),
+    ).fetchone()
+    return round(float(row[0] or 0), 2)
+
+
+def sale_layer_cogs(db, sale_id: int) -> float:
+    if "cost_layer_uses" not in _tables(db):
+        return 0.0
+    row = db.execute(
+        "SELECT COALESCE(SUM(quantity * unit_cost),0) FROM cost_layer_uses "
+        "WHERE sale_id=? AND COALESCE(reversed,0)=0",
+        (int(sale_id),),
+    ).fetchone()
+    return round(float(row[0] or 0), 2)
+
+
+def sale_journal_cogs(db, sale_id: int) -> float:
+    from desktop.utils.accounting_hooks import current_sale_entry
+    entry = current_sale_entry(db, sale_id)
+    if not entry:
+        return 0.0
+    return _net_cogs(db, [entry["id"]])
+
+
+def sale_correction_cogs(db, sale_id: int) -> float:
+    if "cost_reconciliations" not in _tables(db):
+        return 0.0
+    ids = []
+    for row in db.execute(
+        "SELECT id FROM cost_reconciliations WHERE sale_id=?", (int(sale_id),)
+    ).fetchall():
+        current = current_cost_correction(db, int(row[0]))
+        if current:
+            ids.append(int(current["id"]))
+    return _net_cogs(db, ids)
+
+
+def sale_repair_cogs(db, sale_id: int) -> float:
+    from desktop.utils.accounting_hooks import current_cogs_duplicate_repair
+    entry = current_cogs_duplicate_repair(db, sale_id)
+    if not entry:
+        return 0.0
+    return _net_cogs(db, [entry["id"]])
+
+
+def sale_return_cogs(db, sale_id: int) -> float:
+    if "sales" not in _tables(db) or "journal_entries" not in _tables(db):
+        return 0.0
+    returns = db.execute(
+        "SELECT id FROM sales WHERE original_sale_id=? AND status='return'",
+        (int(sale_id),),
+    ).fetchall()
+    ids = []
+    live = _live_entry_clause(db)
+    for ret in returns:
+        rows = db.execute(
+            f"SELECT j.id FROM journal_entries j WHERE j.source_module='sales' "
+            f"AND j.source_id=? AND j.entry_type='sale_return' AND {live}",
+            (str(ret[0]),),
+        ).fetchall()
+        ids.extend(int(row[0]) for row in rows)
+    return _net_cogs(db, ids)
+
+
+def sale_books_cogs(db, sale_id: int) -> float:
+    """COGS still sitting in the books for this sale, after repairs and returns."""
+    return round(
+        sale_journal_cogs(db, sale_id)
+        + sale_correction_cogs(db, sale_id)
+        + sale_repair_cogs(db, sale_id)
+        + sale_return_cogs(db, sale_id),
+        2,
+    )
+
+
+def uncovered_sale_cogs(db, sale_id: int) -> float:
+    """Cost-layer COGS not yet in the books. Zero or negative means already covered."""
+    return round(sale_layer_cogs(db, sale_id) - sale_books_cogs(db, sale_id), 2)
+
+
+def _sale_cogs_credit_split(db, sale_id: int, excess: float) -> list:
+    """Debit the accounts the sale journal credited for COGS, split if needed."""
+    from desktop.utils.accounting_hooks import current_sale_entry
+    entry = current_sale_entry(db, sale_id)
+    credits = {}
+    if entry:
+        for row in db.execute(
+            "SELECT account_code, COALESCE(SUM(credit),0) FROM journal_lines "
+            "WHERE journal_id=? AND account_code IN ('1200','3200') "
+            "GROUP BY account_code",
+            (int(entry["id"]),),
+        ).fetchall():
+            amount = round(float(row[1] or 0), 2)
+            if amount > 0:
+                credits[str(row[0])] = amount
+    if not credits:
+        return [{"account_code": "1200", "debit": excess, "memo": f"Inventory restored sale #{sale_id}"}]
+    total = round(sum(credits.values()), 2)
+    lines = []
+    allocated = 0.0
+    codes = sorted(credits)
+    for index, code in enumerate(codes):
+        if index == len(codes) - 1:
+            share = round(excess - allocated, 2)
+        else:
+            share = round(excess * credits[code] / total, 2) if total else 0.0
+            allocated = round(allocated + share, 2)
+        if share > 0:
+            memo = (
+                f"Inventory restored sale #{sale_id}"
+                if code == "1200"
+                else f"Cost equity restored sale #{sale_id}"
+            )
+            lines.append({"account_code": code, "debit": share, "memo": memo})
+    if not lines:
+        lines.append({"account_code": "1200", "debit": excess, "memo": f"Inventory restored sale #{sale_id}"})
+    return lines
+
+
+def _duplicate_cogs_rows(db) -> list:
+    if not {"sales", "journal_entries"} <= _tables(db):
+        return []
+    rows = db.execute(
+        """SELECT s.id, s.receipt_number, s.total, s.sale_date, s.status
+           FROM sales s
+           WHERE COALESCE(s.status, 'completed')='completed'
+           ORDER BY COALESCE(s.sale_date, s.created_at), s.id"""
+    ).fetchall()
+    out = []
+    for row in rows:
+        sale_id = int(row["id"])
+        sale_cogs = sale_journal_cogs(db, sale_id)
+        correction_cogs = sale_correction_cogs(db, sale_id)
+        repair_cogs = sale_repair_cogs(db, sale_id)
+        return_cogs = sale_return_cogs(db, sale_id)
+        layer_cogs = sale_layer_cogs(db, sale_id)
+        books = round(sale_cogs + correction_cogs + repair_cogs + return_cogs, 2)
+        excess = round(books - layer_cogs, 2)
+        # Later sales can carry sale-journal COGS for some items and cost
+        # corrections for others. Those already match the register. Only an
+        # excess over the cost layers is a duplicate. A later correction is
+        # what created the reported double count, so a sale with no correction
+        # is left alone even if its journal COGS and layers disagree.
+        if correction_cogs <= 0.02 or excess <= 0.02:
+            continue
+        if sale_cogs <= 0.02:
+            continue
+        day = sale_business_day(db, sale_id)
+        out.append({
+            "sale_id": sale_id,
+            "receipt_number": row["receipt_number"] or "",
+            "sale_date": day,
+            "total": round(float(row["total"] or 0), 2),
+            "sale_cogs": sale_cogs,
+            "correction_cogs": correction_cogs,
+            "layer_cogs": layer_cogs,
+            "excess": excess,
+        })
+    return out
+
+
+def duplicate_cogs_preview(db) -> dict:
+    """Sales whose books COGS is higher than the cost layers. Writes nothing."""
+    from desktop.utils.accounting_engine import ensure_accounting_schema
+    ensure_accounting_schema(db)
+    eligible = []
+    skipped_closed = []
+    amount = 0.0
+    for item in _duplicate_cogs_rows(db):
+        if _period_closed(db, item["sale_date"]):
+            skipped_closed.append(item)
+            continue
+        eligible.append(item)
+        amount = round(amount + float(item["excess"] or 0), 2)
+    return {
+        "eligible_sales": len(eligible),
+        "amount": amount,
+        "skipped_closed": len(skipped_closed),
+        "sales": eligible,
+        "closed": skipped_closed,
+    }
+
+
+def duplicate_cogs_apply(db, *, user_id=None, username: str = "") -> dict:
+    """Remove only the excess COGS. Cost-correction journals stay. Caller owns the transaction."""
+    from desktop.utils.accounting_engine import post_journal
+    from desktop.utils.accounting_hooks import (
+        current_cogs_duplicate_repair, sales_journal_source,
+    )
+    preview = duplicate_cogs_preview(db)
+    repaired = 0
+    failed = 0
+    errors = []
+    amount = 0.0
+    receipts = []
+    for item in preview["sales"]:
+        sale_id = int(item["sale_id"])
+        mark = f"dup_cogs_{sale_id}"
+        db.execute(f"SAVEPOINT {mark}")
+        try:
+            if current_cogs_duplicate_repair(db, sale_id):
+                db.execute(f"RELEASE {mark}")
+                continue
+            excess = round(float(item["excess"] or 0), 2)
+            if excess <= 0.02:
+                db.execute(f"RELEASE {mark}")
+                continue
+            lines = [{
+                "account_code": "5000",
+                "credit": excess,
+                "memo": f"Duplicate COGS removed sale #{sale_id}",
+            }]
+            lines.extend(_sale_cogs_credit_split(db, sale_id, excess))
+            posted = post_journal(
+                db, lines,
+                description=f"Duplicate COGS repair {item.get('receipt_number') or sale_id}",
+                entry_date=item["sale_date"],
+                source_module="sales",
+                source_id=sales_journal_source(db, sale_id, "cogs_duplicate_repair"),
+                entry_type="cogs_duplicate_repair",
+                user_id=user_id,
+                username=username or "",
+            )
+            if posted.get("error") or not posted.get("success"):
+                raise RuntimeError(posted.get("error") or "repair journal failed")
+            db.execute(f"RELEASE {mark}")
+            if not posted.get("idempotent"):
+                repaired += 1
+                amount = round(amount + excess, 2)
+                receipts.append(item.get("receipt_number") or str(sale_id))
+        except Exception as exc:
+            db.execute(f"ROLLBACK TO {mark}")
+            db.execute(f"RELEASE {mark}")
+            failed += 1
+            errors.append({
+                "sale_id": sale_id,
+                "receipt_number": item.get("receipt_number") or "",
+                "error": str(exc),
+            })
+    parts = []
+    if repaired:
+        parts.append(
+            f"Removed duplicate cost of goods for {repaired} sale{'s' if repaired != 1 else ''} "
+            f"on each sale's own business day. Later cost corrections were kept."
+        )
+    if preview["skipped_closed"]:
+        n = preview["skipped_closed"]
+        parts.append(
+            f"{n} sale{'s' if n != 1 else ''} in a closed month "
+            f"{'were' if n != 1 else 'was'} left alone."
+        )
+    if failed:
+        parts.append(f"{failed} sale{'s' if failed != 1 else ''} could not be repaired.")
+    if not parts:
+        parts.append("Nothing to repair. Books cost of goods already matches the cost layers.")
+    all_failed = failed > 0 and repaired == 0
+    result = {
+        "success": not all_failed,
+        "repaired": repaired,
+        "amount": amount,
+        "failed": failed,
+        "skipped_closed": preview["skipped_closed"],
+        "receipts": receipts,
+        "errors": errors,
+        "message": " ".join(parts),
+    }
+    if all_failed:
+        result["error"] = result["message"]
+        result["status"] = 400
+    return result
 
 
 def refresh_issues(db, actor: str) -> None:

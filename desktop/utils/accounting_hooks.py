@@ -23,6 +23,43 @@ from desktop.utils.accounting_engine import (
 logger = logging.getLogger(__name__)
 
 
+def effective_original_total(sale) -> 'D':
+    """Product revenue before cash rounding.
+
+    Older web sales left ``original_total`` at the migration default 0.
+    A stored positive amount is the receipt's own figure and is kept.
+    Zero or missing falls back to ``total - cash_rounding_adj``, then ``total``.
+    Discounts already sit inside ``total``, so the fallback uses ``total``,
+    not ``subtotal``.
+    """
+    getter = sale.get if hasattr(sale, 'get') else lambda key, default=None: (
+        sale[key] if key in sale.keys() else default
+    )
+    stored = getter('original_total')
+    total = D(getter('total') or 0)
+    rounding = D(getter('cash_rounding_adj') or 0)
+    if stored is not None and stored != '':
+        stored_amt = D(stored)
+        if stored_amt > 0:
+            return stored_amt
+    fallback = total - rounding
+    return fallback if fallback > 0 else total
+
+
+def stored_original_total(original_total, total, cash_rounding_adj=0) -> float:
+    """Value to persist on a new or edited sale. Zero is treated as missing."""
+    try:
+        stored = None if original_total is None or original_total == '' else float(original_total)
+    except (TypeError, ValueError):
+        stored = None
+    if stored is not None and stored > 0:
+        return round(stored, 2)
+    payable = float(total or 0)
+    rounding = float(cash_rounding_adj or 0)
+    fallback = round(payable - rounding, 2)
+    return fallback if fallback > 0 else round(payable, 2)
+
+
 def _safe_call(fn, *args, safe=True, **kwargs):
     try:
         return fn(*args, **kwargs)
@@ -303,10 +340,7 @@ def post_sale_journal(db, sale_id: int, *, user_id=None, username='',
             sale.get('sale_date') or sale.get('created_at') or date.today().isoformat()
         )[:10]
         method = (sale.get('payment_method') or 'cash').strip().lower()
-        original_total = D(
-            sale.get('original_total') if sale.get('original_total') is not None
-            else sale.get('total') or 0
-        )
+        original_total = effective_original_total(sale)
         rounding = D(sale.get('cash_rounding_adj') or 0)
         total = D(sale.get('total') or 0)  # payable including rounding
         amount_paid = D(sale.get('amount_paid') or 0)
@@ -754,15 +788,59 @@ def post_supplier_payment_journal(db, payment_id: int, *, amount=0, method='cash
     return _safe_call(_run, safe=safe)
 
 
+def current_cogs_duplicate_repair(db, sale_id) -> Optional[dict]:
+    """Posted, not reversed duplicate-COGS repair for this sale (3.1.122)."""
+    base = str(sale_id)
+    row = db.execute(
+        "SELECT * FROM journal_entries WHERE source_module='sales' "
+        "AND (source_id=? OR source_id LIKE ?) "
+        "AND entry_type='cogs_duplicate_repair' AND status='posted' "
+        "AND deleted_at IS NULL AND reversed_by_id IS NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (base, base + '#%'),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def reverse_cogs_duplicate_repair(db, sale_id: int, *, reason='', user_id=None,
+                                  username='', safe=True) -> dict:
+    """Undo a duplicate-COGS repair so a later void does not reverse that cost twice."""
+    def _run():
+        existing = current_cogs_duplicate_repair(db, sale_id)
+        if not existing:
+            return {'skipped': True, 'reason': 'no duplicate-cogs repair'}
+        return reverse_journal(
+            db, existing['id'],
+            reason=reason or 'Sale voided',
+            user_id=user_id,
+            username=username,
+            source_module='sales',
+            source_id=sales_journal_source(db, sale_id, 'cogs_duplicate_repair_void'),
+            entry_type='cogs_duplicate_repair_void',
+        )
+    return _safe_call(_run, safe=safe)
+
+
 def reverse_sale_journal(db, sale_id: int, *, reason='', user_id=None,
                          username='', safe=True) -> dict:
     def _run():
+        # A duplicate-COGS repair credited 5000 after the sale journal had
+        # already posted that cost. Reverse the repair first so voiding the
+        # sale does not take the same cost out of COGS a second time.
+        repair = reverse_cogs_duplicate_repair(
+            db, sale_id, reason=reason or 'Sale voided',
+            user_id=user_id, username=username, safe=False,
+        )
+        if repair.get('error'):
+            return repair
         # 3.1.116: reverse the entry that carries the sale now, not the first
         # one ever posted (already reversed after an edit or a restored void).
         existing = current_sale_entry(db, sale_id)
         if not existing:
-            return {'skipped': True, 'reason': 'no sale journal'}
-        return reverse_journal(
+            if repair.get('skipped'):
+                return {'skipped': True, 'reason': 'no sale journal'}
+            return repair
+        reversed_sale = reverse_journal(
             db, existing['id'],
             reason=reason or 'Sale voided',
             user_id=user_id,
@@ -771,6 +849,12 @@ def reverse_sale_journal(db, sale_id: int, *, reason='', user_id=None,
             source_id=sales_journal_source(db, sale_id, 'sale_void'),
             entry_type='sale_void',
         )
+        if reversed_sale.get('error'):
+            return reversed_sale
+        if not repair.get('skipped'):
+            reversed_sale = dict(reversed_sale)
+            reversed_sale['duplicate_cogs_repair_reversed'] = True
+        return reversed_sale
     return _safe_call(_run, safe=safe)
 
 

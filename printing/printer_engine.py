@@ -178,7 +178,7 @@ class ReceiptBuilder:
             self._line(left_right(f"Tax:", format_currency(tax, sym)))
         adj = float(cash_rounding_adj or 0)
         orig = original_total
-        if orig is None and abs(adj) > 0.009:
+        if (orig is None or float(orig or 0) <= 0) and abs(adj) > 0.009:
             orig = float(total) - adj
         pm = str(payment_method or '').lower()
         is_electronic = any(x in pm for x in ('mpesa', 'm-pesa', 'card', 'bank', 'cheque', 'eft'))
@@ -822,7 +822,7 @@ def generate_receipt_text(sale_data, shop_name='Shop name not set', currency='KE
         lines.append(left_right('Tax:', f"{sale_data.get('tax',0):.2f}"))
     adj = float(sale_data.get('cash_rounding_adj') or 0)
     orig = sale_data.get('original_total')
-    if orig is None and abs(adj) > 0.009:
+    if (orig is None or float(orig or 0) <= 0) and abs(adj) > 0.009:
         orig = float(sale_data.get('total') or 0) - adj
     pm_check = str(sale_data.get('payment_method', 'cash')).lower()
     is_electronic = any(x in pm_check for x in ('mpesa', 'm-pesa', 'card', 'bank', 'cheque', 'eft'))
