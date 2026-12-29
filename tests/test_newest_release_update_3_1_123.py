@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -251,6 +252,168 @@ class DashboardStaleDownloadStatusTests(unittest.TestCase):
         self.assertEqual(download.get('version'), '3.1.122')
         self.assertEqual(download.get('state'), 'downloading')
         self.assertEqual(download.get('percent'), 40)
+
+
+class UpdaterReleaseSwitchRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix='mbt-release-switch-')
+        self.old_bytes = b'OLD-3.1.121-' + (b'x' * 2_000_000)
+        self.new_bytes = b'NEW-3.1.122-' + (b'y' * 2_000_000)
+        self.old_hash = hashlib.sha256(self.old_bytes).hexdigest()
+        self.new_hash = hashlib.sha256(self.new_bytes).hexdigest()
+        self.old_path = _write_installer(self.folder, '3.1.121', self.old_bytes)
+        self.new_path = _write_installer(self.folder, '3.1.122', self.new_bytes)
+
+    def _checker(self):
+        from backend.updater import UpdateChecker
+        checker = UpdateChecker('3.1.120')
+        checker._installer_path = self.old_path
+        checker._pending_version = '3.1.121'
+        checker._pending_checksum = self.old_hash
+        checker._pending_signature = 'sig-for-3.1.121'
+        checker._pending_signature_version = '3.1.121'
+        checker._pending_asset_url = 'https://example.invalid/v3.1.121/MBT_POS_Setup.exe'
+        checker._pending_notes = 'old notes'
+        checker._expected_bytes = 111
+        checker._latest_requested_version = '3.1.121'
+        checker._latest_requested_url = checker._pending_asset_url
+        return checker
+
+    def test_switching_release_clears_cached_signature_and_installs_122(self):
+        checker = self._checker()
+        # First install attempt on cached 3.1.121 caches that release signature.
+        with patch.object(checker, '_ensure_release_signature', return_value='sig-for-3.1.121'):
+            checker._pending_signature = 'sig-for-3.1.121'
+            checker._pending_signature_version = '3.1.121'
+
+        adopted = checker._adopt_remote_release({
+            'version': '3.1.122',
+            'notes': 'new notes',
+            'asset_url': 'https://example.invalid/v3.1.122/MBT_POS_Setup.exe',
+            'checksum_sha256': self.new_hash,
+            'asset_size': 2_000_012,
+        })
+        self.assertTrue(adopted)
+        self.assertEqual(checker._pending_signature, '')
+        self.assertEqual(checker._pending_signature_version, '')
+        self.assertEqual(checker._pending_checksum, self.new_hash)
+        self.assertEqual(checker._pending_notes, 'new notes')
+        self.assertEqual(
+            checker._pending_asset_url,
+            'https://example.invalid/v3.1.122/MBT_POS_Setup.exe')
+        self.assertEqual(checker._expected_bytes, 2_000_012)
+
+        checker._installer_path = self.new_path
+        checker._pending_version = '3.1.122'
+        fetched = []
+
+        def _fetch_sig():
+            fetched.append(checker._pending_asset_url)
+            checker._pending_signature = 'sig-for-3.1.122'
+            checker._pending_signature_version = '3.1.122'
+            return 'sig-for-3.1.122'
+
+        def _verify(version, checksum, signature):
+            if signature == 'sig-for-3.1.121':
+                return False, 'bad_signature'
+            if signature == 'sig-for-3.1.122' and version == '3.1.122':
+                return True, ''
+            return False, 'bad_signature'
+
+        with patch.object(checker, '_ensure_release_signature', side_effect=_fetch_sig), \
+             patch('backend.update_signing.verify_release', side_effect=_verify), \
+             patch('backend.updater.preflight_install', return_value={'ok': True, 'path': self.new_path}), \
+             patch('backend.updater.is_safe_installer_path', return_value=True), \
+             patch('backend.windows_install.install_requires_elevation', return_value=False), \
+             patch('backend.updater.can_attempt_auto_install', return_value=(True, '')), \
+             patch('backend.updater._stage_installer', side_effect=lambda path: path):
+            for attempt in range(3):
+                ok_sig, detail = checker.release_signature_status(self.new_hash)
+                self.assertTrue(ok_sig, f'attempt {attempt + 1} signature: {detail}')
+                self.assertNotEqual(checker.last_install_failure.get('category'), 'damaged')
+        self.assertGreaterEqual(len(fetched), 1)
+        self.assertTrue(os.path.isfile(self.new_path))
+
+    def test_newer_release_supersedes_in_flight_download_promptly(self):
+        from backend.updater import UpdateChecker
+        checker = UpdateChecker('3.1.120')
+        started = []
+        release_old = threading.Event()
+
+        def _download(url, version, epoch=None):
+            started.append(version)
+            active_epoch = checker._download_epoch if epoch is None else epoch
+            if version == '3.1.121':
+                while not checker._download_is_superseded(version, active_epoch):
+                    if release_old.wait(0.02):
+                        break
+                if checker._download_is_superseded(version, active_epoch):
+                    checker._finish_superseded_download(version)
+
+        checker._download = _download
+        checker._start_download('https://example.invalid/v3.1.121/MBT_POS_Setup.exe', '3.1.121')
+        deadline = time.time() + 2
+        while time.time() < deadline and '3.1.121' not in started:
+            time.sleep(0.02)
+        self.assertEqual(started, ['3.1.121'])
+        began = time.time()
+        checker._pending_checksum = self.new_hash
+        checker._start_download('https://example.invalid/v3.1.122/MBT_POS_Setup.exe', '3.1.122')
+        deadline = time.time() + 2
+        while time.time() < deadline and '3.1.122' not in started:
+            time.sleep(0.02)
+        self.assertIn('3.1.122', started)
+        self.assertLess(time.time() - began, 2.0)
+        self.assertEqual(started.count('3.1.122'), 1)
+        release_old.set()
+
+    def test_superseded_retry_does_not_delete_newer_installer(self):
+        checker = self._checker()
+        checker._installer_path = self.new_path
+        checker._pending_version = '3.1.122'
+        checker._latest_requested_version = '3.1.122'
+        checker._latest_requested_url = 'https://example.invalid/v3.1.122/MBT_POS_Setup.exe'
+        checker._pending_checksum = self.new_hash
+        started = []
+        checker._download = lambda url, version, epoch=None: started.append(version)
+        self.assertFalse(checker._retry_is_current('3.1.121'))
+        with patch('backend.updater.DOWNLOAD_RETRY_INTERVAL', 0):
+            checker._schedule_download_retry(
+                'https://example.invalid/v3.1.121/MBT_POS_Setup.exe', '3.1.121')
+            time.sleep(0.2)
+        self.assertEqual(started, [])
+        self.assertTrue(os.path.isfile(self.new_path))
+        checker._start_download(
+            'https://example.invalid/v3.1.121/MBT_POS_Setup.exe', '3.1.121')
+        time.sleep(0.1)
+        self.assertEqual(started, [])
+        self.assertTrue(os.path.isfile(self.new_path))
+        self.assertEqual(checker.get_cached_installer(), self.new_path)
+
+    def test_feed_going_backwards_keeps_verified_newer_installer(self):
+        checker = self._checker()
+        checker._installer_path = self.new_path
+        checker._pending_version = '3.1.122'
+        checker._pending_checksum = self.new_hash
+        checker._latest_requested_version = '3.1.122'
+        checker._latest_requested_url = 'https://example.invalid/v3.1.122/MBT_POS_Setup.exe'
+        started = []
+        checker._download = lambda url, version, epoch=None: started.append(version)
+        checker._fetch_release_info = lambda: {
+            'version': '3.1.121',
+            'notes': 'older feed',
+            'asset_url': 'https://example.invalid/v3.1.121/MBT_POS_Setup.exe',
+            'min_required_version': '0.0.0',
+            'checksum_sha256': self.old_hash,
+            'asset_size': 2_000_012,
+        }
+        with patch('backend.cloud.net_gate.network_up', return_value=True):
+            self.assertTrue(checker._check())
+        self.assertEqual(started, [])
+        self.assertTrue(os.path.isfile(self.new_path))
+        self.assertEqual(checker._pending_version, '3.1.122')
+        self.assertEqual(checker._latest_requested_version, '3.1.122')
+        self.assertEqual(checker.get_cached_installer(), self.new_path)
 
 
 if __name__ == '__main__':
