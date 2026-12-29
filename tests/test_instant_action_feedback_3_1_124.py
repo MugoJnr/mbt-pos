@@ -258,10 +258,94 @@ class InstantActionFeedbackTests(unittest.TestCase):
 
     def test_settings_refresh_is_skipped_while_unsaved(self):
         main = Path(ROOT, "desktop", "main.py").read_text(encoding="utf-8")
-        self.assertIn('if tid == \'settings\':', main)
+        self.assertNotIn("if tid == 'settings':", main)
+        self.assertIn("_shop_refresh_pending", main)
         self.assertIn("has_unsaved", main)
         settings = Path(ROOT, "desktop", "tabs", "settings_tab.py").read_text(encoding="utf-8")
         self.assertIn("def has_unsaved", settings)
+
+    def test_skipped_till_refresh_is_retried_when_the_view_is_free(self):
+        from desktop.main import MainWindow
+
+        class Tab:
+            def __init__(self):
+                self.refreshes = 0
+
+            def refresh(self):
+                self.refreshes += 1
+
+            def has_unsaved(self):
+                return False
+
+        class Stub:
+            def __init__(self):
+                self.tab = Tab()
+                self._shop_revision = 4
+                self._shop_refresh_pending = False
+                self._tabs = {"inventory": self.tab, "settings": self.tab}
+                self._active_tab_id = "inventory"
+                self.busy = True
+
+            def _shop_view_is_busy(self, _tab):
+                return self.busy
+
+            def _apply_shop_revision(self, revision):
+                return MainWindow._apply_shop_revision(self, revision)
+
+        stub = Stub()
+        MainWindow._apply_shop_revision(stub, 5)
+        self.assertEqual(stub._shop_revision, 4)
+        self.assertTrue(stub._shop_refresh_pending)
+        self.assertEqual(stub.tab.refreshes, 0)
+        stub.busy = False
+        MainWindow._retry_pending_shop_refresh(stub)
+        self.assertEqual(stub.tab.refreshes, 1)
+        self.assertEqual(stub._shop_revision, 5)
+        self.assertFalse(stub._shop_refresh_pending)
+
+        stub._active_tab_id = "settings"
+        stub.busy = True
+        MainWindow._apply_shop_revision(stub, 6)
+        self.assertEqual(stub.tab.refreshes, 1)
+        stub.busy = False
+        MainWindow._retry_pending_shop_refresh(stub)
+        self.assertEqual(stub.tab.refreshes, 2)
+        self.assertEqual(stub._shop_revision, 6)
+
+    def test_remaining_actions_use_confirmed_feedback(self):
+        root = Path(ROOT)
+        till = {
+            "desktop/tabs/inventory_tab.py": ["Product saved.", "Batch selling price saved.", "action_ok"],
+            "desktop/tabs/receipts_tab.py": ["Receipt voided.", "action_ok"],
+            "desktop/tabs/finance_tab.py": ["Expense updated.", "Expense deleted.", "Posted"],
+            "desktop/tabs/consumption_tab.py": ["action_ok(self, saved_text)", "Consumption voided"],
+            "desktop/tabs/debt_tab.py": ["action_ok(self, msg)"],
+            "desktop/dialogs/receive_stock_dialog.py": ["Delivery details saved.", "Void request sent"],
+            "desktop/tabs/settings_tab.py": ["Super-Admin PIN updated."],
+            "desktop/tabs/audio_settings_panel.py": ["Audio settings saved."],
+            "desktop/tabs/reports_tab.py": ["Report schedule saved."],
+        }
+        for relative, needles in till.items():
+            source = (root / relative).read_text(encoding="utf-8")
+            for needle in needles:
+                self.assertIn(needle, source, relative)
+        web = {
+            "web/dashboard-ui/src/routes/inventory.tsx": ["notifySuccess", "Photograph saved.", "Photograph removed.", "Batch selling price saved."],
+            "web/dashboard-ui/src/routes/issues.tsx": ["notifySuccess", "notifyPartial", "Costs updated."],
+            "web/dashboard-ui/src/routes/notes.tsx": ["notifySuccess(\"Note created\")"],
+            "web/dashboard-ui/src/routes/receipts.tsx": ["notifySuccess(saved)"],
+            "web/dashboard-ui/src/routes/settings.tsx": ["notifySuccess(\"Settings saved\")", "Category visuals saved"],
+            "web/dashboard-ui/src/routes/mpesa.tsx": ["notifySuccess(\"Turned off.\")"],
+            "web/dashboard-ui/src/components/mpesa/setup-wizard.tsx": ["notifySuccess"],
+            "web/dashboard-ui/src/components/delivery-actions.tsx": ["notifySuccess(\"Saved.\")"],
+            "web/dashboard-ui/src/routes/bulk-products.tsx": ["notifySuccess(`Imported"],
+        }
+        for relative, needles in web.items():
+            source = (root / relative).read_text(encoding="utf-8")
+            for needle in needles:
+                self.assertIn(needle, source, relative)
+        delivery = (root / "web/dashboard-ui/src/components/delivery-actions.tsx").read_text(encoding="utf-8")
+        self.assertNotIn('toast.success("Saved."', delivery)
 
     def test_empty_success_body_is_not_treated_as_saved(self):
         source = Path(ROOT, "web/dashboard-ui/src/lib/action-result.ts").read_text(encoding="utf-8")

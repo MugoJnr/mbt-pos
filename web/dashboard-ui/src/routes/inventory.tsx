@@ -10,7 +10,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, Input, PageHeader, Table } from "@/components/ui-kit";
 import { DEL, GET, POST, PUT, getToken } from "@/lib/api";
-import { notifyError, notifySuccess } from "@/lib/action-feedback";
+import { notifyError, notifyPartial, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { downloadApiPost } from "@/lib/download";
 import { ExportLockDialog } from "@/components/export-lock-dialog";
@@ -351,10 +351,10 @@ function Inventory() {
     try {
       const res = await POST<{ success?: boolean; error?: string; message?: string }>("/products/cost-backfill/bulk", {});
       if (!res?.success) {
-        toast.error(res?.error || "The buying prices were not applied.");
+        notifyError(res?.error || "The buying prices were not applied.");
         return;
       }
-      toast.success(res.message || "Costs updated.");
+      notifySuccess(res.message || "Costs updated.");
       qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
       qc.invalidateQueries({ queryKey: ["product-cost-backfill"] });
       qc.invalidateQueries({ queryKey: ["issues"] });
@@ -375,10 +375,10 @@ function Inventory() {
     try {
       const res = await POST<{ success?: boolean; error?: string; message?: string }>(`/products/${productDetail.id}/cost-backfill`, { unit_cost: Number(cost) });
       if (!res?.success) {
-        toast.error(res?.error || "Nothing was changed.");
+        notifyError(res?.error || "Nothing was changed.");
         return;
       }
-      toast.success(res.message || "Costs updated.");
+      notifySuccess(res.message || "Costs updated.");
       setCostFixValue("");
       qc.invalidateQueries();
     } finally {
@@ -587,7 +587,8 @@ function Inventory() {
       qc.invalidateQueries({ queryKey: ["issues"] });
       qc.invalidateQueries({ queryKey: ["product-cost-backfill"] });
       qc.invalidateQueries({ queryKey: ["product-history"] });
-      if (res.message) toast.success(res.message);
+      if (res.message) notifySuccess(res.message);
+      else notifySuccess("Product details saved. Stock quantity was not changed.");
       if (productDetail && String(productDetail.id) === editId) {
         setProductDetail({
           ...productDetail,
@@ -611,10 +612,10 @@ function Inventory() {
     if (!ok) return;
     const res = await DEL<{ success?: boolean; error?: string; message?: string }>(`/products/${product.id}`);
     if (!res?.success) {
-      toast.error(res?.error || "The product was not archived.");
+      notifyError(res?.error || "The product was not archived.");
       return;
     }
-    toast.success(res?.message || `${product.name} was removed.`);
+    notifySuccess(res?.message || `${product.name} was removed.`);
     setEditId("");
     setProductDetail(null);
     qc.invalidateQueries({ queryKey: ["products"] });
@@ -2443,14 +2444,15 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                         barcode: newProduct.barcode.trim(),
                       });
                       if (!created || created.error || (!created.id && !created.pending_approval)) {
-                        toast.error(created?.error || "The product was not saved.");
+                        notifyError(created?.error || "The product was not saved.");
                         return;
                       }
                       if (created.pending_approval) {
-                        toast.success(created.message || "Waiting for an administrator. The product was not published.");
+                        notifySuccess(created.message || "Waiting for an administrator. The product was not published.");
                         setShowAdd(false);
                         return;
                       }
+                      let photoFailed = false;
                       if (newPhoto) {
                         const body = new FormData();
                         body.append("image", newPhoto);
@@ -2459,9 +2461,10 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                           headers: { Authorization: `Bearer ${getToken()}` },
                           body,
                         });
-                        const data = await response.json().catch(() => ({}));
-                        if (!response.ok || data.error) {
-                          toast.error(data.error || "The product was saved, but the photograph was not.");
+                        const data = await response.json().catch(() => null);
+                        if (!response.ok || !data || data.error || !data.success) {
+                          photoFailed = true;
+                          notifyPartial((data && data.error) || "The product was saved, but the photograph was not.");
                         }
                       }
                       setShowAdd(false);
@@ -2469,7 +2472,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                       setNewPhoto(null);
                       setNewPhotoUrl("");
                       qc.invalidateQueries({ queryKey: ["products"] });
-                      notifySuccess("Product saved.");
+                      if (!photoFailed) notifySuccess("Product saved.");
                     } finally {
                       setSavingProduct(false);
                     }
@@ -2518,29 +2521,29 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                       headers: { Authorization: `Bearer ${getToken()}` },
                       body,
                     });
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok || data.error) {
-                      toast.error(data.error || "The photograph was not saved.");
+                    const data = await response.json().catch(() => null);
+                    if (!response.ok || !data || data.error || !data.success || !data.image_path) {
+                      notifyError((data && data.error) || "The photograph was not saved.");
                       return;
                     }
                     const stamped = `${data.image_path}?v=${Date.now()}`;
                     setProductDetail({ ...productDetail, image_path: stamped });
                     qc.invalidateQueries({ queryKey: ["products"] });
-                    toast.success("Photograph saved.");
+                    notifySuccess("Photograph saved.");
                   } : undefined}
                   onRemove={canEditCard && productDetail.image_path ? async () => {
                     const response = await fetch(`/api/products/${productDetail.id}/image`, {
                       method: "DELETE",
                       headers: { Authorization: `Bearer ${getToken()}` },
                     });
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok || data.error) {
-                      toast.error(data.error || "The photograph was not removed.");
+                    const data = await response.json().catch(() => null);
+                    if (!response.ok || !data || data.error || !data.success) {
+                      notifyError((data && data.error) || "The photograph was not removed.");
                       return;
                     }
                     setProductDetail({ ...productDetail, image_path: "" });
                     qc.invalidateQueries({ queryKey: ["products"] });
-                    toast.success("Photograph removed.");
+                    notifySuccess("Photograph removed.");
                   } : undefined}
                 />
               </div>
@@ -2644,10 +2647,10 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                                     const res = await POST<any>(`/cost-layers/${batch.id}/sell-price`, {
                                       sell_price: trimmed === "" ? null : Number(trimmed),
                                     });
-                                    if (!res || res.error) toast.error(res?.error || "The price was not saved.");
+                                    if (!res || res.error) notifyError(res?.error || "The price was not saved.");
                                     else {
                                       if (res.warning) toast.warning(res.warning);
-                                      else toast.success("Batch selling price saved.");
+                                      else notifySuccess("Batch selling price saved.");
                                       qc.invalidateQueries({ queryKey: ["product-history", productDetail?.id] });
                                     }
                                   }}

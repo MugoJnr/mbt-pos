@@ -49,7 +49,7 @@ def info_toast(parent, message: str, *, tone: str = "ok", ms: int = 3500) -> Non
         return
     try:
         from desktop.utils.ui_polish import ToastNotification
-        ToastNotification.show_toast(host, msg.replace("\n", " · ")[:160], tone=tone, ms=ms)
+        ToastNotification.show_toast(host, msg.replace("\n", " · ")[:280], tone=tone, ms=ms)
     except Exception as e:
         log.debug("toast failed: %s", e)
         try:

@@ -2314,8 +2314,9 @@ class SecuritySettingsTab(QWidget):
                 QMessageBox.warning(self,'Required','Enter current PIN to change it.'); return
             if not verify_superadmin_pin(curr, self.api, self, log_attempt=True):
                 return
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if set_superadmin_pin(new, self.api):
-            QMessageBox.information(self,'✓ Saved','Super-Admin PIN updated.')
+            action_ok(self, 'Super-Admin PIN updated.')
             self._current.clear(); self._new.clear(); self._confirm.clear()
         else:
-            QMessageBox.critical(self,'Error','Failed to save PIN.')
+            action_fail(self, 'Failed to save PIN.')

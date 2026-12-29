@@ -1,7 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
@@ -111,10 +110,10 @@ function BulkProductsPage() {
     const text = await file.text();
     const res = await POST<{ success?: boolean; error?: string; updated?: number }>("/products/bulk/import", { csv: text });
     if (!res?.success) {
-      toast.error(res?.error || "The CSV was not imported.");
+      notifyError(res?.error || "The CSV was not imported.");
       return;
     }
-    toast.success(`Imported ${res.updated || 0} product(s).`);
+    notifySuccess(`Imported ${res.updated || 0} product(s).`);
     void qc.invalidateQueries({ queryKey: ["bulk-products"] });
   }
 

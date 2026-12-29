@@ -1146,7 +1146,8 @@ class _CreatePane(QWidget):
             StateResetManager.reset_consumption(self)
             return
         if res.get('error'):
-            QMessageBox.critical(self, 'Save Failed', res['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, res['error'])
             return
         self._client_token = ''
 
@@ -1163,7 +1164,8 @@ class _CreatePane(QWidget):
                 f"Reference {ref}\nTotal cost: {cur} {float(res.get('total_cost') or 0):,.2f}\n"
                 f"Stock has been reduced."
             )
-        QMessageBox.information(self, 'Consumption Saved', saved_text)
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, saved_text)
         from desktop.utils.state_reset import StateResetManager
         StateResetManager.reset_consumption(self)
 
@@ -1647,10 +1649,11 @@ class _HistoryPane(QWidget):
         except Exception as e:
             QMessageBox.critical(self, 'Void Failed', str(e))
             return
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if res.get('error'):
-            QMessageBox.critical(self, 'Void Failed', res['error'])
+            action_fail(self, res['error'])
             return
-        QMessageBox.information(self, 'Voided', 'Consumption voided and stock restored.')
+        action_ok(self, 'Consumption voided and stock restored.')
         self.refresh()
 
     def _request_void(self, cid):

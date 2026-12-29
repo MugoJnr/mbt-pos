@@ -3512,8 +3512,11 @@ class MainWindow(QMainWindow):
 
     def _apply_shop_revision(self, revision: int):
         previous = getattr(self, '_shop_revision', None)
-        self._shop_revision = revision
-        if previous is None or revision == previous:
+        pending = bool(getattr(self, '_shop_refresh_pending', False))
+        if previous is None:
+            self._shop_revision = revision
+            return
+        if revision == previous and not pending:
             if getattr(self, '_sales_refresh_pending', False):
                 sales = (getattr(self, '_tabs', {}) or {}).get('sales')
                 if sales is not None and not getattr(sales, 'cart', None):
@@ -3524,37 +3527,48 @@ class MainWindow(QMainWindow):
                     except Exception:
                         pass
             return
-        dash = (getattr(self, '_tabs', {}) or {}).get('dashboard')
-        if dash is not None and hasattr(dash, '_refresh_pending_banner'):
-            try:
-                dash._refresh_pending_banner()
-            except Exception:
-                pass
+        if revision != previous:
+            dash = (getattr(self, '_tabs', {}) or {}).get('dashboard')
+            if dash is not None and hasattr(dash, '_refresh_pending_banner'):
+                try:
+                    dash._refresh_pending_banner()
+                except Exception:
+                    pass
         tid = getattr(self, '_active_tab_id', None)
         tab = (getattr(self, '_tabs', {}) or {}).get(tid)
         if tab is None:
+            self._shop_revision = revision
+            self._shop_refresh_pending = False
             return
         if self._shop_view_is_busy(tab):
+            self._shop_refresh_pending = True
+            self._shop_revision_target = revision
             return
         if tid == 'sales' and getattr(tab, 'cart', None):
             self._sales_refresh_pending = True
-            return
-        if tid == 'settings':
-            return
-        if tid == 'dashboard':
-            try:
-                if hasattr(tab, 'load_if_visible'):
-                    tab.load_if_visible()
-            except Exception:
-                pass
+            self._shop_refresh_pending = True
+            self._shop_revision_target = revision
             return
         try:
-            if hasattr(tab, 'refresh'):
+            if tid == 'dashboard' and hasattr(tab, 'load_if_visible'):
+                tab.load_if_visible()
+            elif hasattr(tab, 'refresh'):
                 tab.refresh()
             elif hasattr(tab, 'load_if_visible'):
                 tab.load_if_visible()
         except Exception:
-            pass
+            self._shop_refresh_pending = True
+            self._shop_revision_target = revision
+            return
+        self._shop_revision = revision
+        self._shop_refresh_pending = False
+        self._sales_refresh_pending = False
+
+    def _retry_pending_shop_refresh(self):
+        if not getattr(self, '_shop_refresh_pending', False):
+            return
+        target = int(getattr(self, '_shop_revision_target', getattr(self, '_shop_revision', 0)) or 0)
+        self._apply_shop_revision(target)
 
     def _poll_shop_revision(self):
         """Read the change counter off the UI thread so a locked DB cannot freeze the till."""
@@ -3585,6 +3599,14 @@ class MainWindow(QMainWindow):
                     )
                     timer = self._shop_revision_apply
                 timer.start(400)
+                retry = getattr(self, '_shop_refresh_retry', None)
+                if retry is None:
+                    self._shop_refresh_retry = QTimer(self)
+                    self._shop_refresh_retry.setInterval(500)
+                    self._shop_refresh_retry.timeout.connect(self._retry_pending_shop_refresh)
+                    retry = self._shop_refresh_retry
+                if not retry.isActive():
+                    retry.start()
             try:
                 from desktop.utils.qt_dispatch import run_on_ui_thread
                 run_on_ui_thread(_done)

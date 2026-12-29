@@ -1164,9 +1164,11 @@ class DeliveryReceiptDialog(QDialog):
         if not ok:
             return
         res = self.api.update_stock_receipt_header(self.receipt.get('id'), reference=reference)
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not res or not res.get('success'):
-            QMessageBox.warning(self, 'Edit', (res or {}).get('error', 'Could not edit the delivery.'))
+            action_fail(self, (res or {}).get('error', 'Could not edit the delivery.'))
             return
+        action_ok(self, res.get('message') or 'Delivery details saved.')
         self._reload()
 
     def _backdate(self):
@@ -1227,10 +1229,11 @@ class DeliveryReceiptDialog(QDialog):
         if not ok or not reason.strip():
             return
         res = self.api.request_delivery_action(self.receipt.get('id'), 'void', reason.strip())
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not res or not res.get('success'):
-            QMessageBox.warning(self, 'Request', (res or {}).get('error', 'Could not send the request.'))
+            action_fail(self, (res or {}).get('error', 'Could not send the request.'))
             return
-        QMessageBox.information(self, 'Request', 'Void request sent. Nothing is reversed until an admin approves it.')
+        action_ok(self, 'Void request sent. Nothing is reversed until an admin approves it.')
 
     def _return_line(self):
         from PyQt5.QtWidgets import QInputDialog

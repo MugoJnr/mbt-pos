@@ -919,10 +919,11 @@ class _MoneyPage(QWidget):
             'amount': amt.value(),
             'description': desc.text(),
         })
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if res.get('error'):
-            QMessageBox.warning(self, 'Transfer', res['error'])
+            action_fail(self, res['error'])
         else:
-            QMessageBox.information(self, 'Transfer', f"Posted {res.get('transfer_number')}")
+            action_ok(self, f"Posted {res.get('transfer_number') or 'transfer'}")
             self.refresh()
 
 
@@ -1768,8 +1769,11 @@ class _ExpensesPage(QWidget):
             'vendor_name': vendor.text(),
             'expense_date': (cur.get('expense_date') or '')[:10] or None,
         })
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if res.get('error'):
-            QMessageBox.warning(self, 'Expense', res['error'])
+            action_fail(self, res['error'])
+        else:
+            action_ok(self, 'Expense updated.')
         self.refresh()
 
     def _delete(self):
@@ -1783,8 +1787,11 @@ class _ExpensesPage(QWidget):
         if not ok:
             return
         res = self.p.api.accounting_delete_expense(self._ids[row], reason)
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if res.get('error'):
-            QMessageBox.warning(self, 'Delete', res['error'])
+            action_fail(self, res['error'])
+        else:
+            action_ok(self, 'Expense deleted.')
         self.refresh()
 
 
@@ -1827,11 +1834,11 @@ class _TransfersPage(QWidget):
             'amount': self._amt.value(),
             'description': self._desc.text(),
         })
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if res.get('error'):
-            QMessageBox.warning(self, 'Transfer', res['error'])
+            action_fail(self, res['error'])
         else:
-            QMessageBox.information(
-                self, 'Transfer', f"Posted {res.get('transfer_number')}")
+            action_ok(self, f"Posted {res.get('transfer_number') or 'transfer'}")
             self._amt.setValue(0)
 
 

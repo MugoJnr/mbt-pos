@@ -302,11 +302,12 @@ class AudioSettingsPanel(QWidget):
 
     def apply_and_save(self):
         ok = self.save_silent()
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if ok:
             self.audio.play('success')
-            QMessageBox.information(self, 'Audio', 'Audio settings saved.')
+            action_ok(self, 'Audio settings saved.')
         else:
-            QMessageBox.warning(self, 'Audio', 'Could not save audio settings.')
+            action_fail(self, 'Could not save audio settings.')
 
     def _restore(self):
         self.audio.restore_defaults()

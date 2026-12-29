@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { toast } from "sonner";
 import { Button, Input } from "@/components/ui-kit";
 import { GET, POST, getUser } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 
 type Receipt = {
   id: number;
@@ -60,10 +60,10 @@ export function DeliveryActions({
     try {
       const saved = await POST<any>(path, body);
       if (!saved?.success) {
-        toast.error(saved?.error || "That was not saved.", { icon: "✕" });
+        notifyError(saved?.error || "That was not saved.");
         return;
       }
-      toast.success("Saved.", { icon: "✓" });
+      notifySuccess("Saved.");
       setPin("");
       setReason("");
       setQty("");
@@ -90,11 +90,11 @@ export function DeliveryActions({
               const amount = Number(payAmount);
               // 3.1.116: say why nothing happened instead of doing nothing.
               if (!receipt.supplier_id) {
-                toast.error("This delivery has no supplier, so a payment cannot be recorded here.");
+                notifyError("This delivery has no supplier, so a payment cannot be recorded here.");
                 return;
               }
               if (!Number.isFinite(amount) || amount <= 0) {
-                toast.error("Enter the payment amount, for example 1500.");
+                notifyError("Enter the payment amount, for example 1500.");
                 return;
               }
               void run("/supplier-payments", {
@@ -154,11 +154,11 @@ export function DeliveryActions({
                 disabled={busy}
                 onClick={() => {
                   if (!productId) {
-                    toast.error("Choose the product to return to the supplier.");
+                    notifyError("Choose the product to return to the supplier.");
                     return;
                   }
                   if (!(Number(qty) > 0)) {
-                    toast.error("Enter how many to return, for example 1 or 2.5.");
+                    notifyError("Enter how many to return, for example 1 or 2.5.");
                     return;
                   }
                   void run(`/stock-receipts/${receipt.id}/lines/${productId}/return`, { quantity: Number(qty), reason, pin, pin_username: pinUser.trim() });

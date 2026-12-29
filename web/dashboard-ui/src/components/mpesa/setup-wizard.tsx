@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { toast } from "sonner";
 import { Badge, Button, Card, Input } from "@/components/ui-kit";
 import { POST, PUT } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import {
   SANDBOX_TEST_PHONE,
   baseUrlProblems,
@@ -148,7 +148,7 @@ export function MpesaSetupWizard({
   function next() {
     const err = stepError(step);
     if (err) {
-      toast.error(err);
+      notifyError(err);
       return;
     }
     setStep((s) => Math.min(WIZARD_STEPS.length - 1, s + 1));
@@ -184,7 +184,7 @@ export function MpesaSetupWizard({
       const err = stepError(i);
       if (err) {
         setStep(i);
-        toast.error(err);
+        notifyError(err);
         return;
       }
     }
@@ -196,11 +196,11 @@ export function MpesaSetupWizard({
     // Clear the secret inputs right away: they are never kept in the browser.
     setForm((f) => ({ ...f, consumer_key: "", consumer_secret: "", passkey: "" }));
     if (!result || result.error) {
-      toast.error(result?.error || "The profile was not saved.");
+      notifyError(result?.error || "The profile was not saved.");
       return;
     }
     setSaved(result);
-    toast.success("Saved. The keys are stored encrypted on the shop computer and are not shown again.");
+    notifySuccess("Saved. The keys are stored encrypted on the shop computer and are not shown again.");
     setStep(7);
     onDone();
   }
@@ -212,45 +212,45 @@ export function MpesaSetupWizard({
       if (kind === "auth") {
         const r = await POST<Record<string, any>>("/mpesa/profiles/" + saved.id + "/authenticate", {});
         setAuthMsg(r?.error ? "✗ " + r.error : "✓ " + (r?.message || "Safaricom accepted the keys."));
-        if (r?.error) toast.error(r.error);
-        else toast.success(r?.message || "Connection OK");
+        if (r?.error) notifyError(r.error);
+        else notifySuccess(r?.message || "Connection OK");
       } else if (kind === "test") {
         let phone = testPhone.trim();
         if (phone) {
           const check = checkKenyanPhone(phone);
           if (!check.ok) {
-            toast.error(check.error);
+            notifyError(check.error);
             return;
           }
           phone = check.msisdn;
         } else if (saved.environment === "production") {
-          toast.error("Enter your own phone number for the KES 1 production test.");
+          notifyError("Enter your own phone number for the KES 1 production test.");
           return;
         }
         const r = await POST<MpesaPayment>("/mpesa/profiles/" + saved.id + "/test-stk", { phone, idempotency_key: crypto.randomUUID() });
-        if (!r || r.error) toast.error(r?.error || "The test prompt was not sent.");
+        if (!r || r.error) notifyError(r?.error || "The test prompt was not sent.");
         else setTestPayment(r);
       } else if (kind === "activate") {
         const r = await POST<MpesaProfile>("/mpesa/profiles/" + saved.id + "/activate", { make_default: true });
-        if (!r || r.error) toast.error(r?.error || "Not turned on.");
+        if (!r || r.error) notifyError(r?.error || "Not turned on.");
         else {
           setSaved(r);
-          toast.success("M-Pesa phone prompts are on for this shop.");
+          notifySuccess("M-Pesa phone prompts are on for this shop.");
         }
       } else if (kind === "c2b") {
         const force = saved.environment === "production" && saved.c2b_registered
           ? window.confirm("Production C2B addresses can be registered once. Only continue if you deleted them in the Daraja portal first.")
           : false;
         const r = await POST<Record<string, any>>("/mpesa/profiles/" + saved.id + "/register-c2b", { response_type: "Completed", force });
-        if (!r || r.error) toast.error(r?.error || "C2B addresses were not registered.");
-        else toast.success("C2B addresses registered with Safaricom.");
+        if (!r || r.error) notifyError(r?.error || "C2B addresses were not registered.");
+        else notifySuccess("C2B addresses registered with Safaricom.");
       } else if (kind === "rotate") {
         if (!window.confirm("Make a new secret callback address? Register C2B again afterwards (production: delete the old URLs in the Daraja portal first).")) return;
         const r = await PUT<MpesaProfile>("/mpesa/profiles/" + saved.id, { rotate_callback_token: true });
-        if (!r || r.error) toast.error(r?.error || "Not changed.");
+        if (!r || r.error) notifyError(r?.error || "Not changed.");
         else {
           setSaved(r);
-          toast.success("New callback address made.");
+          notifySuccess("New callback address made.");
         }
       }
       onDone();
@@ -431,7 +431,7 @@ export function MpesaSetupWizard({
         <div className="flex justify-between pt-2">
           <Button type="button" variant="secondary" disabled={step === 0} onClick={() => setStep((s) => Math.max(0, s - 1))}>Back</Button>
           {manualDone ? (
-            <Button type="button" variant="primary" onClick={() => { toast.success("Manual M-Pesa is ready. Set the receipt Till/Paybill in Settings."); onClose(); }}>Finish (manual only)</Button>
+            <Button type="button" variant="primary" onClick={() => { notifySuccess("Manual M-Pesa is ready. Set the receipt Till/Paybill in Settings."); onClose(); }}>Finish (manual only)</Button>
           ) : step < WIZARD_STEPS.length - 1 ? (
             <Button type="button" variant="primary" onClick={next}>Next</Button>
           ) : (

@@ -44,11 +44,17 @@ def run_shop_action(
                 total = int(payload.get("total") or 0)
                 action_partial(parent, f"Approved {approved} of {total}. Some requests were not saved.")
                 if on_success:
-                    on_success(payload)
+                    try:
+                        on_success(payload)
+                    except RuntimeError:
+                        pass
             else:
                 action_ok(parent, success)
                 if on_success:
-                    on_success(payload)
+                    try:
+                        on_success(payload)
+                    except RuntimeError:
+                        pass
         finally:
             set_busy(parent, False, widgets)
             if on_done:

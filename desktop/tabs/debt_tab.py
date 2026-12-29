@@ -1384,7 +1384,8 @@ class _CollectPaymentDialog(QDialog):
                        f"Amount Paid: {_fmt(amt, cur)}\n"
                        f"Balance After: {_fmt(bal_after, cur)}\n\n"
                        f"{'PAID IN FULL' if status == 'paid' else f'Remaining: {_fmt(bal_after, cur)}'}")
-                QMessageBox.information(self, 'Payment Recorded ?', msg)
+                from desktop.utils.quiet_ui import action_ok
+                action_ok(self, msg)
                 try:
                     from desktop.utils.state_reset import StateResetManager
                     StateResetManager.reset_debt_payment(self)

@@ -2,11 +2,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
-import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, EmptyState, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST, POST_LONG } from "@/lib/api";
-import { actionFailed, notifyError, notifySuccess } from "@/lib/action-feedback";
+import { actionFailed, notifyError, notifyPartial, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { KES } from "@/lib/format";
 import {
@@ -83,10 +82,10 @@ function RepairForm({ issue, onDone }: { issue: Issue; onDone: () => void }) {
     );
     setBusy(false);
     if (!result || result.error || result.success === false) {
-      toast.error(result?.error || "The correction was not saved.");
+      notifyError(result?.error || "The correction was not saved.");
       return;
     }
-    toast.success(result.resolved ? "Corrected. The issue is resolved." : (result.note || "Saved. The issue is being checked again."));
+    notifySuccess(result.resolved ? "Corrected. The issue is resolved." : (result.note || "Saved. The issue is being checked again."));
     onDone();
   }
   return (
@@ -278,7 +277,7 @@ function ProblemBlock({
   async function submit() {
     const built = buildGroupRepair(problem, draft);
     if ("error" in built) {
-      toast.error(built.error);
+      notifyError(built.error);
       return;
     }
     setBusy(true);
@@ -289,15 +288,15 @@ function ProblemBlock({
     setBusy(false);
     const message = resultMessage(result || {});
     if (message.ok) {
-      toast.success(message.text);
+      notifySuccess(message.text);
       setDraft(emptyDraft());
       onDone();
-    } else toast.error(message.text);
+    } else notifyError(message.text);
   }
 
   async function dismissOrSnooze(kind: "dismiss" | "snooze") {
     if (reason.trim().length < 3) {
-      toast.error("Enter a reason first.");
+      notifyError("Enter a reason first.");
       return;
     }
     const result = await POST<{ error?: string; applied?: number[]; skipped?: { reason: string }[] }>(
@@ -305,14 +304,15 @@ function ProblemBlock({
       { rule_code: problem.rule_code, reason, days: 3, issue_ids: chosenIssueIds(problem, draft) },
     );
     if (!result || result.error) {
-      toast.error(result?.error || "Not saved.");
+      notifyError(result?.error || "Not saved.");
       return;
     }
     const skipped = result.skipped?.length || 0;
-    toast.success(
+    const summary =
       `${kind === "dismiss" ? "Dismissed" : "Snoozed for 3 days"} ${result.applied?.length || 0}.` +
-        (skipped ? ` ${skipped} left alone because they also affect another product.` : ""),
-    );
+      (skipped ? ` ${skipped} left alone because they also affect another product.` : "");
+    if (skipped) notifyPartial(summary);
+    else notifySuccess(summary);
     setReason("");
     onDone();
   }
@@ -610,11 +610,11 @@ function BulkCostBackfill({ onDone }: { onDone: () => void }) {
     try {
       const res = await POST<BulkResult>("/products/cost-backfill/bulk", {});
       if (!res || res.error || res.success === false) {
-        toast.error(res?.error || "The buying prices were not applied.");
+        notifyError(res?.error || "The buying prices were not applied.");
         return;
       }
       setResult(res);
-      toast.success(res.message || "Costs updated.");
+      notifySuccess(res.message || "Costs updated.");
       await qc.invalidateQueries({ queryKey: ["bulk-cost-backfill"] });
       await qc.invalidateQueries({ queryKey: ["issues"] });
       await qc.invalidateQueries({ queryKey: ["products"] });
@@ -877,9 +877,9 @@ function IssuesPage() {
   const dismiss = useMutation({
     mutationFn: (id: number) => POST(`/issues/${id}/dismiss`, { reason }),
     onSuccess: (res: { error?: string; success?: boolean }) => {
-      if (res?.error) toast.error(res.error);
+      if (res?.error) notifyError(res.error);
       else {
-        toast.success("Dismissed. It stays dismissed until the evidence changes.");
+        notifySuccess("Dismissed. It stays dismissed until the evidence changes.");
         setReason("");
         refresh();
       }
@@ -888,9 +888,9 @@ function IssuesPage() {
   const snooze = useMutation({
     mutationFn: (id: number) => POST(`/issues/${id}/snooze`, { days: 3, reason }),
     onSuccess: (res: { error?: string }) => {
-      if (res?.error) toast.error(res.error);
+      if (res?.error) notifyError(res.error);
       else {
-        toast.success("Snoozed for 3 days. It is not resolved.");
+        notifySuccess("Snoozed for 3 days. It is not resolved.");
         setReason("");
         refresh();
       }

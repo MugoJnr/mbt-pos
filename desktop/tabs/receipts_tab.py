@@ -574,7 +574,10 @@ class ReceiptDetailDialog(QDialog):
         result = self.api.void_sale(
             self._sale_id(), reason.strip(), pin=pin, pin_username=pin_username,
         )
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if result.get("error"):
             self._copy_state.setText(result["error"])
+            action_fail(self, result["error"])
             return
         self._copy_state.setText("Receipt voided.")
+        action_ok(self, "Receipt voided.")

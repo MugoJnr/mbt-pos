@@ -359,10 +359,14 @@ function ReceiptsPage() {
                             try {
                               const data = await POST<any>("/sales/void-request", { sale_id: open.id, reason: requestReason.trim() });
                               if (!data || data.error || data.success === false) {
-                                setRequestMsg(data?.error || "The request was not saved.");
+                                const reason = data?.error || "The request was not saved.";
+                                setRequestMsg(reason);
+                                notifyError(reason);
                                 return;
                               }
-                              setRequestMsg(data.duplicate ? "This request is already open." : "Request saved. The receipt is still completed.");
+                              const saved = data.duplicate ? "This request is already open." : "Request saved. The receipt is still completed.";
+                              setRequestMsg(saved);
+                              notifySuccess(saved);
                               setRequestOpen(false);
                               qc.invalidateQueries({ queryKey: ["receipt", open.kind, open.id] });
                             } finally {

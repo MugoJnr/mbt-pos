@@ -2,10 +2,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Search, Trash2 } from "lucide-react";
-import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { DEL, GET, POST, PUT } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 
 export const Route = createFileRoute("/notes")({
   component: Notes,
@@ -64,9 +64,9 @@ function Notes() {
     },
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["notes"] });
-      toast.success("Note created");
+      notifySuccess("Note created");
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => notifyError(e.message),
   });
 
   const save = useMutation({
@@ -81,9 +81,9 @@ function Notes() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["notes"] });
-      toast.success("Saved");
+      notifySuccess("Saved");
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => notifyError(e.message),
   });
 
   const remove = useMutation({
@@ -95,9 +95,9 @@ function Notes() {
     onSuccess: () => {
       setActive(null);
       qc.invalidateQueries({ queryKey: ["notes"] });
-      toast.success("Deleted");
+      notifySuccess("Deleted");
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => notifyError(e.message),
   });
 
   return (
