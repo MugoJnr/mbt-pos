@@ -5,6 +5,9 @@ decides which installer files to keep and which short line to show.
 """
 from __future__ import annotations
 
+import os
+import re
+
 MIN_INSTALLER_BYTES = 1_000_000
 # A real NSIS setup is about 62 MB and will grow. The old 60_000_000 byte
 # cutoff treated that file as a broken one-file build and deleted it.
@@ -45,6 +48,57 @@ def cached_installer_action(size: int, version: str, current: str, blocked) -> s
     if nbytes > MAX_INSTALLER_BYTES:
         return 'drop_huge'
     return 'keep'
+
+
+_INSTALLER_VERSION_RE = re.compile(r'_v([\d.]+)\.exe$', re.IGNORECASE)
+
+
+def installer_version_from_path(path: str) -> str:
+    """Return 3.1.121 from MBT_POS_Setup_v3.1.121.exe, or '' when unnamed."""
+    name = os.path.basename(str(path or ''))
+    match = _INSTALLER_VERSION_RE.search(name)
+    return match.group(1) if match else ''
+
+
+def installer_matches_version(path: str, version: str) -> bool:
+    """True when the setup file is unnamed or named for this exact release."""
+    want = str(version or '').lstrip('vV').strip()
+    got = installer_version_from_path(path)
+    if not want:
+        return False
+    if not got:
+        return True
+    return _parse_version(got) == _parse_version(want)
+
+
+def download_status_for_release(progress: dict | None, available: str, installed: str) -> dict:
+    """Keep till download status only when it belongs to the newest published release.
+
+    A completed 3.1.121 download must not stay on screen after 3.1.122 is
+    published. Progress for the running build or older is leftover as well.
+    """
+    idle = {
+        'kind': 'till', 'state': 'idle', 'percent': None,
+        'version': '', 'message': '',
+    }
+    data = dict(progress or {})
+    state = str(data.get('state') or 'idle')
+    version = str(data.get('version') or '')
+    if state == 'idle' or not version:
+        return {
+            'kind': 'till',
+            'state': state if state else 'idle',
+            'percent': data.get('percent'),
+            'version': version,
+            'message': str(data.get('message') or ''),
+            'written': data.get('written') or 0,
+            'expected': data.get('expected') or 0,
+        }
+    if not is_newer_release(version, installed):
+        return idle
+    if available and is_newer_release(available, version):
+        return idle
+    return data
 
 
 def is_newer_release(candidate: str, running: str) -> bool:

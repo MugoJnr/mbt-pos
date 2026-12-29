@@ -43,7 +43,7 @@ import { useTheme } from "./theme";
 import { useAuth } from "@/lib/auth";
 import { GET, POST } from "@/lib/api";
 import { installWheelScroll, scrollInterval } from "@/lib/wheel-scroll";
-import { updateSessionCopy } from "@/lib/update-session";
+import { tillBannerModel, updateSessionCopy } from "@/lib/update-session";
 import { KES } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { BrandLogo } from "@/components/brand/BrandLogo";
@@ -626,13 +626,10 @@ function TillUpdateNotice() {
     retry: 0,
   });
   const data = updateQ.data;
-  const download = data?.till_download;
-  const downloadState = download?.state || "idle";
-  const active = ["downloading", "verifying", "failed", "complete", "installing", "waiting_idle", "restarting", "requested"].includes(downloadState);
-  const available = data?.state === "available" && !active;
-  const state = active ? downloadState : available ? "available" : "idle";
-  const version = download?.version || data?.available_version || "";
-  const view = updateSessionCopy(state, version, download?.percent, download?.message || data?.action || "");
+  const banner = tillBannerModel(data);
+  const downloadState = banner.downloadState;
+  const version = banner.version;
+  const view = updateSessionCopy(banner.state, version, banner.percent, banner.detail);
   if (!view.visible && !(canInstall && data?.state === "available")) return null;
   return (
     <div

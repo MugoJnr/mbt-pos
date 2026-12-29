@@ -1,8 +1,8 @@
 {
-    "version": "3.1.122",
-    "build": "RC-2026-12-28-v3.1.122",
-    "released": "2026-12-28",
-    "release_notes": "Missing sale journals post even when older receipts stored original_total as 0. Duplicate cost of goods from an old sale journal plus a later cost correction can be previewed and repaired. Trial balance date filters now apply. Cost corrections no longer post COGS the sale journal already recorded.",
+    "version": "3.1.123",
+    "build": "RC-2026-12-29-v3.1.123",
+    "released": "2026-12-29",
+    "release_notes": "The till and the web dashboard always offer the newest published release. An older installer that finished downloading earlier is discarded when a newer version is available, and the dashboard banner shows that newest version and its download progress.",
     "checksum_sha256": "",
-    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.122/MBT_POS_Setup.exe"
+    "download_url": "https://github.com/MugoJnr/mbt-pos-releases/releases/download/v3.1.123/MBT_POS_Setup.exe"
 }

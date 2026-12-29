@@ -20,6 +20,61 @@ export type UpdateSessionView = {
   visible: boolean;
 };
 
+function parseRelease(value: string): number[] | null {
+  const text = String(value || "").trim().replace(/^[vV]/, "");
+  if (!text) return null;
+  const parts = text.split(".");
+  if (parts.some((piece) => !/^\d+$/.test(piece))) return null;
+  const numbers = parts.slice(0, 3).map((piece) => Number(piece));
+  while (numbers.length < 3) numbers.push(0);
+  return numbers;
+}
+
+function isOlderRelease(left: string, right: string): boolean {
+  const a = parseRelease(left);
+  const b = parseRelease(right);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return false;
+}
+
+export type TillDownloadStatus = {
+  state?: string;
+  percent?: number | null;
+  message?: string;
+  version?: string;
+};
+
+export type TillUpdateStatus = {
+  state?: string;
+  message?: string;
+  available_version?: string;
+  action?: string;
+  till_download?: TillDownloadStatus;
+};
+
+/** Banner state for the newest published release, never a stale older download. */
+export function tillBannerModel(data: TillUpdateStatus | undefined) {
+  const availableVersion = data?.available_version || "";
+  const download = data?.till_download;
+  const downloadVersion = download?.version || "";
+  const staleDownload = Boolean(
+    availableVersion && downloadVersion && isOlderRelease(downloadVersion, availableVersion),
+  );
+  const downloadState = staleDownload ? "idle" : (download?.state || "idle");
+  const active = ["downloading", "verifying", "failed", "complete", "installing", "waiting_idle", "restarting", "requested"].includes(downloadState);
+  const available = data?.state === "available" && !active;
+  const state = active ? downloadState : available ? "available" : "idle";
+  const version = (!staleDownload && downloadVersion) || availableVersion || "";
+  const percent = staleDownload ? null : download?.percent;
+  const detail = staleDownload
+    ? (data?.action || "")
+    : (download?.message || data?.action || "");
+  return { state, version, percent, detail, downloadState, staleDownload, active, available };
+}
+
 export function updateSessionCopy(
   state: string,
   version = "",
