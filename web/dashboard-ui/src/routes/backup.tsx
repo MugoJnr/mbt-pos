@@ -4,6 +4,7 @@ import { HardDrive, Cloud, Play, CheckCircle2, XCircle } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, EmptyState, KpiCard, PageHeader, SectionTitle } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 
 export const Route = createFileRoute("/backup")({
   component: BackupPage,
@@ -18,7 +19,12 @@ function BackupPage() {
   });
   const runM = useMutation({
     mutationFn: () => POST("/backup/run", { reason: "manual_web" }),
-    onSuccess: () => {
+    onSuccess: (data) => {
+      if (!(data as { success?: boolean } | null)?.success) {
+        notifyError((data as { error?: string; detail?: string } | null)?.error || (data as { detail?: string } | null)?.detail || "Backup failed.");
+      } else {
+        notifySuccess("Backup saved.");
+      }
       qc.invalidateQueries({ queryKey: ["backup-status"] });
       qc.invalidateQueries({ queryKey: ["notifications"] });
     },

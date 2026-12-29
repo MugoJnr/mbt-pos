@@ -92,30 +92,32 @@ def soft_warn(parent, message: str) -> None:
 
 def action_ok(parent, message: str) -> None:
     """Non-blocking success with a green check. Never reports a write that did not commit."""
-    text = (message or "Saved.").strip()
-    if not text.startswith("✓"):
-        text = f"✓ {text}"
+    text = (message or "Saved.").strip().lstrip("✓").strip()
     info_toast(parent, text, tone="ok", ms=4000)
     try:
         win = parent.window() if parent is not None else None
         if win is not None and hasattr(win, "_set_status"):
-            win._set_status(text.replace("✓", "").strip()[:48])
+            win._set_status(text[:48])
     except Exception:
         pass
 
 
 def action_fail(parent, message: str) -> None:
     """Non-blocking failure with the reason. Never looks like success."""
-    text = (message or "The change was not saved.").strip()
-    if not text.startswith("✕"):
-        text = f"✕ {text}"
+    text = (message or "The change was not saved.").strip().lstrip("✕").strip()
     info_toast(parent, text, tone="err", ms=5500)
     try:
         win = parent.window() if parent is not None else None
         if win is not None and hasattr(win, "_set_status"):
-            win._set_status(text.replace("✕", "").strip()[:48])
+            win._set_status(text[:48])
     except Exception:
         pass
+
+
+def action_partial(parent, message: str) -> None:
+    """One amber summary when some items saved and others did not."""
+    text = (message or "Some changes were not saved.").strip()
+    info_toast(parent, text, tone="warn", ms=6500)
 
 
 def set_busy(parent, busy: bool, widgets=()) -> None:

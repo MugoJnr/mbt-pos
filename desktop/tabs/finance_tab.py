@@ -716,13 +716,14 @@ class _OverviewPage(QWidget):
         )
         if ask != QMessageBox.Yes:
             return
-        done = self.p.api.apply_sale_journal_backfill() or {}
-        if done.get('error'):
-            QMessageBox.warning(self, 'Sale journals', done['error'])
-            return
-        from desktop.utils.quiet_ui import action_ok
-        action_ok(self, done.get('message') or 'Journals posted.')
-        self.refresh()
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.p.api.apply_sale_journal_backfill() or {},
+            success='Journals posted.',
+            failure='The sale journals were not posted.',
+            on_success=lambda _done: self.refresh(),
+        )
 
     def _apply_cost_redate(self):
         info = self.p.api.cost_correction_redate_preview() or {}
@@ -740,13 +741,14 @@ class _OverviewPage(QWidget):
         )
         if ask != QMessageBox.Yes:
             return
-        done = self.p.api.apply_cost_correction_redate() or {}
-        if done.get('error'):
-            QMessageBox.warning(self, 'Cost correction dates', done['error'])
-            return
-        from desktop.utils.quiet_ui import action_ok
-        action_ok(self, done.get('message') or 'Dates moved.')
-        self.refresh()
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.p.api.apply_cost_correction_redate() or {},
+            success='Dates moved.',
+            failure='The cost-correction dates were not moved.',
+            on_success=lambda _done: self.refresh(),
+        )
 
     def _apply_duplicate_cogs(self):
         info = self.p.api.duplicate_cogs_repair_preview() or {}
@@ -765,13 +767,14 @@ class _OverviewPage(QWidget):
         )
         if ask != QMessageBox.Yes:
             return
-        done = self.p.api.apply_duplicate_cogs_repair() or {}
-        if done.get('error'):
-            QMessageBox.warning(self, 'Duplicate cost of goods', done['error'])
-            return
-        from desktop.utils.quiet_ui import action_ok
-        action_ok(self, done.get('message') or 'Duplicate cost repaired.')
-        self.refresh()
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.p.api.apply_duplicate_cogs_repair() or {},
+            success='Duplicate cost repaired.',
+            failure='The duplicate cost of goods was not repaired.',
+            on_success=lambda _done: self.refresh(),
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1219,7 +1222,8 @@ class _FinanceSettingsPage(QWidget):
                 QMessageBox.warning(self, 'Finance', res['error'])
                 return
             self.p._currency = code
-            QMessageBox.information(self, 'Finance', 'Settings saved.')
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, 'Finance settings saved.')
         except Exception as e:
             QMessageBox.warning(self, 'Finance', str(e))
 
@@ -1501,13 +1505,14 @@ class _JournalsPage(QWidget):
         )
         if ask != QMessageBox.Yes:
             return
-        done = self.p.api.apply_sale_journal_backfill() or {}
-        if done.get('error'):
-            QMessageBox.warning(self, 'Sale journals', done['error'])
-            return
-        from desktop.utils.quiet_ui import action_ok
-        action_ok(self, done.get('message') or 'Journals posted.')
-        self.refresh()
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.p.api.apply_sale_journal_backfill() or {},
+            success='Journals posted.',
+            failure='The sale journals were not posted.',
+            on_success=lambda _done: self.refresh(),
+        )
 
     def _apply_cost_redate(self):
         info = self.p.api.cost_correction_redate_preview() or {}
@@ -1522,13 +1527,14 @@ class _JournalsPage(QWidget):
         )
         if ask != QMessageBox.Yes:
             return
-        done = self.p.api.apply_cost_correction_redate() or {}
-        if done.get('error'):
-            QMessageBox.warning(self, 'Cost correction dates', done['error'])
-            return
-        from desktop.utils.quiet_ui import action_ok
-        action_ok(self, done.get('message') or 'Dates moved.')
-        self.refresh()
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.p.api.apply_cost_correction_redate() or {},
+            success='Dates moved.',
+            failure='The cost-correction dates were not moved.',
+            on_success=lambda _done: self.refresh(),
+        )
 
     def _apply_duplicate_cogs(self):
         info = self.p.api.duplicate_cogs_repair_preview() or {}
@@ -1543,13 +1549,14 @@ class _JournalsPage(QWidget):
         )
         if ask != QMessageBox.Yes:
             return
-        done = self.p.api.apply_duplicate_cogs_repair() or {}
-        if done.get('error'):
-            QMessageBox.warning(self, 'Duplicate cost of goods', done['error'])
-            return
-        from desktop.utils.quiet_ui import action_ok
-        action_ok(self, done.get('message') or 'Duplicate cost repaired.')
-        self.refresh()
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.p.api.apply_duplicate_cogs_repair() or {},
+            success='Duplicate cost repaired.',
+            failure='The duplicate cost of goods was not repaired.',
+            on_success=lambda _done: self.refresh(),
+        )
 
     def _detail(self):
         row = self._tbl.currentRow()
@@ -1597,14 +1604,16 @@ class _JournalsPage(QWidget):
             ],
         })
         if res.get('error'):
-            QMessageBox.warning(self, 'Journal', res['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, res['error'])
         else:
             try:
                 from desktop.utils.audio_manager import play as _audio_play
                 _audio_play('accounting_post')
             except Exception:
                 pass
-            QMessageBox.information(self, 'Journal', f"Posted {res.get('entry_number')}")
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, f"Journal posted · {res.get('entry_number') or ''}".strip(" ·"))
         self.refresh()
 
     def _reverse(self):
@@ -1716,7 +1725,11 @@ class _ExpensesPage(QWidget):
             'vendor_name': vendor.text(),
         })
         if res.get('error'):
-            QMessageBox.warning(self, 'Expense', res['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, res['error'])
+        else:
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, f"Expense saved · {res.get('expense_number') or ''}".strip(" ·"))
         self.refresh()
 
     def _edit(self):

@@ -262,7 +262,7 @@ logger = logging.getLogger(__name__)
 
 def get_db():
     if 'db' not in g:
-        g.db = sqlite3.connect(DB_PATH, timeout=8.0)
+        g.db = sqlite3.connect(DB_PATH, timeout=3.0)
         g.db.row_factory = sqlite3.Row
         configure_sqlite_connection(g.db)
         from desktop.utils.api_client import _ensure_permission_columns
@@ -3483,8 +3483,8 @@ def _centre_response(body: dict):
 @app.route('/api/shop-revision', methods=['GET'])
 @token_required
 def shop_revision_http():
-    from backend.shop_revision import read_shop_revision
-    return jsonify({'revision': int(read_shop_revision(get_db()) or 0)})
+    from backend.shop_revision import read_shop_revision_readonly
+    return jsonify({'revision': int(read_shop_revision_readonly(DB_PATH) or 0)})
 
 
 @app.route('/api/requests-centre', methods=['GET'])

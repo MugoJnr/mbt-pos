@@ -1756,9 +1756,12 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                     return;
                   }
                   if (!res?.success) {
-                    setRecvMsg(res?.error || "Could not receive that delivery.");
+                    const reason = res?.error || "Could not receive that delivery.";
+                    setRecvMsg(reason);
+                    notifyError(reason);
                     return;
                   }
+                  notifySuccess(res.duplicate ? "That delivery was already saved." : `Delivery ${res.receipt_number || ""} saved.`.trim());
                   recvTokenRef.current = "";
                   setRecvMsg(
                     res.duplicate
@@ -2466,7 +2469,7 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                       setNewPhoto(null);
                       setNewPhotoUrl("");
                       qc.invalidateQueries({ queryKey: ["products"] });
-                      toast.success("Product saved.");
+                      notifySuccess("Product saved.");
                     } finally {
                       setSavingProduct(false);
                     }

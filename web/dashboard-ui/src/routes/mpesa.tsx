@@ -9,6 +9,7 @@ import { MpesaStatusBanner } from "@/components/mpesa/status-banner";
 import { MpesaSetupWizard } from "@/components/mpesa/setup-wizard";
 import { MpesaMonitoring } from "@/components/mpesa/monitoring";
 import { GET, POST, PUT } from "@/lib/api";
+import { notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import type { MpesaProfile, MpesaStatus } from "@/lib/mpesa";
 
@@ -57,7 +58,7 @@ function MpesaCentre() {
   const check = async (id: string) => {
     const r = await POST<Record<string, any>>("/mpesa/profiles/" + id + "/authenticate", {});
     if (r?.error) toast.error(r.error);
-    else toast.success(r?.message || "Safaricom accepted the keys.");
+    else notifySuccess(r?.message || "Safaricom accepted the keys.");
     refresh();
   };
 

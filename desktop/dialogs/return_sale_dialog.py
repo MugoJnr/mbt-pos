@@ -245,13 +245,15 @@ class ReturnSaleDialog(QDialog):
             self.accept()
             return
         if res and res.get('success') and res.get('executed'):
-            info_toast(
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(
                 self,
                 f"Return recorded · {res.get('receipt_number') or 'ok'} · KSh {float(res.get('refund_total') or 0):,.2f}",
             )
             self.accept()
             return
-        QMessageBox.critical(self, 'Error', (res or {}).get('error', 'Return failed.'))
+        from desktop.utils.quiet_ui import action_fail
+        action_fail(self, (res or {}).get('error', 'Return failed.'))
 
 
 def prompt_return_sale(api, parent=None, receipt_prefill: str = '') -> bool:

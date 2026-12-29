@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST, PUT } from "@/lib/api";
-import { confirmShopAction, notifyError, notifySuccess } from "@/lib/action-feedback";
+import { actionFailed, confirmShopAction, notifyError, notifySuccess } from "@/lib/action-feedback";
 import { parseQuantity } from "@/lib/quantity";
 import { useAuth } from "@/lib/auth";
 import { loadQueue, queueStatusLine, requestQueueQuery, useQueueNotice } from "@/lib/queue-sync";
@@ -416,7 +416,8 @@ function BackdatingPage() {
                       const res = await POST<{ error?: string; status?: string }>(`/backdate-requests/${detail.id}/adjust-and-approve`, {
                         version: detail.version, pin, pin_username: pinUser,
                       });
-                      if (res?.error) notifyError(res.error);
+                      const failed = actionFailed(res);
+                      if (failed) notifyError(failed);
                       else {
                         notifySuccess("Stock was topped up and the sale was posted.");
                         await qc.invalidateQueries();

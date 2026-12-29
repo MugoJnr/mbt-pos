@@ -1696,7 +1696,14 @@ class _CustomerCollectDialog(QDialog):
             action_fail(self, result['error'])
             return
         from desktop.utils.quiet_ui import action_ok
-        action_ok(self, f"Payment recorded · {result.get('collection_receipt') or ''}".strip(" ·"))
+        cur = self.p._currency
+        lines = [
+            f"{item.get('invoice_number')} {_fmt(item.get('amount'), cur)} remaining {_fmt(item.get('balance_after'), cur)}"
+            for item in (result.get('allocations') or [])
+        ]
+        detail = " · ".join(lines[:4])
+        receipt = result.get('collection_receipt') or ''
+        action_ok(self, f"Payment recorded {receipt}. {detail}".strip())
         self.accept()
 
 

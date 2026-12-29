@@ -7,6 +7,7 @@ import { PaymentBreakdown } from "@/components/payment-breakdown";
 import { DateRangeField } from "@/components/date-range";
 import { Badge, Button, Card, Input, PageHeader, Select, Table } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
+import { actionFailed, notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { KES, shopTodayISO } from "@/lib/format";
 
@@ -407,11 +408,14 @@ function ReceiptsPage() {
                                 setVoidMsg(data?.message || "This sale already has money collected. Confirm to void it. The collected money is not refunded automatically.");
                                 return;
                               }
-                              if (!data || data.error || data.success === false) {
-                                setVoidMsg(data?.message || data?.error || "The receipt was not voided.");
+                              const failed = actionFailed(data);
+                              if (failed) {
+                                setVoidMsg(failed);
+                                notifyError(failed);
                                 return;
                               }
                               setVoidMsg("Receipt voided.");
+                              notifySuccess("Receipt voided.");
                               setVoidOpen(false);
                               qc.invalidateQueries({ queryKey: ["receipts"] });
                               qc.invalidateQueries({ queryKey: ["receipt", open.kind, open.id] });

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@/components/ui-kit";
 import { POST, getUser } from "@/lib/api";
-import { notifyError, notifySuccess, refreshShopQueries } from "@/lib/action-feedback";
+import { bulkOutcome, notifyError, notifyPartial, notifySuccess, refreshShopQueries } from "@/lib/action-feedback";
 
 /** Approve all pending (N) and Approve filtered (M), 3.1.113.
  * Every request still goes through its own single-approval checks on the
@@ -76,9 +76,10 @@ export function BulkApproveBar({ baseFilters, filters, filterLabel }: { baseFilt
       setResult(res);
       setConfirming(null);
       setPin("");
-      if (res.error) notifyError(res.error);
-      else if (res.failed_count) notifyError(`Approved ${res.approved_count || 0} of ${res.total || 0}. Some requests were not saved.`);
-      else notifySuccess(`Approved ${res.approved_count || 0} of ${res.total || 0}.`);
+      const outcome = bulkOutcome(res);
+      if (outcome.ok) notifySuccess(outcome.message);
+      else if (outcome.partial) notifyPartial(outcome.message);
+      else notifyError(outcome.message);
     } catch (err) {
       const reason = err instanceof Error ? err.message : "Nothing was approved.";
       setResult({ error: reason });

@@ -354,7 +354,7 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
     global _SCHEMA_READY
     db_path = get_db_path()
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    conn = sqlite3.connect(db_path, check_same_thread=False, timeout=8.0)
+    conn = sqlite3.connect(db_path, check_same_thread=False, timeout=3.0)
     conn.row_factory = sqlite3.Row
     configure_sqlite_connection(conn)
     # Always ensure schema exists (safe on existing DBs via CREATE IF NOT EXISTS)
@@ -9670,12 +9670,8 @@ class APIClient:
             db.close()
 
     def shop_revision(self) -> dict:
-        from backend.shop_revision import read_shop_revision
-        db = _db()
-        try:
-            return {'revision': int(read_shop_revision(db) or 0)}
-        finally:
-            db.close()
+        from backend.shop_revision import read_shop_revision_readonly
+        return {'revision': int(read_shop_revision_readonly(get_db_path()) or 0)}
 
     def quote_batch_override(self, product_id, picks, reason: str = '') -> dict:
         """Preview a chosen-batch sale. Does not take stock."""

@@ -1818,18 +1818,14 @@ class InventoryTab(QWidget):
             )
             if ask != QMessageBox.Yes:
                 return
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                done = self.api.apply_sale_journal_backfill()
-            finally:
-                QApplication.restoreOverrideCursor()
-            if done.get('error'):
-                QMessageBox.warning(dlg, 'Sale journals', done['error'])
-                return
-            QMessageBox.information(dlg, 'Sale journals', done.get('message') or 'Journals posted.')
-            dlg.accept()
-            self.refresh()
-            self._open_issues()
+            from desktop.utils.shop_action import run_shop_action
+            run_shop_action(
+                self,
+                lambda: self.api.apply_sale_journal_backfill() or {},
+                success='Journals posted.',
+                failure='The sale journals were not posted.',
+                on_success=lambda _done: (dlg.accept(), self.refresh(), self._open_issues()),
+            )
 
         def _apply_cost_redate():
             try:
@@ -1851,18 +1847,14 @@ class InventoryTab(QWidget):
             )
             if ask != QMessageBox.Yes:
                 return
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                done = self.api.apply_cost_correction_redate()
-            finally:
-                QApplication.restoreOverrideCursor()
-            if done.get('error'):
-                QMessageBox.warning(dlg, 'Cost correction dates', done['error'])
-                return
-            QMessageBox.information(dlg, 'Cost correction dates', done.get('message') or 'Dates moved.')
-            dlg.accept()
-            self.refresh()
-            self._open_issues()
+            from desktop.utils.shop_action import run_shop_action
+            run_shop_action(
+                self,
+                lambda: self.api.apply_cost_correction_redate() or {},
+                success='Dates moved.',
+                failure='The cost-correction dates were not moved.',
+                on_success=lambda _done: (dlg.accept(), self.refresh(), self._open_issues()),
+            )
 
         def _apply_duplicate_cogs():
             try:
@@ -1885,18 +1877,14 @@ class InventoryTab(QWidget):
             )
             if ask != QMessageBox.Yes:
                 return
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                done = self.api.apply_duplicate_cogs_repair()
-            finally:
-                QApplication.restoreOverrideCursor()
-            if done.get('error'):
-                QMessageBox.warning(dlg, 'Duplicate cost of goods', done['error'])
-                return
-            QMessageBox.information(dlg, 'Duplicate cost of goods', done.get('message') or 'Duplicate cost repaired.')
-            dlg.accept()
-            self.refresh()
-            self._open_issues()
+            from desktop.utils.shop_action import run_shop_action
+            run_shop_action(
+                self,
+                lambda: self.api.apply_duplicate_cogs_repair() or {},
+                success='Duplicate cost repaired.',
+                failure='The duplicate cost of goods was not repaired.',
+                on_success=lambda _done: (dlg.accept(), self.refresh(), self._open_issues()),
+            )
 
         sale_btn.clicked.connect(_apply_sale_journals)
         redate_btn.clicked.connect(_apply_cost_redate)
@@ -2072,16 +2060,12 @@ class InventoryTab(QWidget):
                     if saved.get('error'):
                         QMessageBox.warning(self, 'Photograph', saved['error'])
                 self.refresh()
-                # 3.1.115: say what a buying price fixed (past sales, shelf stock)
-                # and which batches keep their own selling price.
-                if res.get('cost_backfill') or (res.get('batch_prices') or {}).get('kept'):
-                    if res.get('message'):
-                        QMessageBox.information(self, 'Product saved', res['message'])
+                from desktop.utils.quiet_ui import action_ok
+                action_ok(self, res.get('message') or 'Product saved.')
                 self._offer_cost_fix(pid)
             else:
-                QMessageBox.critical(
-                    self, 'Could Not Update Product',
-                    (res or {}).get('error', 'Failed to update product.'))
+                from desktop.utils.quiet_ui import action_fail
+                action_fail(self, (res or {}).get('error', 'Failed to update product.'))
         except Exception as e:
             _log.exception('Edit product UI error')
             QMessageBox.critical(

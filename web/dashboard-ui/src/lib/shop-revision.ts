@@ -13,6 +13,7 @@ export function useShopRevisionSync(enabled: boolean) {
     queryFn: () => GET<{ revision?: number }>("/shop-revision"),
     enabled,
     refetchInterval: enabled ? SHOP_REVISION_REFRESH_MS : false,
+    retry: 0,
     refetchIntervalInBackground: false,
     staleTime: 0,
   });

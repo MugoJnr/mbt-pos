@@ -32,11 +32,19 @@ def run_shop_action(
         try:
             payload = result if isinstance(result, dict) else {}
             failed = (not payload) or payload.get("error") or payload.get("success") is False
+            partial = bool(payload.get("failed_count") or payload.get("failed"))
             if failed:
                 reason = str(payload.get("error") or payload.get("message") or failure)
                 action_fail(parent, reason)
                 if on_failure:
                     on_failure(payload)
+            elif partial:
+                from desktop.utils.quiet_ui import action_partial
+                approved = int(payload.get("approved_count") or payload.get("approved") or 0)
+                total = int(payload.get("total") or 0)
+                action_partial(parent, f"Approved {approved} of {total}. Some requests were not saved.")
+                if on_success:
+                    on_success(payload)
             else:
                 action_ok(parent, success)
                 if on_success:

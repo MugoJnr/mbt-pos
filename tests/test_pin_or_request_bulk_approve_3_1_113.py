@@ -489,17 +489,15 @@ class QtTests(BulkApproveTests):
             QTest.qWait(50)
             if not getattr(dialog, "_busy", False):
                 break
-        shown = (warned.call_args or informed.call_args)
-        if shown:
-            self.assertIn("Approved 1 of 2", shown[0][2])
-        else:
-            from desktop.utils.ui_polish import ToastNotification
-            texts = " ".join(
-                label.text()
-                for toast in list(ToastNotification._active)
-                for label in toast.findChildren(__import__("PyQt5.QtWidgets", fromlist=["QLabel"]).QLabel)
-            )
-            self.assertTrue("Approved" in texts or dialog.approve_all_btn.text() == "Approve all pending (4)")
+        from desktop.utils.ui_polish import ToastNotification
+        from PyQt5.QtWidgets import QLabel
+        texts = " ".join(
+            label.text()
+            for toast in list(ToastNotification._active)
+            for label in toast.findChildren(QLabel)
+        )
+        self.assertIn("Approved 1 of 2", texts)
+        self.assertNotIn("✓ ✓", texts)
         self.assertEqual(dialog.approve_all_btn.text(), "Approve all pending (4)")
         dialog._timer.stop()
         dialog.deleteLater()

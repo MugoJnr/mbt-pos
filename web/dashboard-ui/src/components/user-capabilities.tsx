@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@/components/ui-kit";
 import { GET, PUT, getUser } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 
 type Activity = { key: string; label: string; mode: "direct" | "admin_pin" | "request" | "pin_or_request"; locked_direct?: boolean; lock_reason?: string; override?: boolean };
 type Section = { tab: string; enabled: boolean; activities: Activity[] };
@@ -44,10 +45,13 @@ export function UserCapabilities({ account, onClose }: { account: any; onClose: 
     const saved = await PUT<any>(`/users/${account.id}`, body);
     setSaving("");
     if (!saved?.success) {
-      setMsg(saved?.error || "That change was not saved.");
+      const reason = saved?.error || "That change was not saved.";
+      setMsg(reason);
+      notifyError(reason);
       return;
     }
     setMsg("Saved.");
+    notifySuccess("Saved.");
     await qc.invalidateQueries({ queryKey: ["user-capabilities", account.id] });
     await qc.invalidateQueries({ queryKey: ["users"] });
   }
@@ -139,10 +143,14 @@ export function UserPermissionOverrides({ account }: { account: any }) {
     const saved = await PUT<any>(`/users/${account.id}`, { permission_override: { action: row.key, state } });
     setSaving("");
     if (!saved?.success) {
-      setMsg(saved?.error || "That permission was not changed.");
+      const reason = saved?.error || "That permission was not changed.";
+      setMsg(reason);
+      notifyError(reason);
       return;
     }
-    setMsg(`${row.label}: ${state === "inherit" ? "role default" : state}. Other staff were not changed.`);
+    const text = `${row.label}: ${state === "inherit" ? "role default" : state}. Other staff were not changed.`;
+    setMsg(text);
+    notifySuccess(text);
     await qc.invalidateQueries({ queryKey: ["permission-overrides", account.id] });
     await qc.invalidateQueries({ queryKey: ["user-capabilities", account.id] });
   }

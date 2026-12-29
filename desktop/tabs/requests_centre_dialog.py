@@ -79,6 +79,7 @@ class RequestsCentreDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
         self._busy = False
+        self._seen_revision = None
         self._timer.timeout.connect(self._refresh_quiet)
         self._timer.start()
         self._reload()
@@ -226,6 +227,14 @@ class RequestsCentreDialog(QDialog):
         """While this list is open, pick up a decision made on the web. A closed dialog does not poll."""
         if getattr(self, "_busy", False):
             return
+        try:
+            revision = int((self.api.shop_revision() or {}).get("revision") or 0)
+        except Exception:
+            revision = None
+        if revision is not None and revision == getattr(self, "_seen_revision", None):
+            return
+        if revision is not None:
+            self._seen_revision = revision
         self._reload(quiet=True)
 
     def _reload(self, quiet=False):
@@ -375,10 +384,8 @@ class RequestsCentreDialog(QDialog):
             self._reload()
             self._paint_decisions()
 
-        def _ok(result):
-            if result.get("failed_count"):
-                from desktop.utils.quiet_ui import action_fail
-                action_fail(self, self.bulk_result_text(result))
+        def _ok(_result):
+            return
 
         def _bulk_work():
             result = self.api.bulk_approve_requests(body) or {}
@@ -751,19 +758,38 @@ class RequestsCentreDialog(QDialog):
         source = str(item.get("source") or "")
         source_id = self._source_id()
         detail = self._current_detail or {}
-        if source == "backdate":
-            result = self.api.reject_backdate_request(source_id, reason, detail.get("version"))
-            message = "Rejected. No sale was posted."
-        elif source == "stock":
-            result = self.api.review_stock_adjustment(source_id, "rejected", reason)
-            message = "Rejected. Stock was not changed."
-        elif source == "delivery":
-            result = self.api.review_delivery_request(source_id, "reject", reason)
-            message = "Rejected. The supplier delivery was left unchanged."
-        else:
-            result = self.api.execute_approval(source_id, "reject", note=reason)
-            message = "Rejected. The sale and stock were left unchanged."
-        self._finish_decision(result, message, dialog)
+        if self._busy:
+            return
+        self._busy = True
+
+        def _work():
+            if source == "backdate":
+                return self.api.reject_backdate_request(source_id, reason, detail.get("version"))
+            if source == "stock":
+                return self.api.review_stock_adjustment(source_id, "rejected", reason)
+            if source == "delivery":
+                return self.api.review_delivery_request(source_id, "reject", reason)
+            return self.api.execute_approval(source_id, "reject", note=reason)
+
+        message = {
+            "backdate": "Rejected. No sale was posted.",
+            "stock": "Rejected. Stock was not changed.",
+            "delivery": "Rejected. The supplier delivery was left unchanged.",
+        }.get(source, "Rejected. The sale and stock were left unchanged.")
+
+        def _saved(_result):
+            if dialog is not None:
+                dialog.accept()
+            self._current_item = None
+            self._current_detail = None
+            self._reload()
+            self._paint_decisions()
+
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self, _work, success=message, failure="The request was not changed.",
+            on_success=_saved, on_done=lambda: setattr(self, "_busy", False),
+        )
 
     def _return_request(self, dialog=None):
         item = self._current_item
@@ -773,8 +799,29 @@ class RequestsCentreDialog(QDialog):
         if reason is None:
             return
         detail = self._current_detail or {}
-        result = self.api.return_backdate_request(self._source_id(), reason, detail.get("version"))
-        self._finish_decision(result, "Returned for correction. Nothing was posted.", dialog)
+        if self._busy:
+            return
+        self._busy = True
+        source_id = self._source_id()
+        version = detail.get("version")
+
+        def _saved(_result):
+            if dialog is not None:
+                dialog.accept()
+            self._current_item = None
+            self._current_detail = None
+            self._reload()
+            self._paint_decisions()
+
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            lambda: self.api.return_backdate_request(source_id, reason, version),
+            success="Returned for correction. Nothing was posted.",
+            failure="The request was not changed.",
+            on_success=_saved,
+            on_done=lambda: setattr(self, "_busy", False),
+        )
 
     def _withdraw(self, dialog=None):
         item = self._current_item

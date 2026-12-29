@@ -217,14 +217,58 @@ class InstantActionFeedbackTests(unittest.TestCase):
         self.assertIn("useShopRevisionSync", shell)
         main = (root / "desktop/main.py").read_text(encoding="utf-8")
         self.assertIn("_poll_shop_revision", main)
+        self.assertIn("_shop_view_is_busy", main)
+        api = (root / "web/dashboard-ui/src/lib/api.ts").read_text(encoding="utf-8")
+        self.assertIn("The shop did not confirm this change.", api)
+        self.assertIn("POST_LONG", api)
 
     def test_busy_timeout_allows_a_short_lock_wait(self):
         from mbt_paths import configure_sqlite_connection
         db = self.ac._db()
         timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
         db.close()
-        self.assertGreaterEqual(int(timeout), 8000)
+        self.assertEqual(int(timeout), 3000)
         self.assertTrue(callable(configure_sqlite_connection))
+
+    def test_revision_poll_does_not_wait_on_a_write_lock(self):
+        manager = self._login("manager")
+        holder = self.ac._db()
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("UPDATE products SET stock=stock WHERE id=?", (self.sugar,))
+        started = time.perf_counter()
+        response = self.client.get("/api/shop-revision", headers=manager)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        holder.rollback()
+        holder.close()
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertIn("revision", response.get_json())
+        self.assertLess(elapsed_ms, 800)
+
+    def test_audit_writes_do_not_bump_the_shop_counter(self):
+        from backend.shop_revision import read_shop_revision_readonly
+        before = read_shop_revision_readonly(self._db_path)
+        db = self.ac._db()
+        db.execute(
+            "INSERT INTO audit_log (user_id, username, action, module, details) VALUES (1, 'manager', 'QA', 'test', 'noise')"
+        )
+        db.commit()
+        db.close()
+        after = read_shop_revision_readonly(self._db_path)
+        self.assertEqual(after, before)
+
+    def test_settings_refresh_is_skipped_while_unsaved(self):
+        main = Path(ROOT, "desktop", "main.py").read_text(encoding="utf-8")
+        self.assertIn('if tid == \'settings\':', main)
+        self.assertIn("has_unsaved", main)
+        settings = Path(ROOT, "desktop", "tabs", "settings_tab.py").read_text(encoding="utf-8")
+        self.assertIn("def has_unsaved", settings)
+
+    def test_empty_success_body_is_not_treated_as_saved(self):
+        source = Path(ROOT, "web/dashboard-ui/src/lib/action-result.ts").read_text(encoding="utf-8")
+        self.assertIn("Object.keys(row).length === 0", source)
+        api = Path(ROOT, "web/dashboard-ui/src/lib/api.ts").read_text(encoding="utf-8")
+        self.assertIn("The shop did not confirm this change.", api)
+        self.assertNotIn("r.json().catch(() => ({}))", api)
 
 
 class TillToastFeedbackTests(unittest.TestCase):

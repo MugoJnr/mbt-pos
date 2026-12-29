@@ -15,6 +15,14 @@ _SKIP_TABLES = {
     "sqlite_stat2",
     "sqlite_stat3",
     "sqlite_stat4",
+    "audit_log",
+    "sync_queue",
+    "login_failures",
+    "pin_attempts",
+    "web_sessions",
+    "notifications",
+    "cloud_change_log",
+    "business_issue_events",
 }
 _INSTALLED = set()
 
@@ -99,11 +107,36 @@ def ensure_shop_revision(db) -> None:
 
 
 def read_shop_revision(db) -> int:
-    ensure_shop_revision(db)
-    row = db.execute("SELECT revision FROM shop_revision WHERE id=1").fetchone()
+    """Read the counter. Does not create tables or write."""
+    try:
+        row = db.execute("SELECT revision FROM shop_revision WHERE id=1").fetchone()
+    except sqlite3.Error:
+        return 0
     if not row:
         return 0
     try:
         return int(row[0] if not isinstance(row, sqlite3.Row) else row["revision"] or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def read_shop_revision_readonly(db_path: str) -> int:
+    """Lock-light poll: read-only URI, short busy timeout, no setup writes."""
+    path = str(db_path or "").replace("\\", "/")
+    if not path:
+        return 0
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=200")
+        conn.execute("PRAGMA query_only=ON")
+        return read_shop_revision(conn)
+    except sqlite3.Error:
+        return 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass

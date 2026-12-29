@@ -935,13 +935,16 @@ class ReceiveStockDialog(QDialog):
             delivery_extra=float(self._extra.value()),
         )
         if not res or not res.get('success'):
-            QMessageBox.critical(self, 'Error', (res or {}).get('error', 'Receive failed.'))
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, (res or {}).get('error', 'Receive failed.'))
             return
         if res.get('duplicate'):
-            info_toast(self, f"{res.get('receipt_number')} was already saved. Stock was not added again.")
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, f"{res.get('receipt_number')} was already saved. Stock was not added again.")
             full = self.api.get_stock_receipt(res.get('receipt_id')) if res.get('receipt_id') else res
         else:
-            info_toast(
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(
                 self,
                 f"{res.get('receipt_number')} · {len(res.get('lines') or self._lines)} products · {_money(res.get('grand_total'))}",
             )

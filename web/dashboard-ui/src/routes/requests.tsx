@@ -6,7 +6,7 @@ import { Button, Card, Input, PageHeader, Select } from "@/components/ui-kit";
 import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
 import { BulkApproveBar } from "@/components/bulk-approve";
 import { GET, POST, getUser } from "@/lib/api";
-import { confirmShopAction, notifyError } from "@/lib/action-feedback";
+import { actionFailed, confirmShopAction, notifyError } from "@/lib/action-feedback";
 import { loadQueue, queueStatusLine, requestQueueQuery, useQueueNotice } from "@/lib/queue-sync";
 import { KES } from "@/lib/format";
 
@@ -242,36 +242,36 @@ function RequestsCentrePage() {
     }
     setBusy(true);
     try {
-      let result: { error?: string; success?: boolean; message?: string; credit_payments_exist?: boolean } = {};
+      let result: { error?: string; success?: boolean; message?: string; credit_payments_exist?: boolean } | null = null;
       if (selected.source === "dated") {
-        result = (await POST(`/dated-actions/${selected.source_id}/${action}`, action === "approve" ? {} : { reason })) ?? {};
+        result = await POST(`/dated-actions/${selected.source_id}/${action}`, action === "approve" ? {} : { reason });
       } else if (selected.source === "backdate") {
-        result = (await POST(`/backdate-requests/${selected.source_id}/${action}`, action === "approve" ? {} : { reason })) ?? {};
+        result = await POST(`/backdate-requests/${selected.source_id}/${action}`, action === "approve" ? {} : { reason });
       } else if (selected.source === "delivery") {
-        result = (await POST(`/supplier-delivery-requests/${selected.source_id}`, {
+        result = await POST(`/supplier-delivery-requests/${selected.source_id}`, {
           decision: action === "approve" ? "approve" : "reject",
           note: reason,
           pin,
           pin_username: pinUser.trim(),
-        })) ?? {};
+        });
       } else if (selected.source === "stock") {
-        result = (await POST(`/stock-adjustment-requests/${selected.source_id}/review`, {
+        result = await POST(`/stock-adjustment-requests/${selected.source_id}/review`, {
           decision: action === "approve" ? "approved" : "rejected",
           pin,
           note: reason,
-        })) ?? {};
+        });
       } else {
-        result = (await POST(`/approvals/${selected.source_id}/${action}`, action === "approve" ? { pin, pin_username: pinUser.trim(), confirm_credit_payments: confirmCredit } : { note: reason })) ?? {};
+        result = await POST(`/approvals/${selected.source_id}/${action}`, action === "approve" ? { pin, pin_username: pinUser.trim(), confirm_credit_payments: confirmCredit } : { note: reason });
       }
       if (result?.credit_payments_exist && !confirmCredit) {
         setConfirmCredit(true);
         setDecisionError(result.message || result.error || "This sale already has money collected.");
         return;
       }
-      if (!result || result.error || result.success === false) {
-        const reason = result?.error || result?.message || "The request was not changed.";
-        setDecisionError(reason);
-        notifyError(reason);
+      const failed = actionFailed(result);
+      if (failed) {
+        setDecisionError(failed);
+        notifyError(failed);
         return;
       }
       setConfirmCredit(false);
