@@ -300,19 +300,26 @@ class ReportsTab(QWidget):
                 self._preset.set_value('custom')
 
     def on_show(self):
-        try:
-            from desktop.utils.auto_fill import AutoFillService
-            cfg = self.config_getter() or {}
-            AutoFillService.apply_reports_default_dates(self, cfg)
-        except Exception:
-            pass
-        # Guarantee To ≤ today (never a far-future default)
-        if self._e.date() > QDate.currentDate():
-            self._e.setDate(QDate.currentDate())
-        if self._s.date() > self._e.date():
-            self._s.setDate(self._e.date())
-        self._load_schedule()
-        self.refresh()
+        # Read settings off the UI thread, then apply the default dates and load.
+        if not hasattr(self, '_settings_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._settings_loader = LatestLoad()
+
+        def work():
+            try:
+                return self.api.get_settings() or {}
+            except Exception:
+                return {}
+
+        def apply(cfg):
+            from desktop.utils.lifecycle import is_alive
+            if not is_alive(self) or isinstance(cfg, Exception) or not isinstance(cfg, dict):
+                cfg = {}
+            self._apply_settings_on_show = True
+            self._apply_report_settings(cfg)
+            self.refresh()
+
+        self._settings_loader.start(work, apply)
 
     def _ai_summary(self):
         """Optional AI briefing for the selected report period."""
@@ -339,13 +346,84 @@ class ReportsTab(QWidget):
     def refresh(self):
         start = self._s.date().toString(DATE_API_FMT)
         end   = self._e.date().toString(DATE_API_FMT)
-        cfg   = self.config_getter() or {}
-        cur   = cfg.get('currency_symbol', 'KES')
+        cur   = 'KES'
+        if not hasattr(self, '_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._loader = LatestLoad()
 
+        def work():
+            bundle = {'start': start, 'end': end, 'cur': cur}
+            try:
+                bundle['settings'] = self.api.get_settings() or {}
+            except Exception:
+                bundle['settings'] = {}
+            bundle['cur'] = (bundle['settings'] or {}).get('currency_symbol') or cur
+            try:
+                bundle['data'] = self.api.get_report_summary(start, end)
+            except Exception as exc:
+                bundle['summary_error'] = exc
+                bundle['data'] = None
+            try:
+                bundle['trend'] = self.api.get_sales_trend(7) or []
+            except Exception as exc:
+                bundle['trend_error'] = exc
+                bundle['trend'] = []
+            try:
+                bundle['sales'] = self.api.get_sales(start, end) or []
+            except Exception as exc:
+                bundle['sales_error'] = exc
+                bundle['sales'] = []
+            try:
+                if hasattr(self.api, 'get_sale_items_for_range'):
+                    bundle['items'] = self.api.get_sale_items_for_range(start, end) or []
+                else:
+                    bundle['items'] = []
+            except Exception as exc:
+                bundle['items_error'] = exc
+                bundle['items'] = []
+            try:
+                bundle['variance'] = self.api.get_payment_variance_report(start, end) or {}
+            except Exception as exc:
+                bundle['variance_error'] = exc
+                bundle['variance'] = {}
+            return bundle
+
+        def apply(bundle):
+            from desktop.utils.lifecycle import is_alive
+            if not is_alive(self) or isinstance(bundle, Exception) or not isinstance(bundle, dict):
+                return
+            self._apply_report_settings(bundle.get('settings') or {})
+            self._paint_reports(bundle)
+
+        self._loader.start(work, apply)
+
+    def _apply_report_settings(self, cfg):
+        if getattr(self, '_apply_settings_on_show', False):
+            self._apply_settings_on_show = False
+            try:
+                from desktop.utils.auto_fill import AutoFillService
+                AutoFillService.apply_reports_default_dates(self, cfg or {})
+            except Exception:
+                pass
+            if self._e.date() > QDate.currentDate():
+                self._e.setDate(QDate.currentDate())
+            if self._s.date() > self._e.date():
+                self._s.setDate(self._e.date())
         try:
-            data = self.api.get_report_summary(start, end)
+            self._sched_daily.setChecked((cfg or {}).get('auto_report_daily', '0') == '1')
+            self._sched_weekly.setChecked((cfg or {}).get('auto_report_weekly', '0') == '1')
+            self._sched_day.setCurrentIndex(int((cfg or {}).get('auto_report_weekday', '0') or 0))
         except Exception as e:
-            _log.warning(f"Reports summary: {e}"); return
+            _log.warning(f"Load schedule: {e}")
+
+    def _paint_reports(self, bundle):
+        start = bundle['start']
+        end = bundle['end']
+        cur = bundle['cur']
+        if bundle.get('summary_error'):
+            _log.warning(f"Reports summary: {bundle['summary_error']}")
+            return
+        data = bundle.get('data')
         if not data: return
 
         s = data.get('summary', {})
@@ -373,7 +451,9 @@ class ReportsTab(QWidget):
 
         # Charts — 7-day trend always; payment bars use selected range
         try:
-            trend = self.api.get_sales_trend(7) or []
+            if bundle.get('trend_error'):
+                raise bundle['trend_error']
+            trend = bundle.get('trend') or []
             self._trend_chart.set_data(
                 [t.get('revenue', 0) for t in trend],
                 [t.get('label', '') for t in trend],
@@ -387,7 +467,7 @@ class ReportsTab(QWidget):
         try:
             from desktop.utils.payment_tenders import collection_by_method
             sales_for_pay = [
-                s for s in (self.api.get_sales(start, end) or [])
+                s for s in (bundle.get('sales') or [])
                 if (s.get('status') or 'completed') != 'voided'
             ]
             self._pay_chart.set_data([
@@ -402,7 +482,9 @@ class ReportsTab(QWidget):
 
         # Sales list tab
         try:
-            sales = self.api.get_sales(start, end) or []
+            if bundle.get('sales_error'):
+                raise bundle['sales_error']
+            sales = bundle.get('sales') or []
             self._stbl.setRowCount(0)
             for i, s2 in enumerate(sales):
                 self._stbl.insertRow(i)
@@ -432,9 +514,9 @@ class ReportsTab(QWidget):
         # Line items — single batch query (UI capped so large catalogs stay responsive)
         _UI_LINE_LIMIT = 500
         try:
-            items = []
-            if hasattr(self.api, 'get_sale_items_for_range'):
-                items = self.api.get_sale_items_for_range(start, end) or []
+            if bundle.get('items_error'):
+                raise bundle['items_error']
+            items = bundle.get('items') or []
             self._litbl.setRowCount(0)
             shown = items[:_UI_LINE_LIMIT]
             for row, item in enumerate(shown):
@@ -507,7 +589,9 @@ class ReportsTab(QWidget):
 
         # Payment Variance tab
         try:
-            vdata = self.api.get_payment_variance_report(start, end) or {}
+            if bundle.get('variance_error'):
+                raise bundle['variance_error']
+            vdata = bundle.get('variance') or {}
             summary = vdata.get('summary') or {}
             if hasattr(self, '_vk_extra'):
                 self._vk_extra.set_value(f"{cur} {summary.get('extra_received', 0):,.2f}")

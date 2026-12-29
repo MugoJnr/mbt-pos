@@ -28,11 +28,22 @@ class _UiDispatcher(QObject):
 _dispatcher: _UiDispatcher | None = None
 
 
+def _dispatcher_alive(dispatcher) -> bool:
+    if dispatcher is None:
+        return False
+    try:
+        from PyQt5 import sip
+        return not sip.isdeleted(dispatcher)
+    except Exception:
+        return True
+
+
 def install_ui_dispatcher(app: QApplication | None = None) -> _UiDispatcher:
     """Create the dispatcher on the UI thread during application startup."""
     global _dispatcher
-    if _dispatcher is not None:
+    if _dispatcher_alive(_dispatcher):
         return _dispatcher
+    _dispatcher = None
     app = app or QApplication.instance()
     if app is None:
         raise RuntimeError("QApplication must exist before installing UI dispatcher")
@@ -51,7 +62,7 @@ def run_on_ui_thread(callback: Callable[[], None]) -> bool:
     app = QApplication.instance()
     if app is None:
         return False
-    dispatcher = _dispatcher
+    dispatcher = _dispatcher if _dispatcher_alive(_dispatcher) else None
     if dispatcher is None:
         if threading.current_thread() is threading.main_thread():
             dispatcher = install_ui_dispatcher(app)

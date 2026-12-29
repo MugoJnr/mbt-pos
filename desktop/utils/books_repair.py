@@ -74,26 +74,56 @@ def _sale_has_live_journal(db, sale_id: int) -> bool:
     return current_sale_entry(db, sale_id) is not None
 
 
-def _missing_sale_rows(db) -> list:
-    if not {"sales", "journal_entries"} <= _tables(db):
-        return []
+def _live_sale_journal_filters(db) -> tuple[str, str]:
     cols = _columns(db, "journal_entries")
     reversed_clause = "AND j.reversed_by_id IS NULL" if "reversed_by_id" in cols else ""
     deleted = "AND j.deleted_at IS NULL" if "deleted_at" in cols else ""
+    return deleted, reversed_clause
+
+
+def _sale_has_live_journal_sql(db, *, present: bool) -> str:
+    """Match a live sale journal on the indexed source id.
+
+    The first journal for a sale uses the plain sale id. A later repost uses
+    ``<id>#2``. Equality and a prefix range both use idx_journal_idempotent.
+    The old check wrapped the id in CAST and OR'd a LIKE, so SQLite scanned
+    every journal once per sale.
+    """
+    deleted, reversed_clause = _live_sale_journal_filters(db)
+    exists = "EXISTS" if present else "NOT EXISTS"
+    joiner = " OR " if present else " AND "
+    plain = f"""{exists} (
+                SELECT 1 FROM journal_entries j
+                WHERE j.source_module='sales'
+                  AND j.source_id=CAST(s.id AS TEXT)
+                  AND j.entry_type IN ('sale', 'sale_unvoid')
+                  AND j.status='posted' {deleted}
+                  {reversed_clause}
+              )"""
+    # '#': later source ids sort after the plain id and before the next character.
+    suffix = f"""{exists} (
+                SELECT 1 FROM journal_entries j
+                WHERE j.source_module='sales'
+                  AND j.source_id >= CAST(s.id AS TEXT) || '#'
+                  AND j.source_id < CAST(s.id AS TEXT) || '$'
+                  AND j.entry_type IN ('sale', 'sale_unvoid')
+                  AND j.status='posted' {deleted}
+                  {reversed_clause}
+              )"""
+    return plain + joiner + suffix
+
+
+def _missing_sale_rows(db) -> list:
+    if not {"sales", "journal_entries"} <= _tables(db):
+        return []
+    match = _sale_has_live_journal_sql(db, present=False)
     return db.execute(
         f"""SELECT s.id, s.receipt_number, s.total, s.sale_date, s.status,
                    s.payment_method, s.amount_paid
             FROM sales s
             WHERE COALESCE(s.status, 'completed')='completed'
               AND ABS(COALESCE(s.total, 0)) > 0.009
-              AND NOT EXISTS (
-                SELECT 1 FROM journal_entries j
-                WHERE j.source_module='sales'
-                  AND (j.source_id=CAST(s.id AS TEXT) OR j.source_id LIKE CAST(s.id AS TEXT) || '#%')
-                  AND j.entry_type IN ('sale', 'sale_unvoid')
-                  AND j.status='posted' {deleted}
-                  {reversed_clause}
-              )
+              AND {match}
             ORDER BY COALESCE(s.sale_date, s.created_at), s.id"""
     ).fetchall()
 
@@ -101,21 +131,12 @@ def _missing_sale_rows(db) -> list:
 def _voided_still_in_books(db) -> list:
     if not {"sales", "journal_entries"} <= _tables(db):
         return []
-    cols = _columns(db, "journal_entries")
-    reversed_clause = "AND j.reversed_by_id IS NULL" if "reversed_by_id" in cols else ""
-    deleted = "AND j.deleted_at IS NULL" if "deleted_at" in cols else ""
+    match = _sale_has_live_journal_sql(db, present=True)
     return db.execute(
         f"""SELECT s.id, s.receipt_number, s.total, s.sale_date, s.status
             FROM sales s
             WHERE s.status='voided'
-              AND EXISTS (
-                SELECT 1 FROM journal_entries j
-                WHERE j.source_module='sales'
-                  AND (j.source_id=CAST(s.id AS TEXT) OR j.source_id LIKE CAST(s.id AS TEXT) || '#%')
-                  AND j.entry_type IN ('sale', 'sale_unvoid')
-                  AND j.status='posted' {deleted}
-                  {reversed_clause}
-              )
+              AND ({match})
             ORDER BY COALESCE(s.sale_date, s.created_at), s.id"""
     ).fetchall()
 
@@ -571,6 +592,41 @@ def sale_repair_cogs(db, sale_id: int) -> float:
     return _net_cogs(db, [entry["id"]])
 
 
+def sale_return_cogs_by_sale(db) -> dict:
+    """Return COGS still in the books, grouped by the original sale.
+
+    One query replaces a sales-table scan for every completed sale.
+    """
+    if "sales" not in _tables(db) or "journal_entries" not in _tables(db):
+        return {}
+    if "original_sale_id" not in _columns(db, "sales"):
+        return {}
+    live = _live_entry_clause(db)
+    rows = db.execute(
+        f"""SELECT r.original_sale_id AS sale_id,
+                   COALESCE(SUM(l.debit - l.credit), 0) AS cogs
+            FROM sales r
+            JOIN journal_entries j
+              ON j.source_module='sales'
+             AND j.source_id=CAST(r.id AS TEXT)
+             AND j.entry_type='sale_return'
+             AND {live}
+            JOIN journal_lines l
+              ON l.journal_id=j.id AND l.account_code='5000'
+            WHERE r.status='return'
+              AND r.original_sale_id IS NOT NULL
+            GROUP BY r.original_sale_id"""
+    ).fetchall()
+    out = {}
+    for row in rows:
+        sale_id = row["sale_id"] if hasattr(row, "keys") else row[0]
+        cogs = row["cogs"] if hasattr(row, "keys") else row[1]
+        if sale_id is None:
+            continue
+        out[int(sale_id)] = round(float(cogs or 0), 2)
+    return out
+
+
 def sale_return_cogs(db, sale_id: int) -> float:
     if "sales" not in _tables(db) or "journal_entries" not in _tables(db):
         return 0.0
@@ -654,13 +710,26 @@ def _duplicate_cogs_rows(db) -> list:
            WHERE COALESCE(s.status, 'completed')='completed'
            ORDER BY COALESCE(s.sale_date, s.created_at), s.id"""
     ).fetchall()
+    # A duplicate needs a later cost correction. Sales with none cannot qualify,
+    # so the per-sale books lookup stays off the full register.
+    corrected = set()
+    if "cost_reconciliations" in _tables(db):
+        corrected = {
+            int(row[0])
+            for row in db.execute(
+                "SELECT DISTINCT sale_id FROM cost_reconciliations WHERE sale_id IS NOT NULL"
+            ).fetchall()
+        }
+    return_cogs_by_sale = sale_return_cogs_by_sale(db)
     out = []
     for row in rows:
         sale_id = int(row["id"])
+        if sale_id not in corrected:
+            continue
         sale_cogs = sale_journal_cogs(db, sale_id)
         correction_cogs = sale_correction_cogs(db, sale_id)
         repair_cogs = sale_repair_cogs(db, sale_id)
-        return_cogs = sale_return_cogs(db, sale_id)
+        return_cogs = float(return_cogs_by_sale.get(sale_id) or 0)
         layer_cogs = sale_layer_cogs(db, sale_id)
         books = round(sale_cogs + correction_cogs + repair_cogs + return_cogs, 2)
         excess = round(books - layer_cogs, 2)

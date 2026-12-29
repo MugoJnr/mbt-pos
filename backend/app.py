@@ -879,6 +879,9 @@ def init_db():
             cur.execute('ALTER TABLE sales ADD COLUMN original_sale_id INTEGER')
             sale_columns.add('original_sale_id')
         if 'original_sale_id' in sale_columns:
+            cur.execute(
+                'CREATE INDEX IF NOT EXISTS idx_sales_original_sale_id ON sales(original_sale_id)'
+            )
             cur.execute('''
                 CREATE TRIGGER IF NOT EXISTS "sync_sales_void_resends_returns"
                 AFTER UPDATE OF status ON "sales"

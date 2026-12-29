@@ -1,6 +1,7 @@
 """MBT POS - Inventory | MugoByte Technologies"""
 import logging
 import os
+import time
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore    import *
@@ -1624,16 +1625,103 @@ class InventoryTab(QWidget):
         except RuntimeError:
             pass
 
-    def _open_issues(self):
-        from desktop.utils.api_client import _db
-        from desktop.utils.business_issues import list_issues, scan, summary
-        db = _db()
+    def cancel_issues_request(self):
+        """Drop a scan that is still running. The dialog must not open later."""
+        self._issues_token = int(getattr(self, '_issues_token', 0) or 0) + 1
+        self._issues_opening = False
+        stats = getattr(self, '_stats', None)
+        if stats is not None and 'Checking business issues' in (stats.text() or ''):
+            try:
+                self.refresh()
+            except Exception:
+                pass
+
+    def hideEvent(self, event):
+        self.cancel_issues_request()
+        super().hideEvent(event)
+
+    def _issues_request_alive(self, token: int) -> bool:
+        from desktop.utils.lifecycle import is_alive
+        if token != int(getattr(self, '_issues_token', 0) or 0):
+            return False
+        if not is_alive(self):
+            return False
         try:
-            scan(db, str(self.user.get('username') or 'till'))
-            items = list_issues(db, self.user, 'open')
-            counts = summary(db, self.user)
-        finally:
-            db.close()
+            if not self.isVisible():
+                return False
+        except RuntimeError:
+            return False
+        win = self.window()
+        if win is None or not is_alive(win):
+            return False
+        if getattr(win, '_closing', False):
+            return False
+        try:
+            if not win.isVisible():
+                return False
+        except RuntimeError:
+            return False
+        return True
+
+    def _open_issues(self):
+        """Scan issues off the UI thread, then open the dialog with the result."""
+        if getattr(self, '_issues_opening', False):
+            return
+        self._issues_opening = True
+        self._issues_token = int(getattr(self, '_issues_token', 0) or 0) + 1
+        token = self._issues_token
+        stats = getattr(self, '_stats', None)
+        if stats is not None:
+            stats.setText('Checking business issues…')
+        from desktop.utils.bg_check import issues_scan_check
+        actor = str(self.user.get('username') or 'till')
+        user = self.user
+
+        def work():
+            from desktop.utils.api_client import _db
+            from desktop.utils.business_issues import list_issues, scan, summary
+            last_error = None
+            for _attempt in range(4):
+                db = _db()
+                try:
+                    scan(db, actor)
+                    return {
+                        'items': list_issues(db, user, 'open'),
+                        'counts': summary(db, user),
+                    }
+                except Exception as exc:
+                    last_error = exc
+                    if 'locked' not in str(exc).lower():
+                        raise
+                    time.sleep(0.4)
+                finally:
+                    db.close()
+            raise last_error
+
+        def apply(payload):
+            if token != int(getattr(self, '_issues_token', 0) or 0):
+                return
+            self._issues_opening = False
+            if not self._issues_request_alive(token):
+                return
+            if isinstance(payload, Exception) or not isinstance(payload, dict):
+                if isinstance(payload, Exception):
+                    _log.error('issues scan failed: %s', payload)
+                stats_now = getattr(self, '_stats', None)
+                if stats_now is not None:
+                    stats_now.setText('Business issues could not be checked.')
+                return
+            stats_now = getattr(self, '_stats', None)
+            if stats_now is not None and 'Checking business issues' in (stats_now.text() or ''):
+                try:
+                    self.refresh()
+                except Exception:
+                    stats_now.setText('')
+            self._show_issues_dialog(payload.get('items') or [], payload.get('counts') or {})
+
+        issues_scan_check.request(work, apply, force=True)
+
+    def _show_issues_dialog(self, items, counts):
         dlg = QDialog(self)
         dlg.setWindowTitle('Business issues')
         dlg.setMinimumSize(1040, 480)
@@ -1756,14 +1844,32 @@ class InventoryTab(QWidget):
         _refresh_bulk_offer()
 
         def _refresh_books_offer():
-            try:
-                sales = self.api.sale_journal_backfill_preview() or {}
-                dates = self.api.cost_correction_redate_preview() or {}
-                dups = self.api.duplicate_cogs_repair_preview() or {}
-            except Exception:
-                _log.exception('books repair preview')
+            from desktop.utils.bg_check import books_offer_check
+            from desktop.utils.lifecycle import is_alive
+
+            def work():
+                return {
+                    'sales': self.api.sale_journal_backfill_preview() or {},
+                    'dates': self.api.cost_correction_redate_preview() or {},
+                    'dups': self.api.duplicate_cogs_repair_preview() or {},
+                }
+
+            def apply(payload):
+                if not is_alive(dlg) or not is_alive(books_box):
+                    return
+                _show_books_offer(payload)
+
+            books_offer_check.request(work, apply)
+
+        def _show_books_offer(payload):
+            if isinstance(payload, Exception) or not isinstance(payload, dict):
+                if isinstance(payload, Exception):
+                    _log.error('books repair preview', exc_info=payload)
                 books_box.setVisible(False)
                 return
+            sales = payload.get('sales') or {}
+            dates = payload.get('dates') or {}
+            dups = payload.get('dups') or {}
             sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
             date_n = int(dates.get('eligible_journals') or 0)
             dup_n = int(dups.get('eligible_sales') or 0)
