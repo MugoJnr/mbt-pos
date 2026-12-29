@@ -1699,25 +1699,36 @@ class InventoryTab(QWidget):
             raise last_error
 
         def apply(payload):
-            if token != int(getattr(self, '_issues_token', 0) or 0):
-                return
-            self._issues_opening = False
-            if not self._issues_request_alive(token):
-                return
-            if isinstance(payload, Exception) or not isinstance(payload, dict):
-                if isinstance(payload, Exception):
-                    _log.error('issues scan failed: %s', payload)
+            from desktop.utils.bg_check import CANCELLED
+            try:
+                if token != int(getattr(self, '_issues_token', 0) or 0):
+                    return
+                if payload is CANCELLED:
+                    if self._issues_request_alive(token):
+                        self._issues_opening = False
+                        self._open_issues()
+                    return
+                if not self._issues_request_alive(token):
+                    return
+                if isinstance(payload, Exception) or not isinstance(payload, dict):
+                    if isinstance(payload, Exception):
+                        _log.error('issues scan failed: %s', payload)
+                    stats_now = getattr(self, '_stats', None)
+                    if stats_now is not None:
+                        stats_now.setText('Business issues could not be checked.')
+                    return
                 stats_now = getattr(self, '_stats', None)
-                if stats_now is not None:
-                    stats_now.setText('Business issues could not be checked.')
-                return
-            stats_now = getattr(self, '_stats', None)
-            if stats_now is not None and 'Checking business issues' in (stats_now.text() or ''):
-                try:
-                    self.refresh()
-                except Exception:
-                    stats_now.setText('')
-            self._show_issues_dialog(payload.get('items') or [], payload.get('counts') or {})
+                if stats_now is not None and 'Checking business issues' in (stats_now.text() or ''):
+                    try:
+                        self.refresh()
+                    except Exception:
+                        stats_now.setText('')
+                self._show_issues_dialog(payload.get('items') or [], payload.get('counts') or {})
+            finally:
+                if token == int(getattr(self, '_issues_token', 0) or 0) and payload is not CANCELLED:
+                    self._issues_opening = False
+                elif payload is CANCELLED and not self._issues_request_alive(token):
+                    self._issues_opening = False
 
         issues_scan_check.request(work, apply, force=True)
 
