@@ -251,6 +251,9 @@ try:
         )
         # Primary pages
         for key in ("overview", "money", "expenses", "credit", "reports"):
+            if hasattr(fin, "_ensure_page"):
+                fin._ensure_page(key)
+                pages = list(fin._pages.keys())
             if not has_pages or key not in fin._pages:
                 if key == "reports" and key not in pages:
                     rec(f"finance.page.{key}", "PARTIAL", "hidden for role (expected for cashier)")
@@ -280,6 +283,8 @@ try:
                 "coa", "ledger", "journals", "trial", "balance",
                 "cashflow", "periods", "fin_settings",
             ):
+                if hasattr(fin, "_ensure_page"):
+                    fin._ensure_page(key)
                 if key not in fin._pages:
                     rec(f"finance.adv.{key}", "FAIL", "missing")
                     continue

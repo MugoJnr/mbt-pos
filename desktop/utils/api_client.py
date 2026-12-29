@@ -307,6 +307,8 @@ def _upgrade_pw_hash_if_legacy(db, user_id, password: str, stored) -> bool:
 
 # ── Database connection ─────────────────────────────────────────────────────────
 _SCHEMA_READY = False
+_SCHEMA_PATH = None
+_SCHEMA_LOCK = __import__('threading').Lock()
 
 
 def _product_qty_rule(product_id):
@@ -350,8 +352,8 @@ def _product_code(value):
 
 
 def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
-    """Open SQLite connection. Schema bootstrap runs once per process (not every call)."""
-    global _SCHEMA_READY
+    """Open SQLite connection. Schema bootstrap runs once per database path."""
+    global _SCHEMA_READY, _SCHEMA_PATH
     db_path = get_db_path()
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     conn = sqlite3.connect(db_path, check_same_thread=False, timeout=3.0)
@@ -360,25 +362,31 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
     # Always ensure schema exists (safe on existing DBs via CREATE IF NOT EXISTS)
     # Running full migrations on every open caused multi-second stalls / lock storms
     # under rapid POS API sequences (sale → debt → payment).
-    if ensure_schema and not _SCHEMA_READY:
-        _ensure_schema(conn)
-        _SCHEMA_READY = True
-        try:
-            from desktop.utils.db_guards import install as _install_db_guards
-            _install_db_guards(conn)
-        except Exception:
-            logger.warning('database guards could not be installed', exc_info=True)
-        try:
-            from desktop.utils.stocktake import repair_uncosted_stocktake_shortages
-            repair_uncosted_stocktake_shortages(conn)
-        except Exception:
-            logger.exception('stocktake cost repair skipped')
+    # A background books check can open the database while a test switches paths,
+    # so readiness is tied to the path and bootstrap is serialized.
+    if ensure_schema:
+        with _SCHEMA_LOCK:
+            if (not _SCHEMA_READY) or _SCHEMA_PATH != db_path:
+                _ensure_schema(conn)
+                _SCHEMA_READY = True
+                _SCHEMA_PATH = db_path
+                try:
+                    from desktop.utils.db_guards import install as _install_db_guards
+                    _install_db_guards(conn)
+                except Exception:
+                    logger.warning('database guards could not be installed', exc_info=True)
+                try:
+                    from desktop.utils.stocktake import repair_uncosted_stocktake_shortages
+                    repair_uncosted_stocktake_shortages(conn)
+                except Exception:
+                    logger.exception('stocktake cost repair skipped')
     try:
         from backend.shop_revision import ensure_shop_revision
         ensure_shop_revision(conn)
     except Exception:
         logger.warning('shop revision counter could not be installed', exc_info=True)
-    _ensure_permission_columns(conn, db_path)
+    with _SCHEMA_LOCK:
+        _ensure_permission_columns(conn, db_path)
     return conn
 
 
@@ -440,19 +448,22 @@ def _ensure_permission_columns(conn, db_path=None) -> None:
     } <= cols:
         _PERMISSION_COLUMNS_OK.add(key)
         return
-    if "permission_grants" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN permission_grants TEXT DEFAULT '[]'")
-    if "permission_denials" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN permission_denials TEXT DEFAULT '[]'")
-    if "permission_modes" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN permission_modes TEXT DEFAULT '{}'")
-    if "capability_customized" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN capability_customized INTEGER DEFAULT 0")
-    if "wheel_scroll_interval" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN wheel_scroll_interval INTEGER")
-    if "discount_max_pct" not in cols:
-        # NULL keeps the old behaviour: no per-person discount cap.
-        conn.execute("ALTER TABLE users ADD COLUMN discount_max_pct REAL")
+    def _add(column, decl):
+        if column in cols:
+            return
+        try:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {column} {decl}")
+        except sqlite3.OperationalError as exc:
+            if 'duplicate column' not in str(exc).lower():
+                raise
+
+    _add("permission_grants", "TEXT DEFAULT '[]'")
+    _add("permission_denials", "TEXT DEFAULT '[]'")
+    _add("permission_modes", "TEXT DEFAULT '{}'")
+    _add("capability_customized", "INTEGER DEFAULT 0")
+    _add("wheel_scroll_interval", "INTEGER")
+    # NULL keeps the old behaviour: no per-person discount cap.
+    _add("discount_max_pct", "REAL")
 
 
 def _rows(cursor) -> list:
@@ -1025,6 +1036,9 @@ def _migrate_columns(conn: sqlite3.Connection):
             conn.execute("ALTER TABLE sales ADD COLUMN payment_tenders TEXT")
         if 'original_sale_id' not in sales_cols:
             conn.execute("ALTER TABLE sales ADD COLUMN original_sale_id INTEGER")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sales_original_sale_id ON sales(original_sale_id)"
+        )
         if 'sale_date' not in sales_cols:
             conn.execute("ALTER TABLE sales ADD COLUMN sale_date TEXT")
         conn.execute(

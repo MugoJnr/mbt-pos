@@ -433,10 +433,16 @@ class MainTillBulkBackfill(_Shop):
                 apply_btn.click()
             return QDialog.Accepted
 
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+        install_ui_dispatcher()
         with patch.object(QDialog, "exec_", fake_exec), \
                 patch.object(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes), \
                 patch.object(QMessageBox, "information", lambda *a, **k: None):
             tab._open_issues()
+            deadline = time.time() + 8
+            while time.time() < deadline and not seen:
+                self._app.processEvents()
+                time.sleep(0.05)
         self.assertTrue(seen and "Use saved buying prices" in seen[0], seen)
         self.assertEqual(self.q("SELECT COUNT(*) AS n FROM cost_reconciliations WHERE product_id=?", rice)[0]["n"], 2)
         self.assertEqual(self.q("SELECT COUNT(*) AS n FROM cost_reconciliations WHERE product_id=?", sugar)[0]["n"], 0)

@@ -17,6 +17,7 @@ PERF_INDEXES = (
     ('idx_sale_items_sale', 'sale_items', ('sale_id',)),
     ('idx_sale_items_product', 'sale_items', ('product_id',)),
     ('idx_sales_customer', 'sales', ('customer_id',)),
+    ('idx_sales_original_sale_id', 'sales', ('original_sale_id',)),
     ('idx_journal_lines_journal', 'journal_lines', ('journal_id',)),
     ('idx_journal_lines_account', 'journal_lines', ('account_code', 'journal_id')),
     ('idx_journal_entries_date', 'journal_entries', ('entry_date',)),

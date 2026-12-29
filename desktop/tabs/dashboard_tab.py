@@ -1052,17 +1052,33 @@ class DashboardTab(QWidget):
         """Load cached/local/AI dashboard insights into the insights card."""
         if not is_alive(self) or not is_alive(getattr(self, '_ai_summary', None)):
             return
-        try:
-            from desktop.utils.ai.insights import get_dashboard_insights
-            data = get_dashboard_insights(self.api, self.user, force=force)
-        except Exception as e:
-            log.warning('AI insights: %s', e)
-            data = {
-                'summary': 'Insights unavailable.',
-                'alerts': [],
-                'recommendations': [],
-                'banner': str(e),
-            }
+        if not hasattr(self, '_ai_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._ai_loader = LatestLoad()
+
+        def work():
+            try:
+                from desktop.utils.ai.insights import get_dashboard_insights
+                return get_dashboard_insights(self.api, self.user, force=force)
+            except Exception as e:
+                log.warning('AI insights: %s', e)
+                return {
+                    'summary': 'Insights unavailable.',
+                    'alerts': [],
+                    'recommendations': [],
+                    'banner': str(e),
+                }
+
+        def apply(data):
+            if isinstance(data, Exception) or not isinstance(data, dict):
+                return
+            self._paint_ai_insights(data)
+
+        self._ai_loader.start(work, apply)
+
+    def _paint_ai_insights(self, data):
+        if not is_alive(self) or not is_alive(getattr(self, '_ai_summary', None)):
+            return
         p = _palette()
         banner = data.get('banner')
         if banner:
@@ -1183,27 +1199,52 @@ class DashboardTab(QWidget):
         QApplication.clipboard().setText(text)
 
     def _refresh_shop_health(self):
-        try:
-            summary = self.api.shop_health_summary()
-        except Exception:
-            return
-        if not summary or summary.get('error'):
-            return
-        self._whatsapp_summary = summary.get('whatsapp_summary') or ''
-        alerts = summary.get('alerts') or []
-        alert_text = '; '.join(item.get('label') or '' for item in alerts) or 'No health alerts'
-        self._health_summary.setText(
-            f"Today {summary.get('receipt_count') or 0} receipts · "
-            f"sales {summary.get('sales_total') or 0} · "
-            f"cash {((summary.get('tenders') or {}).get('Cash') or 0)} · "
-            f"{alert_text}"
-        )
+        """Books and health check. Runs off the UI thread so the till stays usable."""
+        from desktop.utils.bg_check import shop_health_check
+
+        def apply(summary):
+            if isinstance(summary, Exception):
+                return
+            if not is_alive(self) or not is_alive(getattr(self, '_health_summary', None)):
+                return
+            if not summary or summary.get('error'):
+                return
+            self._whatsapp_summary = summary.get('whatsapp_summary') or ''
+            alerts = summary.get('alerts') or []
+            alert_text = '; '.join(item.get('label') or '' for item in alerts) or 'No health alerts'
+            self._health_summary.setText(
+                f"Today {summary.get('receipt_count') or 0} receipts · "
+                f"sales {summary.get('sales_total') or 0} · "
+                f"cash {((summary.get('tenders') or {}).get('Cash') or 0)} · "
+                f"{alert_text}"
+            )
+
+        shop_health_check.request(lambda: self.api.shop_health_summary(), apply)
 
     def _load(self):
-        self._refresh_pending_banner()
+        """Reload the dashboard. Report queries run off the UI thread."""
         self._refresh_shop_health()
         if not is_alive(self) or not is_alive(getattr(self, '_k_sales', None)):
             return
+        start, end, key, today, start_d, end_d = self._dashboard_range()
+        self._paint_dashboard_chrome(start, end, today, start_d, end_d)
+        if not hasattr(self, '_dash_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._dash_loader = LatestLoad()
+
+        def work():
+            return self._fetch_dashboard(start, end)
+
+        def apply(data):
+            if isinstance(data, Exception) or not isinstance(data, dict):
+                return
+            if not is_alive(self):
+                return
+            self._paint_dashboard(data)
+
+        self._dash_loader.start(work, apply)
+
+    def _dashboard_range(self):
         from desktop.utils.security import dashboard_locked_to_today
         from desktop.utils.shop_time import shop_today
         if dashboard_locked_to_today(self.user):
@@ -1220,13 +1261,136 @@ class DashboardTab(QWidget):
                 end_d = getattr(self, '_custom_end', None) or start_d
             else:
                 start_d, end_d = date_range_for_preset(key)
-        start = start_d.isoformat()
-        end = end_d.isoformat()
         try:
             from desktop.utils.shop_time import shop_today as _shop_today
             today = str(_shop_today())
         except Exception:
             today = str(date.today())
+        return start_d.isoformat(), end_d.isoformat(), key, today, start_d, end_d
+
+    def _paint_dashboard_chrome(self, start, end, today, start_d, end_d):
+        span = start if start == end else f"{start} to {end}"
+        self._period_span = span
+        if getattr(self, '_pay_card', None):
+            self._pay_card.set_title(f"By Payment | {span}")
+        if getattr(self, '_top_title', None):
+            self._top_title.setText(f"Top Products | {span}")
+        if getattr(self, '_sales_empty', None):
+            from desktop.utils.security import has_permission
+            source = (self.user or {}).get('user') or self.user or {}
+            if has_permission(source, 'sales.view_all'):
+                self._sales_empty._title.setText(
+                    'No sales today' if start == end == today else f'No sales for {span}')
+                self._sales_empty._sub.setText('Start your first sale from Point of Sale')
+            else:
+                self._sales_empty._title.setText(f'No receipts of yours for {span}')
+                self._sales_empty._sub.setText(
+                    'This list is only your receipts. The shop total above counts every cashier.')
+
+    def _fetch_dashboard(self, start, end):
+        yday = str(date.today() - timedelta(days=1))
+        data = {
+            'start': start,
+            'end': end,
+            'summary': None,
+            'yesterday': None,
+            'products': [],
+            'debt': None,
+            'debt_all': None,
+            'consumption': None,
+            'sales': [],
+            'trend': [],
+            'pending': 0,
+            'settings': {},
+            'last_backup': '',
+        }
+        try:
+            data['pending'] = int((self.api.pending_reviews() or {}).get('pending') or 0)
+        except Exception:
+            data['pending'] = 0
+        try:
+            data['summary'] = self.api.get_report_summary(start, end)
+        except Exception as exc:
+            data['summary_error'] = exc
+        try:
+            data['yesterday'] = self.api.get_report_summary(yday, yday) or {}
+        except Exception as exc:
+            data['yesterday_error'] = exc
+        try:
+            data['products'] = self.api.get_products() or []
+        except Exception:
+            data['products'] = []
+        try:
+            data['debt'] = self.api.get_debt_summary(start, end)
+        except Exception as exc:
+            data['debt_error'] = exc
+        try:
+            data['debt_all'] = self.api.get_debt_summary() or {}
+        except Exception:
+            data['debt_all'] = {}
+        try:
+            data['consumption'] = self.api.get_consumption_today_summary(start, end) or {}
+        except Exception:
+            data['consumption'] = {}
+        try:
+            data['sales'] = self.api.get_sales(start, end) or []
+            data['sales_total'] = sum(
+                float(s.get('total', 0) or 0)
+                for s in data['sales']
+                if (s.get('status') or '').lower() != 'voided'
+            )
+        except Exception as exc:
+            data['sales_error'] = exc
+            data['sales_total'] = 0
+        try:
+            data['trend'] = self.api.get_sales_trend(start=start, end=end) or []
+        except Exception as exc:
+            data['trend_error'] = exc
+        try:
+            data['settings'] = self.api.get_settings() if hasattr(self.api, 'get_settings') else {}
+        except Exception:
+            data['settings'] = {}
+        try:
+            from desktop.utils.api_client import _db as _open_db
+            link = _open_db()
+            try:
+                row = link.execute(
+                    "SELECT value FROM system_settings WHERE key='last_local_backup_at'"
+                ).fetchone()
+                data['last_backup'] = row[0] if row and row[0] else ''
+            finally:
+                link.close()
+        except Exception:
+            data['last_backup'] = ''
+        return data
+
+    def _paint_dashboard(self, data):
+        start = data['start']
+        end = data['end']
+        start_d = date.fromisoformat(start)
+        end_d = date.fromisoformat(end)
+        from desktop.utils.security import dashboard_locked_to_today
+        from desktop.utils.shop_time import shop_today
+        if dashboard_locked_to_today(self.user):
+            key = 'today' if start == end == str(shop_today()) else 'day'
+        else:
+            key = getattr(self, '_period_key', None) or (
+                self._period.current_key() if getattr(self, '_period', None) else 'today')
+        try:
+            from desktop.utils.shop_time import shop_today as _shop_today
+            today = str(_shop_today())
+        except Exception:
+            today = str(date.today())
+        banner = getattr(self, '_pending_banner', None)
+        if banner is not None:
+            pending = int(data.get('pending') or 0)
+            if pending <= 0:
+                banner.hide()
+            else:
+                banner.setText(f'{pending} request{"s" if pending != 1 else ""} waiting. Open Request Centre.')
+                banner.show()
+        if not is_alive(self) or not is_alive(getattr(self, '_k_sales', None)):
+            return
         p     = _palette(self._is_light)
         cur   = self._currency
         span = start if start == end else f"{start} to {end}"
@@ -1252,7 +1416,9 @@ class DashboardTab(QWidget):
         today_rev = 0.0
         today_collected = 0.0
         try:
-            d = self.api.get_report_summary(start, end)
+            d = data.get('summary')
+            if data.get('summary_error'):
+                raise data['summary_error']
             if d:
                 s = d.get('summary', {})
                 today_tx = int(s.get('total_transactions', 0))
@@ -1365,8 +1531,9 @@ class DashboardTab(QWidget):
 
         # Yesterday comparison trends (only meaningful for Today preset)
         try:
-            yday = str(date.today() - timedelta(days=1))
-            yd = self.api.get_report_summary(yday, yday) or {}
+            if data.get('yesterday_error'):
+                raise data['yesterday_error']
+            yd = data.get('yesterday') or {}
             ys = (yd.get('summary') or {})
             y_tx = int(ys.get('total_transactions', 0) or 0)
             y_rev = float(ys.get('total_revenue', 0) or 0)
@@ -1395,7 +1562,7 @@ class DashboardTab(QWidget):
                 self._k_low.set_value(f"{cur} {owed:,.2f}", p['warn'] if owed > 0 else p['ok'])
                 self._k_low.set_sub(f"Supplier outstanding {cur} {supplier_owed:,.2f}")
             else:
-                prods = self.api.get_products() or []
+                prods = data.get('products') or []
                 low   = sum(1 for p2 in prods if float(p2.get('stock', 0)) <= float(p2.get('min_stock', 5)))
                 self._k_low.set_label('Low stock')
                 self._k_low.set_value(str(low), p['warn'] if low > 0 else p['ok'])
@@ -1414,7 +1581,9 @@ class DashboardTab(QWidget):
             else:
                 if hasattr(self, '_debt_chip_host'):
                     self._debt_chip_host.show()
-                ds = self.api.get_debt_summary(start, end)
+                if data.get('debt_error'):
+                    raise data['debt_error']
+                ds = data.get('debt')
             if ds:
                 out  = ds.get('outstanding', {})
                 col  = ds.get('today_collected', {})
@@ -1447,7 +1616,7 @@ class DashboardTab(QWidget):
                          p['err'] if over_n > 0 else p['ok'], 'debt'),
                     ]
                     try:
-                        cs = self.api.get_consumption_today_summary(start, end) or {}
+                        cs = data.get('consumption') or {}
                         lines = int(cs.get('line_count') or 0)
                         cost = float(cs.get('total_cost') or 0)
                         debt_chips.append(
@@ -1474,7 +1643,7 @@ class DashboardTab(QWidget):
 
         # -- Internal consumption today ---
         try:
-            cs = self.api.get_consumption_today_summary(start, end) or {}
+            cs = data.get('consumption') or {}
             lines = int(cs.get('line_count') or 0)
             qty = float(cs.get('item_qty') or 0)
             cost = float(cs.get('total_cost') or 0)
@@ -1488,7 +1657,9 @@ class DashboardTab(QWidget):
 
         # -- Recent sales table ---
         try:
-            sales = self.api.get_sales(start, end) or []
+            if data.get('sales_error'):
+                raise data['sales_error']
+            sales = data.get('sales') or []
             from desktop.utils.security import has_permission
             source = (self.user or {}).get('user') or self.user or {}
             own_list = not has_permission(source, 'sales.view_all')
@@ -1498,27 +1669,12 @@ class DashboardTab(QWidget):
                     row for row in sales
                     if int(row.get('cashier_id') or 0) == uid
                 ]
-            self._tbl.setRowCount(0)
             shown = sales[:500]
-            for i, s in enumerate(shown):
-                self._tbl.insertRow(i)
-                status = (s.get('status') or 'completed').lower()
-                voided = status == 'voided'
-
-                self._tbl.setItem(i, 0, tbl_item(s.get('receipt_number', '')))
-                t = (s.get('created_at', '') or '')
-                if start == end:
-                    when = t[11:16] if len(t) > 11 else t
-                else:
-                    when = (t[:16].replace('T', ' ') if len(t) >= 16 else t)
-                self._tbl.setItem(i, 1, tbl_item(when))
-                self._tbl.setItem(i, 2, tbl_item(s.get('cashier_name', '')))
-                total_col = p['muted'] if voided else p['ok']
-                self._tbl.setItem(i, 3, tbl_right(
-                    f"{cur} {float(s.get('total', 0)):,.2f}", total_col))
-                st_label = 'x Voided' if voided else '+ Done'
-                st_color = p['err'] if voided else p['ok']
-                self._tbl.setItem(i, 4, tbl_center(st_label, st_color))
+            self._tbl.setUpdatesEnabled(False)
+            try:
+                self._fill_recent_sales(shown, start, end, cur, p)
+            finally:
+                self._tbl.setUpdatesEnabled(True)
 
             n = len(sales)
             has = n > 0
@@ -1539,7 +1695,7 @@ class DashboardTab(QWidget):
             else:
                 self._tbl_footer.setText(
                     f"  {n} transaction{'s' if n != 1 else ''} · {span}{extra}" +
-                    (f" | Total: {cur} {sum(float(s.get('total',0)) for s in sales if (s.get('status') or '').lower() != 'voided'):,.2f}" if n > 0 else ''))
+                    (f" | Total: {cur} {float(data.get('sales_total') or 0):,.2f}" if n > 0 else ''))
             self._on_sale_selected()
 
             # Activity feed from recent sales
@@ -1549,7 +1705,7 @@ class DashboardTab(QWidget):
 
         # -- Top products ---
         try:
-            d = self.api.get_report_summary(start, end)
+            d = data.get('summary')
             top = (d.get('top_products') or [])[:5] if d else []
             self._top_data = top
             self._reload_top_products()
@@ -1558,7 +1714,9 @@ class DashboardTab(QWidget):
 
         # -- Charts (7-day trend + payment mix) ---
         try:
-            trend = self.api.get_sales_trend(start=start, end=end) or []
+            if data.get('trend_error'):
+                raise data['trend_error']
+            trend = data.get('trend') or []
             self._trend_chart.set_data(
                 [t.get('revenue', 0) for t in trend],
                 [t.get('label', '') for t in trend],
@@ -1572,7 +1730,7 @@ class DashboardTab(QWidget):
         try:
             from desktop.utils.payment_tenders import collection_by_method
             sales_for_pay = [
-                s for s in (self.api.get_sales(start, end) or [])
+                s for s in (data.get('sales') or [])
                 if (s.get('status') or 'completed') != 'voided'
             ]
             from desktop.utils.financials import management_view
@@ -1593,7 +1751,7 @@ class DashboardTab(QWidget):
         try:
             low_n = 0
             try:
-                prods = self.api.get_products() or []
+                prods = data.get('products') or []
                 low_n = sum(
                     1 for p2 in prods
                     if float(p2.get('stock', 0)) <= float(p2.get('min_stock', 5))
@@ -1603,7 +1761,7 @@ class DashboardTab(QWidget):
             overdue_n = 0
             outstanding = 0.0
             try:
-                ds = self.api.get_debt_summary() or {}
+                ds = data.get('debt_all') or {}
                 overdue_n = int((ds.get('overdue') or {}).get('count', 0) or 0)
                 outstanding = float((ds.get('outstanding') or {}).get('total', 0) or 0)
             except Exception:
@@ -1618,20 +1776,8 @@ class DashboardTab(QWidget):
         from datetime import datetime as _dt
         now_s = _dt.now().strftime('%H:%M')
         printer_text, printer_ok = printer_status_label(
-            self.api.get_settings() if hasattr(self.api, 'get_settings') else {})
-        last_backup = ''
-        try:
-            from desktop.utils.api_client import _db as _open_db
-            link = _open_db()
-            try:
-                row = link.execute(
-                    "SELECT value FROM system_settings WHERE key='last_local_backup_at'"
-                ).fetchone()
-                last_backup = row[0] if row and row[0] else ''
-            finally:
-                link.close()
-        except Exception:
-            last_backup = ''
+            data.get('settings') or {})
+        last_backup = data.get('last_backup') or ''
         backup_text, backup_ok = backup_status_label(last_backup)
         for lbl, text, color in (
             (self._st_db, 'OK | ' + now_s, p2['ok']),
@@ -1651,6 +1797,26 @@ class DashboardTab(QWidget):
             self._st_ver.setText(f"v{APP_VERSION}")
         except Exception:
             pass
+
+    def _fill_recent_sales(self, shown, start, end, cur, p):
+        self._tbl.setRowCount(len(shown))
+        for i, s in enumerate(shown):
+            status = (s.get('status') or 'completed').lower()
+            voided = status == 'voided'
+            self._tbl.setItem(i, 0, tbl_item(s.get('receipt_number', '')))
+            t = (s.get('created_at', '') or '')
+            if start == end:
+                when = t[11:16] if len(t) > 11 else t
+            else:
+                when = (t[:16].replace('T', ' ') if len(t) >= 16 else t)
+            self._tbl.setItem(i, 1, tbl_item(when))
+            self._tbl.setItem(i, 2, tbl_item(s.get('cashier_name', '')))
+            total_col = p['muted'] if voided else p['ok']
+            self._tbl.setItem(i, 3, tbl_right(
+                f"{cur} {float(s.get('total', 0)):,.2f}", total_col))
+            st_label = 'x Voided' if voided else '+ Done'
+            st_color = p['err'] if voided else p['ok']
+            self._tbl.setItem(i, 4, tbl_center(st_label, st_color))
 
     def _refresh_activity(self, sales, cur):
         lay = getattr(self, '_act_list', None)

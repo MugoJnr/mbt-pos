@@ -31,6 +31,35 @@ from desktop.utils.select_controls import Select
 _log = logging.getLogger(__name__)
 
 
+def _books_changed(page) -> None:
+    from desktop.utils.bg_check import books_offer_check, shop_health_check
+    books_offer_check.invalidate()
+    shop_health_check.invalidate()
+    page.refresh()
+
+
+def _request_books_offer(page) -> None:
+    """Books preview off the UI thread. Shared cache, one run at a time."""
+    from desktop.utils.bg_check import books_offer_check
+    from desktop.utils.lifecycle import is_alive
+
+    api = page.p.api
+
+    def work():
+        return {
+            'sales': api.sale_journal_backfill_preview() or {},
+            'dates': api.cost_correction_redate_preview() or {},
+            'dups': api.duplicate_cogs_repair_preview() or {},
+        }
+
+    def apply(payload):
+        if not is_alive(page):
+            return
+        page._show_books_offer(payload)
+
+    books_offer_check.request(work, apply)
+
+
 def _fmt(n, cur='KES'):
     try:
         return f"{cur} {float(n):,.2f}"
@@ -164,30 +193,11 @@ class FinanceTab(QWidget):
         nl.addWidget(tip)
 
         # ── Pages ────────────────────────────────────────────────────────────
+        # Build Overview now. Other pages are created the first time they open,
+        # so opening Finance does not construct every ledger screen at once.
         self._stack = QStackedWidget()
         self._pages = {}
-        self._pages['overview'] = _OverviewPage(self)
-        self._pages['money'] = _MoneyPage(self)
-        self._pages['expenses'] = _ExpensesPage(self)
-        self._pages['credit'] = _CreditPage(self)
-        if _can_see_reports(self.user):
-            self._pages['reports'] = _ReportsPage(self)
-        if self._show_advanced:
-            self._pages['coa'] = _AccountsPage(self)
-            self._pages['ledger'] = _LedgerPage(self)
-            self._pages['journals'] = _JournalsPage(self)
-            self._pages['trial'] = _StatementPage(
-                self, 'Trial Balance',
-                'Do debits equal credits? Your books should balance.')
-            self._pages['balance'] = _StatementPage(
-                self, 'Balance Sheet',
-                'What you own, what you owe, and equity — as of a date.')
-            self._pages['cashflow'] = _CashFlowPage(self)
-            self._pages['periods'] = _PeriodsPage(self)
-            self._pages['fin_settings'] = _FinanceSettingsPage(self)
-
-        for key, page in self._pages.items():
-            self._stack.addWidget(page)
+        self._ensure_page('overview')
 
         split.addWidget(nav)
         split.addWidget(self._stack, 1)
@@ -286,8 +296,48 @@ class FinanceTab(QWidget):
         self._adv_box.setVisible(self._advanced_open)
         self._paint_nav()
 
+    def _ensure_page(self, key: str):
+        if key in self._pages:
+            return self._pages[key]
+        page = None
+        if key == 'overview':
+            page = _OverviewPage(self)
+        elif key == 'money':
+            page = _MoneyPage(self)
+        elif key == 'expenses':
+            page = _ExpensesPage(self)
+        elif key == 'credit':
+            page = _CreditPage(self)
+        elif key == 'reports' and _can_see_reports(self.user):
+            page = _ReportsPage(self)
+        elif self._show_advanced and key == 'coa':
+            page = _AccountsPage(self)
+        elif self._show_advanced and key == 'ledger':
+            page = _LedgerPage(self)
+        elif self._show_advanced and key == 'journals':
+            page = _JournalsPage(self)
+        elif self._show_advanced and key == 'trial':
+            page = _StatementPage(
+                self, 'Trial Balance',
+                'Do debits equal credits? Your books should balance.')
+        elif self._show_advanced and key == 'balance':
+            page = _StatementPage(
+                self, 'Balance Sheet',
+                'What you own, what you owe, and equity — as of a date.')
+        elif self._show_advanced and key == 'cashflow':
+            page = _CashFlowPage(self)
+        elif self._show_advanced and key == 'periods':
+            page = _PeriodsPage(self)
+        elif self._show_advanced and key == 'fin_settings':
+            page = _FinanceSettingsPage(self)
+        if page is None:
+            return None
+        self._pages[key] = page
+        self._stack.addWidget(page)
+        return page
+
     def _goto(self, key: str, refresh: bool = True):
-        if key not in self._pages:
+        if self._ensure_page(key) is None:
             return
         advanced_keys = {
             'coa', 'ledger', 'journals', 'trial', 'balance',
@@ -481,6 +531,57 @@ class _OverviewPage(QWidget):
                 w.deleteLater()
 
     def refresh(self):
+        """Load overview figures off the UI thread, then paint them."""
+        if not hasattr(self, '_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._loader = LatestLoad()
+        api = self.p.api
+        today = date.today().isoformat()
+
+        def work():
+            payload = {
+                'dash': {},
+                'debt': {},
+                'sales_today': 0.0,
+                'expenses_today': 0.0,
+                'health': {},
+            }
+            try:
+                payload['dash'] = api.accounting_dashboard() or {}
+            except Exception:
+                payload['dash'] = {}
+            try:
+                payload['debt'] = api.get_debt_summary() or {}
+            except Exception:
+                payload['debt'] = {}
+            try:
+                summary = api.get_report_summary(today, today) or {}
+                s = summary.get('summary') or summary
+                payload['sales_today'] = float(s.get('total_revenue') or s.get('revenue') or 0)
+            except Exception:
+                pass
+            try:
+                exps = api.accounting_expenses(today, today) or []
+                payload['expenses_today'] = sum(float(e.get('amount') or 0) for e in exps)
+            except Exception:
+                pass
+            try:
+                from desktop.utils.ai.ops.health import compute_health
+                payload['health'] = compute_health(api) or {}
+            except Exception:
+                payload['health'] = {}
+            return payload
+
+        def apply(payload):
+            from desktop.utils.lifecycle import is_alive
+            if not is_alive(self) or isinstance(payload, Exception) or not isinstance(payload, dict):
+                return
+            self._paint_overview(payload)
+
+        self._loader.start(work, apply)
+        self._refresh_books_offer()
+
+    def _paint_overview(self, payload):
         self._clear_row(self._kpi1)
         self._clear_row(self._kpi2)
         while self._health_grid.count():
@@ -490,32 +591,15 @@ class _OverviewPage(QWidget):
                 w.deleteLater()
 
         cur = self.p._currency
-        dash = self.p.api.accounting_dashboard() or {}
-        debt = {}
-        try:
-            debt = self.p.api.get_debt_summary() or {}
-        except Exception:
-            debt = {}
-        today = date.today().isoformat()
-        sales_today = 0.0
-        expenses_today = 0.0
-        try:
-            summary = self.p.api.get_report_summary(today, today) or {}
-            s = summary.get('summary') or summary
-            sales_today = float(s.get('total_revenue') or s.get('revenue') or 0)
-        except Exception:
-            pass
-        try:
-            exps = self.p.api.accounting_expenses(today, today) or []
-            expenses_today = sum(float(e.get('amount') or 0) for e in exps)
-        except Exception:
-            pass
+        dash = payload.get('dash') or {}
+        debt = payload.get('debt') or {}
+        sales_today = float(payload.get('sales_today') or 0)
+        expenses_today = float(payload.get('expenses_today') or 0)
 
         outstanding = float((debt.get('outstanding') or {}).get('total') or 0)
         overdue = float((debt.get('overdue') or {}).get('total') or 0)
         collected = float((debt.get('today_collected') or {}).get('total') or 0)
 
-        self._refresh_books_offer()
         missing_cost = int(dash.get('register_uncosted_lines') or 0)
         gross_value = dash.get('register_gross')
         if gross_value is None:
@@ -589,13 +673,9 @@ class _OverviewPage(QWidget):
             score -= 10
             notes.append('Trial balance needs review')
         score = max(0, min(100, score))
-        try:
-            from desktop.utils.ai.ops.health import compute_health
-            shared = compute_health(getattr(self.p, 'api', None))
-            if shared.get('score') is not None:
-                score = int(shared['score'])
-        except Exception:
-            pass
+        shared = payload.get('health') or {}
+        if shared.get('score') is not None:
+            score = int(shared['score'])
 
         self._score_lbl.setText(str(score))
         color = C['ok'] if score >= 75 else (C['warn'] if score >= 55 else C['err'])
@@ -659,17 +739,20 @@ class _OverviewPage(QWidget):
         self._insight.setText(' · '.join(notes[:4]) if notes else 'No issues flagged from current data.')
 
     def _refresh_books_offer(self):
-        try:
-            sales = self.p.api.sale_journal_backfill_preview() or {}
-            dates = self.p.api.cost_correction_redate_preview() or {}
-            dups = self.p.api.duplicate_cogs_repair_preview() or {}
-        except Exception:
-            _log.exception('books repair preview')
+        _request_books_offer(self)
+
+    def _show_books_offer(self, payload):
+        if isinstance(payload, Exception) or not isinstance(payload, dict):
+            if isinstance(payload, Exception):
+                _log.error('books repair preview', exc_info=payload)
             self._books_caption.setVisible(False)
             self._sale_jnl_btn.setVisible(False)
             self._redate_btn.setVisible(False)
             self._dup_cogs_btn.setVisible(False)
             return
+        sales = payload.get('sales') or {}
+        dates = payload.get('dates') or {}
+        dups = payload.get('dups') or {}
         sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
         date_n = int(dates.get('eligible_journals') or 0)
         dup_n = int(dups.get('eligible_sales') or 0)
@@ -722,7 +805,7 @@ class _OverviewPage(QWidget):
             lambda: self.p.api.apply_sale_journal_backfill() or {},
             success='Journals posted.',
             failure='The sale journals were not posted.',
-            on_success=lambda _done: self.refresh(),
+            on_success=lambda _done: _books_changed(self),
         )
 
     def _apply_cost_redate(self):
@@ -747,7 +830,7 @@ class _OverviewPage(QWidget):
             lambda: self.p.api.apply_cost_correction_redate() or {},
             success='Dates moved.',
             failure='The cost-correction dates were not moved.',
-            on_success=lambda _done: self.refresh(),
+            on_success=lambda _done: _books_changed(self),
         )
 
     def _apply_duplicate_cogs(self):
@@ -773,7 +856,7 @@ class _OverviewPage(QWidget):
             lambda: self.p.api.apply_duplicate_cogs_repair() or {},
             success='Duplicate cost repaired.',
             failure='The duplicate cost of goods was not repaired.',
-            on_success=lambda _done: self.refresh(),
+            on_success=lambda _done: _books_changed(self),
         )
 
 
@@ -1466,17 +1549,20 @@ class _JournalsPage(QWidget):
             self._tbl.setItem(i, 7, tbl_right(_fmt(r.get('total_credit'), cur)))
 
     def _refresh_books_offer(self):
-        try:
-            sales = self.p.api.sale_journal_backfill_preview() or {}
-            dates = self.p.api.cost_correction_redate_preview() or {}
-            dups = self.p.api.duplicate_cogs_repair_preview() or {}
-        except Exception:
-            _log.exception('books repair preview')
+        _request_books_offer(self)
+
+    def _show_books_offer(self, payload):
+        if isinstance(payload, Exception) or not isinstance(payload, dict):
+            if isinstance(payload, Exception):
+                _log.error('books repair preview', exc_info=payload)
             self._books_caption.setVisible(False)
             self._sale_jnl_btn.setVisible(False)
             self._redate_btn.setVisible(False)
             self._dup_cogs_btn.setVisible(False)
             return
+        sales = payload.get('sales') or {}
+        dates = payload.get('dates') or {}
+        dups = payload.get('dups') or {}
         sale_n = int(sales.get('eligible_sales') or 0) + int(sales.get('voided_to_reverse') or 0)
         date_n = int(dates.get('eligible_journals') or 0)
         dup_n = int(dups.get('eligible_sales') or 0)
@@ -1512,7 +1598,7 @@ class _JournalsPage(QWidget):
             lambda: self.p.api.apply_sale_journal_backfill() or {},
             success='Journals posted.',
             failure='The sale journals were not posted.',
-            on_success=lambda _done: self.refresh(),
+            on_success=lambda _done: _books_changed(self),
         )
 
     def _apply_cost_redate(self):
@@ -1534,7 +1620,7 @@ class _JournalsPage(QWidget):
             lambda: self.p.api.apply_cost_correction_redate() or {},
             success='Dates moved.',
             failure='The cost-correction dates were not moved.',
-            on_success=lambda _done: self.refresh(),
+            on_success=lambda _done: _books_changed(self),
         )
 
     def _apply_duplicate_cogs(self):
@@ -1556,7 +1642,7 @@ class _JournalsPage(QWidget):
             lambda: self.p.api.apply_duplicate_cogs_repair() or {},
             success='Duplicate cost repaired.',
             failure='The duplicate cost of goods was not repaired.',
-            on_success=lambda _done: self.refresh(),
+            on_success=lambda _done: _books_changed(self),
         )
 
     def _detail(self):
