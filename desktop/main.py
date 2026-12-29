@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-28-v3.1.122"
-APP_VERSION   = "3.1.122"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-29-v3.1.123"
+APP_VERSION   = "3.1.123"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -1495,12 +1495,32 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, 'MBT POS - License', reason)
 
     def _on_update_available(self, version, notes, asset_url):
+        from backend.update_session import installer_version_from_path, is_newer_release
+        pending_path = getattr(self, '_pending_installer_path', None) or ''
+        cached_ver = installer_version_from_path(pending_path) or (
+            getattr(self, '_pending_update_version', '') or '')
+        if cached_ver and is_newer_release(version, cached_ver):
+            # A newer release is published. The older installer is no longer
+            # the one to install, even if it finished downloading earlier.
+            self._pending_installer_path = None
         self._pending_update_version = version
         self._pending_update_notes = notes or ''
         log.info(f"Update available: v{version}")
         self.signals.update_available.emit(version, notes or '')
 
     def _on_update_ready(self, installer_path, version):
+        from backend.update_session import is_newer_release
+        known = getattr(self, '_pending_update_version', '') or ''
+        updater = getattr(self, '_updater', None)
+        latest = ''
+        if updater is not None:
+            latest = getattr(updater, '_latest_requested_version', '') or ''
+        newest = latest or known
+        if newest and is_newer_release(newest, version):
+            log.info(
+                'Ignoring ready installer v%s; newest published release is v%s',
+                version, newest)
+            return
         self._pending_installer_path = installer_path
         self._pending_update_version = version
         log.info(f"Update downloaded: v{version}")
@@ -1617,10 +1637,24 @@ class MainWindow(QMainWindow):
         if updater is None:
             return
         version = req.get('to_version') or getattr(self, '_pending_update_version', '') or ''
+        latest = getattr(updater, '_latest_requested_version', '') or ''
+        if latest:
+            from backend.update_session import is_newer_release
+            if not version or is_newer_release(latest, version):
+                version = latest
         path = getattr(self, '_pending_installer_path', None) or updater.get_cached_installer()
         if path and os.path.isfile(path):
-            updater._installer_path = path
-            updater._pending_version = version or updater.get_pending_version()
+            from backend.update_session import installer_matches_version, installer_version_from_path
+            file_ver = installer_version_from_path(path)
+            if version and file_ver and not installer_matches_version(path, version):
+                log.info(
+                    'Remote update asked for v%s; cached installer is v%s — downloading newest',
+                    version, file_ver)
+                path = None
+                self._pending_installer_path = None
+            else:
+                updater._installer_path = path
+                updater._pending_version = version or updater.get_pending_version()
         if not path or not os.path.isfile(path):
             set_request_state('downloading', 'Downloading the signed update.')
             write_update_progress(state='downloading', version=version, message='Downloading the signed update.')
@@ -1686,6 +1720,12 @@ class MainWindow(QMainWindow):
         if not path or not os.path.isfile(path) or not updater:
             self._unattended_idle_streak = 0
             return
+        from backend.update_session import installer_version_from_path, is_newer_release
+        file_ver = installer_version_from_path(path)
+        latest = getattr(updater, '_latest_requested_version', '') or version
+        if latest and file_ver and is_newer_release(latest, file_ver):
+            self._unattended_idle_streak = 0
+            return
         if not self.is_safe_to_auto_update():
             self._unattended_idle_streak = 0
             return
@@ -1734,6 +1774,18 @@ class MainWindow(QMainWindow):
         self._show_update_session('available', version)
 
     def _ui_update_ready(self, installer_path, version):
+        from backend.update_session import is_newer_release
+        updater = getattr(self, '_updater', None)
+        latest = ''
+        if updater is not None:
+            latest = getattr(updater, '_latest_requested_version', '') or ''
+        known = getattr(self, '_pending_update_version', '') or ''
+        newest = latest or known
+        if newest and is_newer_release(newest, version):
+            log.info(
+                'Not showing ready installer v%s; newest published release is v%s',
+                version, newest)
+            return
         self._pending_installer_path = installer_path
         self._pending_update_version = version
         self._show_update_session('complete', version, percent=100)
@@ -1770,7 +1822,16 @@ class MainWindow(QMainWindow):
             ver = getattr(self, '_pending_update_version', None) or '?'
             try:
                 if ver not in BLOCKED_VERSIONS and _version_gt(ver, APP_VERSION):
+                    updater = getattr(self, '_updater', None)
+                    if updater is not None:
+                        updater._installer_path = pending
+                        updater._pending_version = ver
                     self._ui_update_ready(pending, ver)
+                    try:
+                        if updater is not None:
+                            updater.check_now()
+                    except Exception as exc:
+                        log.warning('Update check after restore: %s', exc)
                     return
                 try:
                     os.remove(pending)
@@ -1809,7 +1870,18 @@ class MainWindow(QMainWindow):
                     best, best_ver = path, ver
         if best:
             log.info(f"Restored pending update: v{best_ver} at {best}")
+            updater = getattr(self, '_updater', None)
+            if updater is not None:
+                updater._installer_path = best
+                updater._pending_version = best_ver
             self._ui_update_ready(best, best_ver)
+            # Ask immediately whether a newer release has been published so a
+            # reopened till does not sit on yesterday's installer.
+            try:
+                if updater is not None:
+                    updater.check_now()
+            except Exception as exc:
+                log.warning('Update check after restore: %s', exc)
         else:
             self._hide_update_strip_if_stale()
 
@@ -1917,6 +1989,19 @@ class MainWindow(QMainWindow):
     def _on_update_install_clicked(self):
         version = getattr(self, '_pending_update_version', None) or ''
         path = getattr(self, '_pending_installer_path', None) or ''
+        updater = getattr(self, '_updater', None)
+        latest = ''
+        if updater is not None:
+            latest = getattr(updater, '_latest_requested_version', '') or updater.get_pending_version() or ''
+        from backend.update_session import installer_version_from_path, is_newer_release
+        file_ver = installer_version_from_path(path)
+        newest = latest or version
+        if newest and file_ver and is_newer_release(newest, file_ver):
+            self._pending_installer_path = None
+            self._show_update_session('available', newest)
+            if updater is not None:
+                updater.check_now()
+            return
         if not path or not os.path.isfile(path):
             self._show_update_session(
                 'failed', version, detail='The update file is not ready yet.')
@@ -1925,7 +2010,6 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.processEvents()
-        updater = getattr(self, '_updater', None)
         if updater is None:
             self._show_update_session('failed', version, detail='Try again.')
             return

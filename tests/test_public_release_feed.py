@@ -141,6 +141,12 @@ class UpdaterFeedTests(unittest.TestCase):
         })
         self.assertEqual(info["version"], "3.1.85")
         self.assertEqual(info["repo"], LEGACY)
+        self.assertEqual(info["asset_size"], 50_000_000)
+        # Fetch only chooses the release. The expected size is recorded when
+        # the check adopts that release, and it must match the adopted asset.
+        self.assertEqual(checker._expected_bytes, 0)
+        self.assertTrue(checker._adopt_remote_release(info))
+        self.assertEqual(checker._pending_version, "3.1.85")
         self.assertEqual(checker._expected_bytes, 50_000_000)
 
     def test_redirect_fallback_tries_public_repo_first(self):

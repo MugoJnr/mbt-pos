@@ -5992,19 +5992,14 @@ def updates_status():
         from backend.update_progress import read_update_progress
         from backend.shop_update import parse_version
         progress = read_update_progress()
-        installed_v = parse_version(installed.get('version'))
-        progress_v = parse_version(progress.get('version'))
-        # Any saved download status (including failed, downloading, verifying)
-        # for this build or an older one is left over from before the update
-        # and must not keep the dashboard notice on screen.
-        if (
-            (progress.get('state') or 'idle') != 'idle'
-            and installed_v and progress_v and progress_v <= installed_v
-        ):
-            progress = {
-                'kind': 'till', 'state': 'idle', 'percent': None,
-                'version': '', 'message': '',
-            }
+        from backend.update_session import download_status_for_release
+        # Drop leftover status for this build, and also a completed older
+        # download after a newer release has been published.
+        progress = download_status_for_release(
+            progress,
+            body.get('available_version') or '',
+            installed.get('version') or '',
+        )
         body['till_download'] = {
             'state': progress.get('state') or 'idle',
             'percent': progress.get('percent'),
@@ -6024,12 +6019,20 @@ def updates_status():
                 'The licence is not changed.'
             )
         if remote.get('state') not in ('idle', '', None):
-            body['till_download'] = {
-                'state': remote.get('state') or body['till_download']['state'],
-                'percent': remote.get('percent') if remote.get('percent') is not None else body['till_download']['percent'],
-                'version': remote.get('to_version') or body['till_download']['version'],
-                'message': remote.get('message') or body['till_download']['message'],
-            }
+            remote_version = remote.get('to_version') or body['till_download']['version']
+            available_version = body.get('available_version') or ''
+            remote_v = parse_version(remote_version)
+            available_v = parse_version(available_version)
+            stale_remote = bool(
+                available_v and remote_v and remote_v < available_v
+            )
+            if not stale_remote:
+                body['till_download'] = {
+                    'state': remote.get('state') or body['till_download']['state'],
+                    'percent': remote.get('percent') if remote.get('percent') is not None else body['till_download']['percent'],
+                    'version': remote_version,
+                    'message': remote.get('message') or body['till_download']['message'],
+                }
         return jsonify(body)
     return _inner()
 

@@ -86,6 +86,10 @@ UPDATER_MUTEX_NAME = 'Global\\MBT_POS_UpdateEngine'
 INSTALLER_NAME_RE = re.compile(r'^MBT_POS_Setup(_v[\d.]+)?\.exe$', re.IGNORECASE)
 
 
+class _DownloadSuperseded(Exception):
+    """The in-flight download is no longer the newest requested release."""
+
+
 def _ensure_ssl_certs():
     """PyInstaller builds need certifi path for HTTPS (GitHub API)."""
     try:
@@ -298,13 +302,18 @@ INSTALL_FAILURE_LINES = {
     'busy': 'An update install is already running. Wait for it to finish.',
     'launch_failed': 'The installer could not be started. Click Try again.',
     'install_unknown': 'The update did not install. Click Try again.',
+    'superseded': (
+        'A newer update is available. The older installer will not be used. '
+        'Downloading the newest release.'),
 }
 
 # Not real failures: the update is still ready and the cashier can install it.
 SOFT_INSTALL_CATEGORIES = frozenset({'deferred', 'not_signed', 'helper_missing', 'busy'})
 
 # The cached installer cannot be trusted or is gone, so download it again.
-REDOWNLOAD_INSTALL_CATEGORIES = frozenset({'damaged', 'missing_file', 'blocked_folder'})
+REDOWNLOAD_INSTALL_CATEGORIES = frozenset({
+    'damaged', 'missing_file', 'blocked_folder', 'superseded',
+})
 
 
 def install_failure_line(category: str, code=None) -> str:
@@ -1197,6 +1206,12 @@ class UpdateChecker:
         self._pending_checksum = ''
         self._pending_signature = ''
         self._pending_notes = ''
+        self._latest_requested_version = ''
+        self._latest_requested_url = ''
+        self._pending_signature_version = ''
+        self._download_epoch = 0
+        self._active_download_version = ''
+        self._dl_start_lock = threading.Lock()
         self._expected_bytes = 0
         self._download_warned_version = ''
         self._has_updater_lock = False
@@ -1326,6 +1341,15 @@ class UpdateChecker:
 
     def _ensure_release_signature(self) -> str:
         """Fetch <asset>.sig once if the release has one. '' when absent."""
+        pending = str(self._pending_version or '')
+        if (
+            self._pending_signature
+            and self._pending_signature_version
+            and self._pending_signature_version != pending
+        ):
+            # A signature cached for an older release must never be reused.
+            self._pending_signature = ''
+            self._pending_signature_version = ''
         if not self._pending_signature and self._pending_asset_url:
             from backend.update_signing import fetch_sidecar_signature
             headers = {'User-Agent': f'MBT-POS/{self.current_version}'}
@@ -1333,6 +1357,7 @@ class UpdateChecker:
                 self._pending_signature = fetch_sidecar_signature(
                     self._pending_asset_url,
                     lambda url: _http_get_text(url, headers))
+                self._pending_signature_version = pending
             except Exception as e:
                 logger.info('release signature fetch failed: %s', e)
         return self._pending_signature or ''
@@ -1349,6 +1374,12 @@ class UpdateChecker:
         if not self._installer_path or not os.path.isfile(self._installer_path):
             return False, 'no_installer'
         ver = self._pending_version or ''
+        from backend.update_session import installer_matches_version
+        if ver and not installer_matches_version(self._installer_path, ver):
+            return False, 'superseded'
+        latest = self._latest_requested_version or ''
+        if latest and is_newer_release(latest, ver or '0.0.0'):
+            return False, 'superseded'
         ok, reason = can_attempt_auto_install(ver)
         if not ok:
             return False, reason
@@ -1478,6 +1509,152 @@ class UpdateChecker:
             except Exception:
                 pass
 
+    def _cached_installer_version(self) -> str:
+        from backend.update_session import installer_version_from_path
+        named = installer_version_from_path(self._installer_path or '')
+        return named or (self._pending_version or '')
+
+    def _held_release_version(self) -> str:
+        """Newest release we already hold or are fetching, if still newer than running."""
+        held = ''
+        candidates = [
+            str(self._pending_version or ''),
+            str(self._latest_requested_version or ''),
+            str(self._active_download_version or ''),
+        ]
+        if self._installer_path and os.path.isfile(self._installer_path):
+            candidates.append(self._cached_installer_version())
+        for ver in candidates:
+            text = str(ver or '').lstrip('vV')
+            if not text or not is_newer_release(text, self.current_version):
+                continue
+            if not held or is_newer_release(text, held):
+                held = text
+        return held
+
+    def _reset_per_release_state(self):
+        """Drop signature, checksum, size, notes, URL and warning state for the previous target."""
+        self._pending_signature = ''
+        self._pending_signature_version = ''
+        self._pending_checksum = ''
+        self._pending_notes = ''
+        self._pending_asset_url = ''
+        self._expected_bytes = 0
+        self._download_warned_version = ''
+
+    def _adopt_remote_release(self, info: dict) -> bool:
+        """Point the updater at this feed release unless a newer one is already held.
+
+        Returns False when the feed went backwards and the newer installer was kept.
+        """
+        remote_version = str(info.get('version') or '').lstrip('vV')
+        held = self._held_release_version()
+        if held and is_newer_release(held, remote_version):
+            logger.info(
+                'Ignoring feed v%s; already holding newer v%s',
+                remote_version, held)
+            return False
+        if str(self._pending_version or '').lstrip('vV') != remote_version:
+            self._reset_per_release_state()
+            self._forget_superseded_progress(remote_version)
+        notes = info.get('notes', '')
+        asset_url = info.get('asset_url', '')
+        self._pending_version = remote_version
+        self._pending_checksum = info.get('checksum_sha256') or ''
+        self._pending_notes = notes
+        self._pending_asset_url = asset_url
+        self._latest_requested_version = remote_version
+        self._latest_requested_url = asset_url
+        size = int(info.get('asset_size') or 0)
+        if size > MIN_INSTALLER_BYTES:
+            self._expected_bytes = size
+        return True
+
+    def _retry_is_current(self, version: str) -> bool:
+        """False when a delayed retry belongs to a release we have already superseded."""
+        version = str(version or '').lstrip('vV')
+        latest = str(self._latest_requested_version or '')
+        held = self._held_release_version()
+        if latest and is_newer_release(latest, version):
+            return False
+        if held and is_newer_release(held, version):
+            return False
+        return True
+
+    def _download_is_superseded(self, version: str, epoch: int) -> bool:
+        if epoch != self._download_epoch:
+            return True
+        return self._newer_release_waiting(version)
+
+    def _raise_if_download_superseded(self, version: str, epoch: int):
+        if self._download_is_superseded(version, epoch):
+            raise _DownloadSuperseded()
+
+    def _drop_cached_installer_keep_release(self):
+        """Delete the cached setup file and keep the release we are about to fetch."""
+        path = self._installer_path
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+                logger.info('Removed superseded cached installer %s', path)
+            except Exception as exc:
+                logger.warning('Could not remove cached installer: %s', exc)
+        self._installer_path = None
+
+    def _purge_superseded_installers(self, newest: str):
+        """Delete cached setup files older than the newest published release."""
+        import glob
+        roots = [tempfile.gettempdir()]
+        try:
+            from mbt_paths import get_project_root
+            roots.append(os.path.join(get_project_root(), 'updates'))
+        except Exception:
+            pass
+        try:
+            roots.append(os.path.join(_brand_data_root(), 'updates'))
+        except Exception:
+            pass
+        newest_text = str(newest or '').lstrip('vV')
+        if not newest_text:
+            return
+        for root in roots:
+            try:
+                for path in glob.glob(os.path.join(root, 'MBT_POS_Setup_v*.exe')):
+                    from backend.update_session import installer_version_from_path
+                    ver = installer_version_from_path(path)
+                    if not ver or not is_newer_release(newest_text, ver):
+                        continue
+                    try:
+                        os.remove(path)
+                        logger.info(
+                            'Removed cached installer v%s; newest release is v%s',
+                            ver, newest_text)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        cached_ver = self._cached_installer_version()
+        if cached_ver and is_newer_release(newest_text, cached_ver):
+            self._drop_cached_installer_keep_release()
+
+    def _forget_superseded_progress(self, newest: str):
+        """Rewrite a saved download status that still names an older release."""
+        try:
+            from backend.update_progress import (
+                read_update_progress, write_update_progress,
+            )
+            from backend.update_session import download_status_for_release
+            progress = read_update_progress()
+            aligned = download_status_for_release(
+                progress, newest, self.current_version)
+            if (progress.get('state') or 'idle') != 'idle' and (
+                    aligned.get('state') or 'idle') == 'idle':
+                write_update_progress(
+                    state='available', version=newest,
+                    message='A newer update is available. Download is starting.')
+        except Exception:
+            logger.debug('Could not reset superseded update status', exc_info=True)
+
     def _run(self):
         self._stop.wait(FIRST_CHECK_DELAY)
         try:
@@ -1558,15 +1735,21 @@ class UpdateChecker:
                 self._forget_stale_update(remote_version)
                 return True
 
+            if not self._adopt_remote_release(info):
+                return True
+
             # Force update if current version is below minimum
             if _version_lt(self.current_version, min_version):
                 logger.warning(
                     f"Version {self.current_version} below minimum {min_version} — force update")
-                self._pending_checksum = info.get('checksum_sha256') or ''
                 if self.on_force_required:
                     self.on_force_required(remote_version,
                         f"Version {self.current_version} is no longer supported. "
                         f"Please update to v{remote_version} to continue.")
+                try:
+                    self._purge_superseded_installers(remote_version)
+                except Exception:
+                    logger.debug('Could not drop superseded installers', exc_info=True)
                 # Still download the update
                 if asset_url:
                     self._start_download(asset_url, remote_version)
@@ -1574,8 +1757,10 @@ class UpdateChecker:
 
             # Normal update available
             logger.info(f"Update available: v{remote_version}")
-            self._pending_checksum = info.get('checksum_sha256') or ''
-            self._pending_notes = notes
+            try:
+                self._purge_superseded_installers(remote_version)
+            except Exception:
+                logger.debug('Could not drop superseded installers', exc_info=True)
             if self.on_update_available:
                 self.on_update_available(remote_version, notes, asset_url)
             if asset_url:
@@ -1626,9 +1811,6 @@ class UpdateChecker:
                 found.append(info)
         best = pick_best_release(found)
         if best.get('version'):
-            size = int(best.get('asset_size') or 0)
-            if size > MIN_INSTALLER_BYTES:
-                self._expected_bytes = size
             logger.info(
                 'Update feed %s v%s', best.get('repo') or PUBLIC_RELEASE_REPO,
                 best.get('version'))
@@ -1800,8 +1982,17 @@ class UpdateChecker:
         def _retry():
             if self._stop.wait(DOWNLOAD_RETRY_INTERVAL):
                 return
+            if not self._retry_is_current(version):
+                logger.info(
+                    'Ignoring superseded download retry for v%s; newest is v%s',
+                    version, self._latest_requested_version or self._held_release_version() or '?')
+                return
             if self._installer_path and os.path.isfile(self._installer_path):
-                if os.path.getsize(self._installer_path) >= MIN_INSTALLER_BYTES:
+                cached_ver = self._cached_installer_version()
+                if (
+                    cached_ver == str(version or '').lstrip('vV')
+                    and os.path.getsize(self._installer_path) >= MIN_INSTALLER_BYTES
+                ):
                     return
             if not self._is_online():
                 logger.info(f'Update v{version} download retry delayed — offline')
@@ -1835,8 +2026,11 @@ class UpdateChecker:
         """Stream response body to dest. Returns bytes written."""
         mode = 'ab' if append else 'wb'
         written = 0
+        version = self._active_download_version or self._pending_version or ''
+        epoch = self._download_epoch
         with open(dest, mode) as f:
             while True:
+                self._raise_if_download_superseded(version, epoch)
                 chunk = resp.read(65536)
                 if not chunk:
                     break
@@ -1902,12 +2096,17 @@ class UpdateChecker:
                 mode = 'ab' if append else 'wb'
                 base = existing if append else 0
                 with open(dest, mode) as f:
+                    version = self._active_download_version or self._pending_version or ''
+                    epoch = self._download_epoch
                     for chunk in resp.iter_content(chunk_size=DOWNLOAD_CHUNK):
+                        self._raise_if_download_superseded(version, epoch)
                         if chunk:
                             f.write(chunk)
                             written += len(chunk)
                             self._report_download_progress(base + written)
                 return (existing + written) if append else written
+        except _DownloadSuperseded:
+            raise
         except Exception as req_err:
             logger.debug(f'requests download failed, trying urllib: {req_err}')
 
@@ -1936,35 +2135,138 @@ class UpdateChecker:
 
     def _start_download(self, url: str, version: str):
         """Start background download of the installer."""
-        if self._dl_thread and self._dl_thread.is_alive():
-            return   # already downloading
-        if self._installer_path and os.path.exists(self._installer_path):
-            if _version_ge(self.current_version, version):
-                logger.info('Cached installer is for current or older version — clearing')
-                self.clear_cache()
-            else:
-                # Re-verify checksum if we have one
-                if self._pending_checksum:
-                    ok, _ = verify_installer_checksum(
-                        self._installer_path, self._pending_checksum)
-                    if not ok:
-                        logger.warning('Cached installer failed checksum — re-download')
-                        self.clear_cache()
+        version = str(version or '').lstrip('vV')
+        with self._dl_start_lock:
+            held = self._held_release_version()
+            if held and version and is_newer_release(held, version):
+                logger.info(
+                    'Refusing to download older v%s; already holding newer v%s',
+                    version, held)
+                return
+            previous = str(self._pending_version or '').lstrip('vV')
+            if previous and previous != version:
+                # Signature and size belong to one release. Checksum is replaced
+                # by _adopt_remote_release before a check-driven download starts.
+                self._pending_signature = ''
+                self._pending_signature_version = ''
+                self._expected_bytes = 0
+                self._download_warned_version = ''
+            self._latest_requested_version = version or self._latest_requested_version
+            self._latest_requested_url = url or self._latest_requested_url
+            current_thread = threading.current_thread()
+            if (
+                self._dl_thread
+                and self._dl_thread.is_alive()
+                and self._dl_thread is not current_thread
+            ):
+                current_dl = str(self._active_download_version or self._pending_version or '')
+                if current_dl and version and is_newer_release(version, current_dl):
+                    logger.info(
+                        'Newer release v%s requested while v%s is still downloading',
+                        version, current_dl)
+                    self._pending_version = version
+                    self._pending_asset_url = url
+                    self._download_epoch += 1
+                return   # already downloading; the in-flight thread will switch
+            self._pending_version = version
+            self._pending_asset_url = url
+            if self._installer_path and os.path.exists(self._installer_path):
+                cached_ver = self._cached_installer_version()
+                if _version_ge(self.current_version, version):
+                    logger.info('Cached installer is for current or older version — clearing')
+                    self.clear_cache()
+                elif cached_ver and cached_ver != version:
+                    logger.info(
+                        'Cached installer v%s is not the requested v%s — discarding',
+                        cached_ver, version)
+                    self._drop_cached_installer_keep_release()
+                    self._purge_superseded_installers(version)
+                else:
+                    # Re-verify checksum if we have one
+                    if self._pending_checksum:
+                        ok, _ = verify_installer_checksum(
+                            self._installer_path, self._pending_checksum)
+                        if not ok:
+                            logger.warning('Cached installer failed checksum — re-download')
+                            self._drop_cached_installer_keep_release()
+                        else:
+                            self._report_download_progress(
+                                os.path.getsize(self._installer_path),
+                                complete=True, state='complete',
+                                message='Download complete')
+                            if self.on_download_ready:
+                                self.on_download_ready(self._installer_path, version)
+                            return
                     elif self.on_download_ready:
-                        self.on_download_ready(self._installer_path, version)
-                        return
-                elif self.on_download_ready:
-                    self.on_download_ready(self._installer_path, version)
-                    return
+                        # Same-version cache with no checksum yet: still refuse a
+                        # file whose name belongs to a different release.
+                        from backend.update_session import installer_matches_version
+                        if installer_matches_version(self._installer_path, version):
+                            self.on_download_ready(self._installer_path, version)
+                            return
+                        self._drop_cached_installer_keep_release()
 
-        self._pending_version = version
-        self._pending_asset_url = url
-        self._dl_thread = threading.Thread(
-            target=self._download, args=(url, version),
-            daemon=True, name='UpdateDownload')
-        self._dl_thread.start()
+            self._pending_version = version
+            self._pending_asset_url = url
+            self._download_epoch += 1
+            epoch = self._download_epoch
+            self._active_download_version = version
+            self._dl_thread = threading.Thread(
+                target=self._download, args=(url, version),
+                daemon=True, name='UpdateDownload')
+            self._dl_thread.start()
 
-    def _download(self, url: str, version: str):
+    def _newer_release_waiting(self, version: str) -> bool:
+        latest = str(self._latest_requested_version or '')
+        return bool(latest and is_newer_release(latest, version))
+
+    def _handoff_newer_download_if_idle(self, finished_version: str):
+        """If a newer release arrived as this download thread was exiting, start it."""
+        latest = str(self._latest_requested_version or '')
+        url = str(self._latest_requested_url or '')
+        if not latest or not url or self._stop.is_set():
+            return
+        if not is_newer_release(latest, finished_version):
+            return
+        current = threading.current_thread()
+        thread = self._dl_thread
+        if thread and thread.is_alive() and thread is not current:
+            return
+        if str(self._active_download_version or '') == latest and thread and thread.is_alive() and thread is not current:
+            return
+        logger.info(
+            'Download thread for v%s exited; starting newer v%s',
+            finished_version, latest)
+        self._start_download(url, latest)
+
+    def _start_newest_after_stale_download(self):
+        """A newer release appeared while an older installer was finishing."""
+        version = str(self._latest_requested_version or '')
+        url = str(self._latest_requested_url or '')
+        logger.info(
+            'Not offering v%s; newest published release is v%s',
+            self._pending_version or '?', version or '?')
+        self._installer_path = None
+        if url and version and not self._stop.is_set():
+            self._start_download(url, version)
+
+    def _finish_superseded_download(self, version: str):
+        """Stop an older download without touching a newer installer."""
+        logger.info(
+            'Stopped download of v%s; newest published release is v%s',
+            version, self._latest_requested_version or '?')
+        dest = os.path.join(tempfile.gettempdir(), f'MBT_POS_Setup_v{version}.exe')
+        latest = str(self._latest_requested_version or '')
+        if latest and version and latest != version and os.path.isfile(dest):
+            try:
+                os.remove(dest)
+            except Exception:
+                pass
+        if self._installer_path and os.path.basename(self._installer_path) == os.path.basename(dest):
+            self._installer_path = None
+        self._start_newest_after_stale_download()
+
+    def _download(self, url: str, version: str, epoch: int | None = None):
         """
         Download installer to TEMP folder silently (resumable + retries).
         Shows no UI. Signals on_download_ready when complete and verified.
@@ -1973,6 +2275,22 @@ class UpdateChecker:
             tempfile.gettempdir(),
             f'MBT_POS_Setup_v{version}.exe'
         )
+        if epoch is None:
+            epoch = self._download_epoch
+        download_checksum = self._pending_checksum
+
+        try:
+            self._download_body(url, version, dest, epoch, download_checksum)
+        except _DownloadSuperseded:
+            self._finish_superseded_download(version)
+        finally:
+            # A newer release can be requested after the last supersede check
+            # and before this thread exits. Start that download now instead of
+            # waiting for the next periodic check.
+            self._handoff_newer_download_if_idle(version)
+
+    def _download_body(self, url: str, version: str, dest: str, epoch: int, download_checksum: str):
+        self._raise_if_download_superseded(version, epoch)
 
         # Already downloaded in a previous run
         if os.path.isfile(dest):
@@ -1985,8 +2303,9 @@ class UpdateChecker:
                     pass
                 return
             if self._download_complete_enough(size):
-                if self._pending_checksum:
-                    ok, detail = verify_installer_checksum(dest, self._pending_checksum)
+                self._raise_if_download_superseded(version, epoch)
+                if download_checksum:
+                    ok, detail = verify_installer_checksum(dest, download_checksum)
                     if not ok:
                         logger.warning(
                             f'Cached installer checksum failed ({detail}) — re-download')
@@ -1998,6 +2317,12 @@ class UpdateChecker:
                         logger.info(f"Installer already cached+verified: {dest}")
                         _unblock_windows_file(dest)
                         self._installer_path = dest
+                        self._report_download_progress(
+                            size, complete=True, state='complete',
+                            message='Download complete')
+                        if self._newer_release_waiting(version):
+                            self._start_newest_after_stale_download()
+                            return
                         if self.on_download_ready:
                             self.on_download_ready(dest, version)
                         return
@@ -2005,6 +2330,12 @@ class UpdateChecker:
                     logger.info(f"Installer already cached: {dest}")
                     _unblock_windows_file(dest)
                     self._installer_path = dest
+                    self._report_download_progress(
+                        size, complete=True, state='complete',
+                        message='Download complete')
+                    if self._newer_release_waiting(version):
+                        self._start_newest_after_stale_download()
+                        return
                     if self.on_download_ready:
                         self.on_download_ready(dest, version)
                     return
@@ -2017,14 +2348,18 @@ class UpdateChecker:
         for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
             if self._stop.is_set():
                 return
+            self._raise_if_download_superseded(version, epoch)
             try:
                 _ensure_ssl_certs()
                 headers = {'User-Agent': f'MBT-POS/{self.current_version}'}
                 # Refresh checksum from sidecar if still missing
-                if not self._pending_checksum:
-                    self._pending_checksum = fetch_sidecar_checksum(url, headers)
+                if not download_checksum:
+                    download_checksum = fetch_sidecar_checksum(url, headers)
+                    if not self._download_is_superseded(version, epoch):
+                        self._pending_checksum = download_checksum
 
                 self._http_download_file(url, dest, headers)
+                self._raise_if_download_superseded(version, epoch)
 
                 size = os.path.getsize(dest) if os.path.isfile(dest) else 0
                 if not self._download_complete_enough(size):
@@ -2036,8 +2371,8 @@ class UpdateChecker:
                     continue
 
                 self._report_download_progress(size, state='verifying', message='Verifying download')
-                if self._pending_checksum:
-                    ok, detail = verify_installer_checksum(dest, self._pending_checksum)
+                if download_checksum:
+                    ok, detail = verify_installer_checksum(dest, download_checksum)
                     if not ok:
                         logger.error(f'Checksum verification failed: {detail}')
                         try:
@@ -2051,7 +2386,8 @@ class UpdateChecker:
                             'security checksum and was discarded.\n\n'
                             'MBT POS will retry the download automatically.')
                         _log_update(f'Download BAD checksum v{version}: {detail}')
-                        self._schedule_download_retry(url, version)
+                        if self._retry_is_current(version):
+                            self._schedule_download_retry(url, version)
                         return
 
                 logger.info(f"Update downloaded: {dest} ({size/1024/1024:.1f} MB)")
@@ -2061,10 +2397,15 @@ class UpdateChecker:
                 self._report_download_progress(
                     size, complete=True, state='complete', message='Download complete',
                 )
+                if self._newer_release_waiting(version):
+                    self._start_newest_after_stale_download()
+                    return
                 if self.on_download_ready:
                     self.on_download_ready(dest, version)
                 return
 
+            except _DownloadSuperseded:
+                raise
             except Exception as e:
                 last_err = e
                 logger.warning(
@@ -2081,6 +2422,9 @@ class UpdateChecker:
             last_err or RuntimeError('download failed'), self._is_online())
         _log_update(
             f"Download FAILED v{version}: {diag['category']} — {last_err}")
+        if not self._retry_is_current(version):
+            self._finish_superseded_download(version)
+            return
         self._notify_download_issue(version, diag['title'], diag['message'])
         self._schedule_download_retry(url, version)
 
@@ -2165,8 +2509,8 @@ class UpdateChecker:
 
     def _redownload_after_bad_installer(self, installer_path: str = ''):
         """Delete an installer we cannot trust and fetch a fresh copy."""
-        version = self._pending_version or ''
-        url = self._pending_asset_url or ''
+        version = self._latest_requested_version or self._pending_version or ''
+        url = self._latest_requested_url or self._pending_asset_url or ''
         paths = {p for p in (installer_path, self._installer_path) if p}
         if version:
             paths.add(os.path.join(tempfile.gettempdir(), f'MBT_POS_Setup_v{version}.exe'))
@@ -2194,6 +2538,17 @@ class UpdateChecker:
         import subprocess
 
         version = self._pending_version or ''
+        from backend.update_session import installer_matches_version, installer_version_from_path
+        file_ver = installer_version_from_path(installer_path)
+        latest = self._latest_requested_version or version
+        if file_ver and latest and is_newer_release(latest, file_ver):
+            return self._install_failed('superseded', (
+                f'Version {file_ver} is no longer the newest release.\n\n'
+                f'MBT POS will download v{latest} instead.'))
+        if version and not installer_matches_version(installer_path, version):
+            return self._install_failed('superseded', (
+                'The downloaded installer is not the release that is ready to install.\n\n'
+                'MBT POS will download the newest release again.'))
         ok_attempt, reason = can_attempt_auto_install(version) if unattended else (True, '')
         if unattended and not ok_attempt:
             return self._install_failed('deferred', (
@@ -2510,5 +2865,7 @@ class UpdateChecker:
         self._pending_version = None
         self._pending_checksum = ''
         self._pending_signature = ''
+        self._pending_signature_version = ''
+        self._pending_notes = ''
         self._pending_asset_url = ''
         self._expected_bytes = 0
