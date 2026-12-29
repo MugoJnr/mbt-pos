@@ -2220,6 +2220,25 @@ class UpdateChecker:
         latest = str(self._latest_requested_version or '')
         return bool(latest and is_newer_release(latest, version))
 
+    def _handoff_newer_download_if_idle(self, finished_version: str):
+        """If a newer release arrived as this download thread was exiting, start it."""
+        latest = str(self._latest_requested_version or '')
+        url = str(self._latest_requested_url or '')
+        if not latest or not url or self._stop.is_set():
+            return
+        if not is_newer_release(latest, finished_version):
+            return
+        current = threading.current_thread()
+        thread = self._dl_thread
+        if thread and thread.is_alive() and thread is not current:
+            return
+        if str(self._active_download_version or '') == latest and thread and thread.is_alive() and thread is not current:
+            return
+        logger.info(
+            'Download thread for v%s exited; starting newer v%s',
+            finished_version, latest)
+        self._start_download(url, latest)
+
     def _start_newest_after_stale_download(self):
         """A newer release appeared while an older installer was finishing."""
         version = str(self._latest_requested_version or '')
@@ -2264,6 +2283,11 @@ class UpdateChecker:
             self._download_body(url, version, dest, epoch, download_checksum)
         except _DownloadSuperseded:
             self._finish_superseded_download(version)
+        finally:
+            # A newer release can be requested after the last supersede check
+            # and before this thread exits. Start that download now instead of
+            # waiting for the next periodic check.
+            self._handoff_newer_download_if_idle(version)
 
     def _download_body(self, url: str, version: str, dest: str, epoch: int, download_checksum: str):
         self._raise_if_download_superseded(version, epoch)

@@ -390,6 +390,32 @@ class UpdaterReleaseSwitchRegressionTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.new_path))
         self.assertEqual(checker.get_cached_installer(), self.new_path)
 
+    def test_newer_release_starts_when_older_download_thread_is_exiting(self):
+        from backend.updater import UpdateChecker
+        checker = UpdateChecker('3.1.120')
+        started = []
+        body_done = threading.Event()
+        allow_exit = threading.Event()
+
+        def _body(url, version, dest, epoch, download_checksum):
+            started.append(version)
+            if version == '3.1.121':
+                body_done.set()
+                allow_exit.wait(2)
+
+        checker._download_body = _body
+        checker._start_download('https://example.invalid/v3.1.121/MBT_POS_Setup.exe', '3.1.121')
+        self.assertTrue(body_done.wait(2))
+        began = time.time()
+        checker._start_download('https://example.invalid/v3.1.122/MBT_POS_Setup.exe', '3.1.122')
+        allow_exit.set()
+        deadline = time.time() + 2
+        while time.time() < deadline and '3.1.122' not in started:
+            time.sleep(0.02)
+        self.assertIn('3.1.122', started)
+        self.assertLess(time.time() - began, 2.0)
+        self.assertEqual(started.count('3.1.122'), 1)
+
     def test_feed_going_backwards_keeps_verified_newer_installer(self):
         checker = self._checker()
         checker._installer_path = self.new_path
