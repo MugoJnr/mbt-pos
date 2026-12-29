@@ -313,7 +313,9 @@ class ReportsTab(QWidget):
 
         def apply(cfg):
             from desktop.utils.lifecycle import is_alive
-            if not is_alive(self) or isinstance(cfg, Exception) or not isinstance(cfg, dict):
+            if not is_alive(self):
+                return
+            if isinstance(cfg, Exception) or not isinstance(cfg, dict):
                 cfg = {}
             self._apply_settings_on_show = True
             self._apply_report_settings(cfg)

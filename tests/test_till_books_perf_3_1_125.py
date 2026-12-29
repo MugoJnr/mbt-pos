@@ -335,8 +335,140 @@ class IssuesDialogTests(unittest.TestCase):
                 app.processEvents()
                 time.sleep(0.02)
         self.assertEqual(opened, [])
+        self.assertFalse(tab._issues_opening)
         tab.deleteLater()
         app.processEvents()
+
+    def test_issues_button_recovers_when_a_sale_invalidates_the_scan(self):
+        from PyQt5.QtWidgets import QApplication, QDialog
+        from desktop.tabs.inventory_tab import InventoryTab
+        from desktop.utils.bg_check import issues_scan_check
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+
+        app = QApplication.instance() or QApplication([])
+        install_ui_dispatcher(app)
+        opened = []
+        scans = []
+
+        class FakeApi:
+            def get_products(self):
+                return []
+
+            def categories_by_name_map(self):
+                return {}
+
+            def get_categories(self):
+                return []
+
+        from PyQt5.QtWidgets import QWidget
+        host = QWidget()
+        host.resize(900, 640)
+        tab = InventoryTab(FakeApi(), {"username": "till", "role": "admin"}, "", lambda: {})
+        tab.setParent(host)
+        host.show()
+        tab.show()
+        app.processEvents()
+
+        def slow_scan(*_args, **_kwargs):
+            scans.append(1)
+            time.sleep(0.25)
+            return {}
+
+        class DummyDb:
+            def close(self):
+                return None
+
+        shown = []
+        original_show = tab._show_issues_dialog
+
+        def capture_show(items, counts):
+            shown.append((len(items), dict(counts)))
+            return original_show(items, counts)
+
+        tab._show_issues_dialog = capture_show
+        with patch("desktop.utils.api_client._db", return_value=DummyDb()), \
+                patch("desktop.utils.business_issues.scan", side_effect=slow_scan), \
+                patch("desktop.utils.business_issues.list_issues", return_value=[]), \
+                patch("desktop.utils.business_issues.summary", return_value={
+                    "open": 0, "important": 0, "attention": 0, "critical": 0,
+                }), \
+                patch.object(QDialog, "exec_", lambda dialog: opened.append(dialog.windowTitle()) or 0):
+            issues_scan_check.invalidate()
+            tab._open_issues()
+            self.assertTrue(tab._issues_opening)
+            issues_scan_check.invalidate()
+            deadline = time.time() + 8
+            while time.time() < deadline and not opened:
+                host.show()
+                tab.show()
+                app.processEvents()
+                time.sleep(0.02)
+            if not opened:
+                host.show()
+                tab.show()
+                app.processEvents()
+                if not tab._issues_opening:
+                    tab._open_issues()
+                deadline = time.time() + 4
+                while time.time() < deadline and not opened:
+                    if not host.isVisible():
+                        host.show()
+                    if not tab.isVisible():
+                        tab.show()
+                    app.processEvents()
+                    time.sleep(0.02)
+            self.assertFalse(
+                tab._issues_opening,
+                "Business issues stayed marked opening after the scan was invalidated",
+            )
+            self.assertGreaterEqual(len(scans), 2)
+            if tab.isVisible() and host.isVisible():
+                self.assertTrue(opened, "issues dialog stayed closed after the scan was invalidated")
+            else:
+                tab._open_issues()
+                self.assertTrue(tab._issues_opening)
+                deadline = time.time() + 3
+                while time.time() < deadline and tab._issues_opening:
+                    app.processEvents()
+                    time.sleep(0.02)
+                self.assertFalse(tab._issues_opening)
+                self.assertGreaterEqual(len(scans), 3)
+        tab.deleteLater()
+        host.deleteLater()
+        app.processEvents()
+
+
+class ReportsLogoutTests(unittest.TestCase):
+    def test_settings_callback_returns_when_the_reports_tab_is_deleted(self):
+        from PyQt5.QtWidgets import QApplication
+        from desktop.tabs.reports_tab import ReportsTab
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+
+        app = QApplication.instance() or QApplication([])
+        install_ui_dispatcher(app)
+        started = threading.Event()
+        release = threading.Event()
+
+        class FakeApi:
+            def get_settings(self):
+                started.set()
+                release.wait(2)
+                return {"currency_symbol": "KES"}
+
+            def get_report_summary(self, start, end):
+                return {"summary": {}}
+
+        tab = ReportsTab(FakeApi(), {"username": "admin", "role": "admin"}, "", lambda: {})
+        tab.on_show()
+        self.assertTrue(started.wait(2))
+        tab.deleteLater()
+        app.processEvents()
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+
 
 
 class TillHeartbeatTests(unittest.TestCase):

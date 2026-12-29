@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 # revision, and that key change drops the cached result immediately.
 DEFAULT_TTL_S = 180.0
 
+# Delivered when a running check is invalidated before it can store a result.
+CANCELLED = object()
+
 
 class CachedCheck:
     def __init__(self, ttl_s: float = DEFAULT_TTL_S):
@@ -103,9 +106,11 @@ class CachedCheck:
             elif rerun is not None:
                 work2, apply2, key2, force2 = rerun
                 self.request(work2, apply2, force=force2, key=key2)
-            elif waiting and error is None:
-                # The shop changed while this check ran. Do not show the old answer.
-                pass
+            else:
+                # The shop changed while this check ran. Tell callers so a
+                # button waiting on the result is not left stuck.
+                for callback in waiting:
+                    self._deliver(callback, CANCELLED)
 
         threading.Thread(target=runner, name="mbt-till-check", daemon=True).start()
 
