@@ -420,6 +420,8 @@ class MainTillBulkBackfill(_Shop):
         user = dict(self.q("SELECT * FROM users WHERE id=?", self.ids["owner"])[0])
         tab = InventoryTab(self.owner, user, self._db_path, lambda: {})
         tab.refresh()
+        tab.show()
+        self._app.processEvents()
         self._tabs.append(tab)
         seen = []
 

@@ -1625,13 +1625,55 @@ class InventoryTab(QWidget):
         except RuntimeError:
             pass
 
+    def cancel_issues_request(self):
+        """Drop a scan that is still running. The dialog must not open later."""
+        self._issues_token = int(getattr(self, '_issues_token', 0) or 0) + 1
+        self._issues_opening = False
+        stats = getattr(self, '_stats', None)
+        if stats is not None and 'Checking business issues' in (stats.text() or ''):
+            try:
+                self.refresh()
+            except Exception:
+                pass
+
+    def hideEvent(self, event):
+        self.cancel_issues_request()
+        super().hideEvent(event)
+
+    def _issues_request_alive(self, token: int) -> bool:
+        from desktop.utils.lifecycle import is_alive
+        if token != int(getattr(self, '_issues_token', 0) or 0):
+            return False
+        if not is_alive(self):
+            return False
+        try:
+            if not self.isVisible():
+                return False
+        except RuntimeError:
+            return False
+        win = self.window()
+        if win is None or not is_alive(win):
+            return False
+        if getattr(win, '_closing', False):
+            return False
+        try:
+            if not win.isVisible():
+                return False
+        except RuntimeError:
+            return False
+        return True
+
     def _open_issues(self):
         """Scan issues off the UI thread, then open the dialog with the result."""
         if getattr(self, '_issues_opening', False):
             return
         self._issues_opening = True
+        self._issues_token = int(getattr(self, '_issues_token', 0) or 0) + 1
+        token = self._issues_token
+        stats = getattr(self, '_stats', None)
+        if stats is not None:
+            stats.setText('Checking business issues…')
         from desktop.utils.bg_check import issues_scan_check
-        from desktop.utils.lifecycle import is_alive
         actor = str(self.user.get('username') or 'till')
         user = self.user
 
@@ -1657,13 +1699,24 @@ class InventoryTab(QWidget):
             raise last_error
 
         def apply(payload):
+            if token != int(getattr(self, '_issues_token', 0) or 0):
+                return
             self._issues_opening = False
-            if not is_alive(self):
+            if not self._issues_request_alive(token):
                 return
             if isinstance(payload, Exception) or not isinstance(payload, dict):
                 if isinstance(payload, Exception):
                     _log.error('issues scan failed: %s', payload)
+                stats_now = getattr(self, '_stats', None)
+                if stats_now is not None:
+                    stats_now.setText('Business issues could not be checked.')
                 return
+            stats_now = getattr(self, '_stats', None)
+            if stats_now is not None and 'Checking business issues' in (stats_now.text() or ''):
+                try:
+                    self.refresh()
+                except Exception:
+                    stats_now.setText('')
             self._show_issues_dialog(payload.get('items') or [], payload.get('counts') or {})
 
         issues_scan_check.request(work, apply, force=True)

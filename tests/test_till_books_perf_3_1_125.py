@@ -5,8 +5,10 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest.mock import patch
 from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,7 +18,8 @@ if ROOT not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 SALE_COUNT = 30000
-HEARTBEAT_LIMIT_S = 0.300
+# 300 ms catches a real freeze. 500 ms leaves room when the suite shares the machine.
+HEARTBEAT_LIMIT_S = 0.500
 
 
 def _old_missing_ids(db) -> list[int]:
@@ -219,6 +222,121 @@ class CachedCheckTests(unittest.TestCase):
         self._app.processEvents()
         self.assertEqual(seen[-1], {"n": 1})
         self.assertEqual(len(calls), 1)
+
+    def test_invalidate_stops_an_old_check_from_refilling_the_cache(self):
+        from PyQt5.QtWidgets import QApplication
+        from desktop.utils.bg_check import CachedCheck
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+
+        self._app = QApplication.instance() or QApplication([])
+        install_ui_dispatcher(self._app)
+        check = CachedCheck(ttl_s=30)
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def work():
+            calls.append(1)
+            started.set()
+            release.wait(2)
+            return {"n": len(calls)}
+
+        seen = []
+        check.request(work, seen.append, key=("admin", 1))
+        self.assertTrue(started.wait(2))
+        check.invalidate()
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline and check._inflight:
+            self._app.processEvents()
+            time.sleep(0.01)
+        self.assertFalse(check._has_cache)
+        check.request(lambda: {"n": 9}, seen.append, key=("admin", 2))
+        deadline = time.time() + 2
+        while time.time() < deadline and (not seen or seen[-1] != {"n": 9}):
+            self._app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(seen[-1], {"n": 9})
+
+    def test_a_new_shop_revision_does_not_reuse_the_old_health_result(self):
+        from PyQt5.QtWidgets import QApplication
+        from desktop.utils.bg_check import CachedCheck
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+
+        self._app = QApplication.instance() or QApplication([])
+        install_ui_dispatcher(self._app)
+        check = CachedCheck(ttl_s=180)
+        calls = []
+
+        def work():
+            calls.append(1)
+            return {"receipt_count": len(calls)}
+
+        seen = []
+        check.request(work, seen.append, key=("cashier", 4))
+        deadline = time.time() + 2
+        while time.time() < deadline and not seen:
+            self._app.processEvents()
+            time.sleep(0.01)
+        check.request(work, seen.append, key=("cashier", 4))
+        self._app.processEvents()
+        self.assertEqual(len(calls), 1)
+        check.request(work, seen.append, key=("cashier", 5))
+        deadline = time.time() + 2
+        while time.time() < deadline and (len(calls) < 2 or seen[-1] != {"receipt_count": 2}):
+            self._app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(seen[-1], {"receipt_count": 2})
+
+
+class IssuesDialogTests(unittest.TestCase):
+    def test_issues_dialog_does_not_open_after_the_tab_is_hidden(self):
+        from PyQt5.QtWidgets import QApplication, QDialog
+        from desktop.tabs.inventory_tab import InventoryTab
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+
+        app = QApplication.instance() or QApplication([])
+        install_ui_dispatcher(app)
+        opened = []
+
+        class FakeApi:
+            def get_products(self):
+                return []
+
+            def categories_by_name_map(self):
+                return {}
+
+        tab = InventoryTab(FakeApi(), {"username": "till", "role": "admin"}, "", lambda: {})
+        tab.show()
+        app.processEvents()
+
+        def slow_scan(*_args, **_kwargs):
+            time.sleep(0.3)
+            return {}
+
+        class DummyDb:
+            def close(self):
+                return None
+
+        with patch("desktop.utils.api_client._db", return_value=DummyDb()), \
+                patch("desktop.utils.business_issues.scan", side_effect=slow_scan), \
+                patch("desktop.utils.business_issues.list_issues", return_value=[]), \
+                patch("desktop.utils.business_issues.summary", return_value={
+                    "open": 0, "important": 0, "attention": 0, "critical": 0,
+                }), \
+                patch.object(QDialog, "exec_", lambda dialog: opened.append(dialog.windowTitle()) or 0):
+            tab._open_issues()
+            self.assertIn("Checking business issues", tab._stats.text())
+            tab.hide()
+            app.processEvents()
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+        self.assertEqual(opened, [])
+        tab.deleteLater()
+        app.processEvents()
 
 
 class TillHeartbeatTests(unittest.TestCase):

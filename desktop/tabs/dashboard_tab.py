@@ -1219,7 +1219,12 @@ class DashboardTab(QWidget):
                 f"{alert_text}"
             )
 
-        shop_health_check.request(lambda: self.api.shop_health_summary(), apply)
+        from desktop.utils.bg_check import till_check_key
+        shop_health_check.request(
+            lambda: self.api.shop_health_summary(),
+            apply,
+            key=till_check_key(self.api, self.user),
+        )
 
     def _load(self):
         """Reload the dashboard. Report queries run off the UI thread."""

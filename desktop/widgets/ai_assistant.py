@@ -574,14 +574,40 @@ class AiAssistantPanel(QFrame):
 
         api = getattr(self.mw, 'api', None)
         user = getattr(self.mw, 'user_data', {}) or {}
-        data = {}
-        try:
-            if api:
-                data = _heuristic_insights(api, user)
-        except Exception as e:
-            log.debug('home insights: %s', e)
-            data = {'summary': '—', 'alerts': [], 'recommendations': []}
+        self._status_line.setText('Checking today…')
+        if not hasattr(self, '_home_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._home_loader = LatestLoad()
 
+        def work():
+            if not api:
+                return {'summary': '—', 'alerts': [], 'recommendations': []}
+            return _heuristic_insights(api, user)
+
+        def apply(data):
+            from desktop.utils.lifecycle import is_alive
+            if not is_alive(self):
+                return
+            if isinstance(data, Exception) or not isinstance(data, dict):
+                data = {'summary': '—', 'alerts': [], 'recommendations': []}
+            self._paint_home_insights(data)
+
+        self._home_loader.start(work, apply)
+
+        self._home_recent.clear()
+        try:
+            u = user.get('user') or user
+            uid = str(u.get('id') or u.get('username') or '')
+            for row in get_conversation_store().list(uid)[:6]:
+                title = row.get('title') or 'Chat'
+                item = QListWidgetItem(('* ' if row.get('pinned') else '') + title)
+                item.setData(Qt.UserRole, row)
+                self._home_recent.addItem(item)
+        except Exception:
+            pass
+        self.refresh_theme()
+
+    def _paint_home_insights(self, data):
         self._status_line.setText(data.get('summary') or 'Store snapshot unavailable.')
         alerts = data.get('alerts') or []
         self._kpi_inv.set_value(alerts[0] if alerts else 'No urgent alerts', 'ok' if not alerts or 'No urgent' in str(alerts[0]) else 'warn')
@@ -598,19 +624,6 @@ class AiAssistantPanel(QFrame):
 
         recs = data.get('recommendations') or []
         self._recs.setText('• ' + '\n• '.join(recs[:4]) if recs else 'No recommendations yet.')
-
-        self._home_recent.clear()
-        try:
-            u = user.get('user') or user
-            uid = str(u.get('id') or u.get('username') or '')
-            for row in get_conversation_store().list(uid)[:6]:
-                title = row.get('title') or 'Chat'
-                item = QListWidgetItem(('* ' if row.get('pinned') else '') + title)
-                item.setData(Qt.UserRole, row)
-                self._home_recent.addItem(item)
-        except Exception:
-            pass
-        self.refresh_theme()
 
     def _run_quick(self, label: str, kind: str):
         # Map quick action to a concrete prompt + optional module switch context

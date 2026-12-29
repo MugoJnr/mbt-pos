@@ -557,6 +557,8 @@ class MainTillDuplicateCogs(_Shop):
         user = dict(self.q("SELECT * FROM users WHERE id=?", self.ids["owner"])[0])
         inv = InventoryTab(self.owner, user, self._db_path, lambda: {})
         inv.refresh()
+        inv.show()
+        self._app.processEvents()
         self._tabs.append(inv)
         seen = []
 

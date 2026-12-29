@@ -3528,6 +3528,11 @@ class MainWindow(QMainWindow):
                         pass
             return
         if revision != previous:
+            try:
+                from desktop.utils.bg_check import invalidate_till_checks
+                invalidate_till_checks()
+            except Exception:
+                pass
             dash = (getattr(self, '_tabs', {}) or {}).get('dashboard')
             if dash is not None and hasattr(dash, '_refresh_pending_banner'):
                 try:
@@ -3643,6 +3648,17 @@ class MainWindow(QMainWindow):
                 return
         global _main_window
         self._closing = True
+        try:
+            from desktop.utils.bg_check import invalidate_till_checks
+            invalidate_till_checks()
+        except Exception:
+            pass
+        inv = (getattr(self, '_tabs', {}) or {}).get('inventory')
+        if inv is not None and hasattr(inv, 'cancel_issues_request'):
+            try:
+                inv.cancel_issues_request()
+            except Exception:
+                pass
         try:
             t = getattr(self, '_idle_timer', None)
             if t is not None:
@@ -3765,6 +3781,17 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._closing = True
+        try:
+            from desktop.utils.bg_check import invalidate_till_checks
+            invalidate_till_checks()
+        except Exception:
+            pass
+        inv = (getattr(self, '_tabs', {}) or {}).get('inventory')
+        if inv is not None and hasattr(inv, 'cancel_issues_request'):
+            try:
+                inv.cancel_issues_request()
+            except Exception:
+                pass
         hwnd = self._windows_session_hwnd
         if hwnd:
             try:

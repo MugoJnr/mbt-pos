@@ -57,7 +57,8 @@ def _request_books_offer(page) -> None:
             return
         page._show_books_offer(payload)
 
-    books_offer_check.request(work, apply)
+    from desktop.utils.bg_check import till_check_key
+    books_offer_check.request(work, apply, key=till_check_key(api, getattr(page.p, 'user', None)))
 
 
 def _fmt(n, cur='KES'):

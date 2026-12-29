@@ -300,19 +300,26 @@ class ReportsTab(QWidget):
                 self._preset.set_value('custom')
 
     def on_show(self):
-        try:
-            from desktop.utils.auto_fill import AutoFillService
-            cfg = self.config_getter() or {}
-            AutoFillService.apply_reports_default_dates(self, cfg)
-        except Exception:
-            pass
-        # Guarantee To ≤ today (never a far-future default)
-        if self._e.date() > QDate.currentDate():
-            self._e.setDate(QDate.currentDate())
-        if self._s.date() > self._e.date():
-            self._s.setDate(self._e.date())
-        self._load_schedule()
-        self.refresh()
+        # Read settings off the UI thread, then apply the default dates and load.
+        if not hasattr(self, '_settings_loader'):
+            from desktop.utils.bg_check import LatestLoad
+            self._settings_loader = LatestLoad()
+
+        def work():
+            try:
+                return self.api.get_settings() or {}
+            except Exception:
+                return {}
+
+        def apply(cfg):
+            from desktop.utils.lifecycle import is_alive
+            if not is_alive(self) or isinstance(cfg, Exception) or not isinstance(cfg, dict):
+                cfg = {}
+            self._apply_settings_on_show = True
+            self._apply_report_settings(cfg)
+            self.refresh()
+
+        self._settings_loader.start(work, apply)
 
     def _ai_summary(self):
         """Optional AI briefing for the selected report period."""
@@ -339,14 +346,18 @@ class ReportsTab(QWidget):
     def refresh(self):
         start = self._s.date().toString(DATE_API_FMT)
         end   = self._e.date().toString(DATE_API_FMT)
-        cfg   = self.config_getter() or {}
-        cur   = cfg.get('currency_symbol', 'KES')
+        cur   = 'KES'
         if not hasattr(self, '_loader'):
             from desktop.utils.bg_check import LatestLoad
             self._loader = LatestLoad()
 
         def work():
             bundle = {'start': start, 'end': end, 'cur': cur}
+            try:
+                bundle['settings'] = self.api.get_settings() or {}
+            except Exception:
+                bundle['settings'] = {}
+            bundle['cur'] = (bundle['settings'] or {}).get('currency_symbol') or cur
             try:
                 bundle['data'] = self.api.get_report_summary(start, end)
             except Exception as exc:
@@ -381,9 +392,29 @@ class ReportsTab(QWidget):
             from desktop.utils.lifecycle import is_alive
             if not is_alive(self) or isinstance(bundle, Exception) or not isinstance(bundle, dict):
                 return
+            self._apply_report_settings(bundle.get('settings') or {})
             self._paint_reports(bundle)
 
         self._loader.start(work, apply)
+
+    def _apply_report_settings(self, cfg):
+        if getattr(self, '_apply_settings_on_show', False):
+            self._apply_settings_on_show = False
+            try:
+                from desktop.utils.auto_fill import AutoFillService
+                AutoFillService.apply_reports_default_dates(self, cfg or {})
+            except Exception:
+                pass
+            if self._e.date() > QDate.currentDate():
+                self._e.setDate(QDate.currentDate())
+            if self._s.date() > self._e.date():
+                self._s.setDate(self._e.date())
+        try:
+            self._sched_daily.setChecked((cfg or {}).get('auto_report_daily', '0') == '1')
+            self._sched_weekly.setChecked((cfg or {}).get('auto_report_weekly', '0') == '1')
+            self._sched_day.setCurrentIndex(int((cfg or {}).get('auto_report_weekday', '0') or 0))
+        except Exception as e:
+            _log.warning(f"Load schedule: {e}")
 
     def _paint_reports(self, bundle):
         start = bundle['start']
