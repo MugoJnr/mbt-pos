@@ -23,6 +23,18 @@ from desktop.utils.issue_groups import (
 from desktop.utils.issue_repairs import repair_fields, repair_issue
 
 
+def _http_status(result, default=200) -> int:
+    """Use a numeric HTTP code. A saved status such as 'dismissed' is not a code."""
+    raw = (result or {}).get("status")
+    try:
+        code = int(raw)
+    except (TypeError, ValueError):
+        return default if not (result or {}).get("error") else 400
+    if 100 <= code <= 599:
+        return code
+    return default if not (result or {}).get("error") else 400
+
+
 def register_issue_routes(web) -> None:
     from web.web_routes import _get_db
 
@@ -65,7 +77,7 @@ def register_issue_routes(web) -> None:
                     db, code, str(body.get("mode") or ""),
                     str(_user().get("username") or "superadmin"),
                 )
-                return jsonify(result), int(result.get("status") or 200)
+                return jsonify(result), _http_status(result)
             finally:
                 db.close()
 
@@ -149,11 +161,7 @@ def register_issue_routes(web) -> None:
                 db = _get_db()
                 try:
                     result = fn(db, _user(), product_id, rule_code, body)
-                    try:
-                        http_status = int(result.get("status") or 200)
-                    except (TypeError, ValueError):
-                        http_status = 200
-                    return jsonify(result), http_status
+                    return jsonify(result), _http_status(result)
                 finally:
                     db.close()
 
@@ -217,11 +225,7 @@ def register_issue_routes(web) -> None:
             db = _get_db()
             try:
                 result = repair_issue(db, _user(), issue_id, body)
-                try:
-                    http_status = int(result.get("status") or 200)
-                except (TypeError, ValueError):
-                    http_status = 200
-                return jsonify(result), http_status
+                return jsonify(result), _http_status(result)
             finally:
                 db.close()
 
@@ -237,7 +241,7 @@ def register_issue_routes(web) -> None:
             db = _get_db()
             try:
                 result = dismiss_issue(db, _user(), issue_id, str(body.get("reason") or ""))
-                return jsonify(result), int(result.get("status") or 200)
+                return jsonify(result), _http_status(result)
             finally:
                 db.close()
 
@@ -255,7 +259,7 @@ def register_issue_routes(web) -> None:
                 result = snooze_issue(
                     db, _user(), issue_id, body.get("days") or 1, str(body.get("reason") or ""),
                 )
-                return jsonify(result), int(result.get("status") or 200)
+                return jsonify(result), _http_status(result)
             finally:
                 db.close()
 

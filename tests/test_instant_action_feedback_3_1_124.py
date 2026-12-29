@@ -319,7 +319,7 @@ class InstantActionFeedbackTests(unittest.TestCase):
             "desktop/tabs/receipts_tab.py": ["Receipt voided.", "action_ok"],
             "desktop/tabs/finance_tab.py": ["Expense updated.", "Expense deleted.", "Posted"],
             "desktop/tabs/consumption_tab.py": ["action_ok(self, saved_text)", "Consumption voided"],
-            "desktop/tabs/debt_tab.py": ["action_ok(self, msg)"],
+            "desktop/tabs/debt_tab.py": ["action_ok(host, msg)", "self.accept()"],
             "desktop/dialogs/receive_stock_dialog.py": ["Delivery details saved.", "Void request sent"],
             "desktop/tabs/settings_tab.py": ["Super-Admin PIN updated."],
             "desktop/tabs/audio_settings_panel.py": ["Audio settings saved."],
@@ -386,3 +386,34 @@ class TillToastFeedbackTests(unittest.TestCase):
         self.assertIn("PIN was not accepted.", marks)
         toast.deleteLater()
         host.deleteLater()
+
+    def test_dialog_success_toast_stays_on_the_parent_after_close(self):
+        from PyQt5.QtWidgets import QDialog, QLabel, QMainWindow
+        from desktop.utils.quiet_ui import action_ok
+        from desktop.utils.ui_polish import ToastNotification
+
+        host = QMainWindow()
+        host.resize(640, 400)
+        host.show()
+        dialog = QDialog(host)
+        dialog.resize(320, 180)
+        dialog.show()
+        action_ok(dialog, "Payment recorded PAY-1.")
+        self.app.processEvents()
+        visible = [toast for toast in ToastNotification._active if toast.isVisible()]
+        self.assertTrue(visible)
+        self.assertIs(visible[-1].parent(), host)
+        dialog.accept()
+        self.app.processEvents()
+        self.assertTrue(visible[-1].isVisible())
+        self.assertIn("Payment recorded PAY-1.", [label.text() for label in visible[-1].findChildren(QLabel)])
+        toast = visible[-1]
+        try:
+            ToastNotification._active = [item for item in ToastNotification._active if item is not toast]
+            toast.close()
+            toast.deleteLater()
+        except RuntimeError:
+            pass
+        dialog.deleteLater()
+        host.deleteLater()
+        self.app.processEvents()

@@ -245,12 +245,13 @@ class ReturnSaleDialog(QDialog):
             self.accept()
             return
         if res and res.get('success') and res.get('executed'):
-            from desktop.utils.quiet_ui import action_ok
-            action_ok(
-                self,
-                f"Return recorded · {res.get('receipt_number') or 'ok'} · KSh {float(res.get('refund_total') or 0):,.2f}",
+            from desktop.utils.quiet_ui import action_ok, stable_toast_host
+            host = stable_toast_host(self.parent() or self)
+            message = (
+                f"Return recorded · {res.get('receipt_number') or 'ok'} · KSh {float(res.get('refund_total') or 0):,.2f}"
             )
             self.accept()
+            action_ok(host, message)
             return
         from desktop.utils.quiet_ui import action_fail
         action_fail(self, (res or {}).get('error', 'Return failed.'))

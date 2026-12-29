@@ -939,19 +939,19 @@ class ReceiveStockDialog(QDialog):
             action_fail(self, (res or {}).get('error', 'Receive failed.'))
             return
         if res.get('duplicate'):
-            from desktop.utils.quiet_ui import action_ok
-            action_ok(self, f"{res.get('receipt_number')} was already saved. Stock was not added again.")
+            saved = f"{res.get('receipt_number')} was already saved. Stock was not added again."
             full = self.api.get_stock_receipt(res.get('receipt_id')) if res.get('receipt_id') else res
         else:
-            from desktop.utils.quiet_ui import action_ok
-            action_ok(
-                self,
-                f"{res.get('receipt_number')} · {len(res.get('lines') or self._lines)} products · {_money(res.get('grand_total'))}",
+            saved = (
+                f"{res.get('receipt_number')} · {len(res.get('lines') or self._lines)} products · {_money(res.get('grand_total'))}"
             )
             full = res
         if full and not full.get('error'):
             DeliveryReceiptDialog(self.api, full, self).exec_()
+        from desktop.utils.quiet_ui import action_ok, stable_toast_host
+        host = stable_toast_host(self.parent() or self)
         self.accept()
+        action_ok(host, saved)
 
 
 class DeliveryReceiptDialog(QDialog):
@@ -1168,8 +1168,10 @@ class DeliveryReceiptDialog(QDialog):
         if not res or not res.get('success'):
             action_fail(self, (res or {}).get('error', 'Could not edit the delivery.'))
             return
-        action_ok(self, res.get('message') or 'Delivery details saved.')
+        from desktop.utils.quiet_ui import stable_toast_host
+        host = stable_toast_host(self.parent() or self)
         self._reload()
+        action_ok(host, res.get('message') or 'Delivery details saved.')
 
     def _backdate(self):
         from PyQt5.QtWidgets import QInputDialog

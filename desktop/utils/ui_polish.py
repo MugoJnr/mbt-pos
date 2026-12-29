@@ -151,9 +151,15 @@ class ToastNotification(QFrame):
     ) -> "ToastNotification":
         host = None
         try:
-            host = parent.window() if parent is not None else None
+            from desktop.utils.quiet_ui import stable_toast_host
+            host = stable_toast_host(parent)
         except Exception:
-            host = parent
+            host = None
+        if host is None:
+            try:
+                host = parent.window() if parent is not None else None
+            except Exception:
+                host = parent
         if host is None:
             try:
                 from PyQt5.QtWidgets import QApplication
@@ -173,7 +179,14 @@ class ToastNotification(QFrame):
             # Never create a free top-level toast HWND
             return None  # type: ignore[return-value]
         key = " ".join(str(message or "").split()).casefold()
-        cls._active = [t for t in cls._active if t.isVisible()]
+        alive = []
+        for existing in cls._active:
+            try:
+                if existing.isVisible():
+                    alive.append(existing)
+            except RuntimeError:
+                pass
+        cls._active = alive
         for existing in cls._active:
             if (
                 getattr(existing, "_message_key", None) == key

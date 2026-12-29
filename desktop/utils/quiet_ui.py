@@ -14,25 +14,79 @@ from typing import Optional
 log = logging.getLogger("mbt.quiet_ui")
 
 
-def _resolve_toast_host(parent):
-    """Prefer a real window host — never birth a parentless toast HWND."""
+def _is_dialog_host(widget) -> bool:
+    if widget is None:
+        return False
     try:
-        if parent is not None:
-            win = parent.window() if hasattr(parent, "window") else parent
-            if win is not None:
-                return win
+        from PyQt5.QtWidgets import QDialog
+        if isinstance(widget, QDialog):
+            return True
     except Exception:
         pass
+    name = widget.__class__.__name__
+    return name.endswith("Dialog") or name.endswith("Dlg")
+
+
+def stable_toast_host(parent):
+    """Keep the toast on a window that stays open after a dialog closes."""
+    widget = parent
+    seen = set()
+    while widget is not None and id(widget) not in seen:
+        seen.add(id(widget))
+        try:
+            window = widget.window() if hasattr(widget, "window") else widget
+        except Exception:
+            window = widget
+        if window is not None and not _is_dialog_host(window):
+            return window
+        nxt = None
+        try:
+            nxt = window.parent() if window is not None else None
+        except Exception:
+            nxt = None
+        if nxt is None and widget is not window:
+            try:
+                nxt = widget.parent()
+            except Exception:
+                nxt = None
+        widget = nxt
     try:
         from PyQt5.QtWidgets import QApplication
         app = QApplication.instance()
         if app is not None:
-            aw = app.activeWindow()
-            if aw is not None:
-                return aw
-            for w in app.topLevelWidgets():
-                if w is not None and w.isVisible() and w.__class__.__name__ == "MainWindow":
-                    return w
+            for candidate in app.topLevelWidgets():
+                if (
+                    candidate is not None
+                    and candidate.isVisible()
+                    and candidate.__class__.__name__ == "MainWindow"
+                ):
+                    return candidate
+            active = app.activeWindow()
+            if active is not None and not _is_dialog_host(active):
+                return active
+    except Exception:
+        pass
+    # A parentless dialog that stays open is still a usable host.
+    try:
+        if parent is not None:
+            window = parent.window() if hasattr(parent, "window") else parent
+            if window is not None:
+                return window
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_toast_host(parent):
+    """Prefer a real window host — never birth a parentless toast HWND."""
+    host = stable_toast_host(parent)
+    if host is not None:
+        return host
+    try:
+        if parent is not None:
+            win = parent.window() if hasattr(parent, "window") else parent
+            if win is not None and not _is_dialog_host(win):
+                return win
     except Exception:
         pass
     return None

@@ -1384,14 +1384,15 @@ class _CollectPaymentDialog(QDialog):
                        f"Amount Paid: {_fmt(amt, cur)}\n"
                        f"Balance After: {_fmt(bal_after, cur)}\n\n"
                        f"{'PAID IN FULL' if status == 'paid' else f'Remaining: {_fmt(bal_after, cur)}'}")
-                from desktop.utils.quiet_ui import action_ok
-                action_ok(self, msg)
+                from desktop.utils.quiet_ui import action_ok, stable_toast_host
+                host = stable_toast_host(self.parent() or self.p)
                 try:
                     from desktop.utils.state_reset import StateResetManager
                     StateResetManager.reset_debt_payment(self)
                 except Exception:
                     pass
                 self.accept()
+                action_ok(host, msg)
             else:
                 QMessageBox.critical(self, 'Error', res.get('error', 'Failed.'))
         except Exception as e:
@@ -1704,8 +1705,10 @@ class _CustomerCollectDialog(QDialog):
         ]
         detail = " · ".join(lines[:4])
         receipt = result.get('collection_receipt') or ''
-        action_ok(self, f"Payment recorded {receipt}. {detail}".strip())
+        from desktop.utils.quiet_ui import stable_toast_host
+        host = stable_toast_host(self.parent() or self.p)
         self.accept()
+        action_ok(host, f"Payment recorded {receipt}. {detail}".strip())
 
 
 class _CustomerLedgerDialog(QDialog):
