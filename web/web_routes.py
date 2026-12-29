@@ -3099,10 +3099,20 @@ def _get_db():
     """Get DB from Flask g (reuse backend connection if available)."""
     if 'db' not in g:
         from backend.app import DB_PATH
-        g.db = sqlite3.connect(DB_PATH)
+        g.db = sqlite3.connect(DB_PATH, timeout=8.0)
         g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA journal_mode=WAL")
-        g.db.execute("PRAGMA foreign_keys=ON")
+        try:
+            from mbt_paths import configure_sqlite_connection
+            configure_sqlite_connection(g.db)
+        except Exception:
+            g.db.execute("PRAGMA journal_mode=WAL")
+            g.db.execute("PRAGMA foreign_keys=ON")
+            g.db.execute("PRAGMA busy_timeout=8000")
+        try:
+            from backend.shop_revision import ensure_shop_revision
+            ensure_shop_revision(g.db)
+        except Exception:
+            pass
     return g.db
 
 

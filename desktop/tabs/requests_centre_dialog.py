@@ -77,7 +77,8 @@ class RequestsCentreDialog(QDialog):
                 self.kind.setCurrentIndex(index)
                 self.kind.blockSignals(False)
         self._timer = QTimer(self)
-        self._timer.setInterval(20000)
+        self._timer.setInterval(2000)
+        self._busy = False
         self._timer.timeout.connect(self._refresh_quiet)
         self._timer.start()
         self._reload()
@@ -223,6 +224,8 @@ class RequestsCentreDialog(QDialog):
 
     def _refresh_quiet(self):
         """While this list is open, pick up a decision made on the web. A closed dialog does not poll."""
+        if getattr(self, "_busy", False):
+            return
         self._reload(quiet=True)
 
     def _reload(self, quiet=False):
@@ -360,13 +363,42 @@ class RequestsCentreDialog(QDialog):
         if pin:
             body["pin"] = pin
             body["pin_username"] = getattr(self, "_pin_user", "") or ""
-        result = self.api.bulk_approve_requests(body) or {}
-        self._current_item = None
-        self._current_detail = None
-        self._reload()
-        self._paint_decisions()
-        box = QMessageBox.warning if (result.get("error") or result.get("failed_count")) else QMessageBox.information
-        box(self, "Bulk approve", self.bulk_result_text(result))
+        from desktop.utils.shop_action import run_shop_action
+        if self._busy:
+            return
+        self._busy = True
+
+        def _done():
+            self._busy = False
+            self._current_item = None
+            self._current_detail = None
+            self._reload()
+            self._paint_decisions()
+
+        def _ok(result):
+            if result.get("failed_count"):
+                from desktop.utils.quiet_ui import action_fail
+                action_fail(self, self.bulk_result_text(result))
+
+        def _bulk_work():
+            result = self.api.bulk_approve_requests(body) or {}
+            if result.get("error"):
+                return result
+            if int(result.get("approved_count") or 0) <= 0:
+                result = dict(result)
+                result["success"] = False
+                result["error"] = self.bulk_result_text(result)
+            return result
+
+        run_shop_action(
+            self,
+            _bulk_work,
+            success="Approved. The selected requests were saved.",
+            failure="Nothing was approved.",
+            on_success=_ok,
+            on_done=_done,
+        )
+        # Partial failures still refresh the list in _done.
 
     def _user_id(self):
         try:
@@ -633,11 +665,12 @@ class RequestsCentreDialog(QDialog):
             return 0
 
     def _finish_decision(self, result, message, dialog):
+        from desktop.utils.quiet_ui import action_fail, action_ok
         parent = self._parent_for(dialog)
-        if not result or result.get("error"):
-            QMessageBox.warning(parent, "Decision", (result or {}).get("error") or "The request was not changed.")
+        if not result or result.get("error") or result.get("success") is False:
+            action_fail(parent, (result or {}).get("error") or "The request was not changed.")
             return
-        QMessageBox.information(parent, "Decision", message)
+        action_ok(parent, message)
         if dialog is not None:
             dialog.accept()
         self._current_item = None
@@ -663,24 +696,50 @@ class RequestsCentreDialog(QDialog):
         source = str(item.get("source") or "")
         source_id = self._source_id()
         detail = self._current_detail or {}
-        if source == "backdate":
-            result = self.api.approve_backdate_request(source_id, detail.get("version"))
-            message = "Approved. The sale was posted once."
-        elif source == "stock":
-            result = self.api.review_stock_adjustment(source_id, "approved", "", pin)
-            message = "Approved. The stock change was posted once."
-        elif source == "delivery":
-            if pin:
-                self.api._authoriser_username = getattr(self, "_pin_user", "") or ""
-            result = self.api.review_delivery_request(source_id, "approve", "", pin)
-            message = "Approved. The supplier delivery was updated once."
-        else:
-            result = self.api.execute_approval(
-                source_id, "approve", pin=pin,
-                pin_username=(getattr(self, "_pin_user", "") or "") if pin else "",
+        pin_user = (getattr(self, "_pin_user", "") or "") if pin else ""
+        if self._busy:
+            return
+        self._busy = True
+
+        def _work():
+            if source == "backdate":
+                return self.api.approve_backdate_request(source_id, detail.get("version"))
+            if source == "stock":
+                return self.api.review_stock_adjustment(source_id, "approved", "", pin)
+            if source == "delivery":
+                if pin:
+                    self.api._authoriser_username = pin_user
+                return self.api.review_delivery_request(source_id, "approve", "", pin)
+            return self.api.execute_approval(
+                source_id, "approve", pin=pin, pin_username=pin_user,
             )
-            message = "Approved."
-        self._finish_decision(result, message, dialog)
+
+        message = {
+            "backdate": "Approved. The sale was posted once.",
+            "stock": "Approved. The stock change was posted once.",
+            "delivery": "Approved. The supplier delivery was updated once.",
+        }.get(source, "Approved.")
+
+        def _done():
+            self._busy = False
+
+        def _saved(_result):
+            if dialog is not None:
+                dialog.accept()
+            self._current_item = None
+            self._current_detail = None
+            self._reload()
+            self._paint_decisions()
+
+        from desktop.utils.shop_action import run_shop_action
+        run_shop_action(
+            self,
+            _work,
+            success=message,
+            failure="The request was not changed.",
+            on_success=_saved,
+            on_done=_done,
+        )
 
     def _reject(self, dialog=None):
         item = self._current_item

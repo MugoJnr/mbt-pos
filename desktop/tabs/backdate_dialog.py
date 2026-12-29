@@ -153,7 +153,7 @@ class BackdateDialog(QDialog):
         self._current = None
         self._build()
         self._timer = QTimer(self)
-        self._timer.setInterval(20000)
+        self._timer.setInterval(2000)
         self._timer.timeout.connect(self._refresh_quiet)
         self._timer.start()
         self._reload()
@@ -530,13 +530,14 @@ class BackdateDialog(QDialog):
         self._after_bulk(self.api.bulk_approve_backdate_requests('day', day))
 
     def _after_bulk(self, result):
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not result or result.get('error'):
-            QMessageBox.warning(self, 'Backdating', (result or {}).get('error') or 'Nothing was approved.')
+            action_fail(self, (result or {}).get('error') or 'Nothing was approved.')
             self._reload()
             return
         self._reload()
-        QMessageBox.information(
-            self, 'Backdating',
+        action_ok(
+            self,
             f"Approved {result.get('approved', 0)}. "
             f"Failed {result.get('failed', 0)}. "
             f"Skipped {result.get('skipped', 0)}. "

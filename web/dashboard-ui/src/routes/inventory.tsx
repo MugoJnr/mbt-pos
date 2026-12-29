@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, Input, PageHeader, Table } from "@/components/ui-kit";
 import { DEL, GET, POST, PUT, getToken } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { downloadApiPost } from "@/lib/download";
 import { ExportLockDialog } from "@/components/export-lock-dialog";
@@ -261,6 +262,7 @@ function Inventory() {
   const [adjDateConfirmed, setAdjDateConfirmed] = useState(false);
   const [adjBackdate, setAdjBackdate] = useState("");
   const [adjMsg, setAdjMsg] = useState("");
+  const [adjBusy, setAdjBusy] = useState(false);
   const [adjPin, setAdjPin] = useState("");
   const [adjPinUser, setAdjPinUser] = useState("");
   const [reviewPin, setReviewPin] = useState("");
@@ -941,8 +943,13 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
               </div>
             </div>
             <Button
+              busy={adjBusy}
+              disabled={adjBusy}
               onClick={async () => {
+                if (adjBusy) return;
+                setAdjBusy(true);
                 setAdjMsg("");
+                try {
                 if (!adjId) {
                   setAdjMsg("Select a product.");
                   return;
@@ -992,16 +999,25 @@ ${body.map((row) => `<Row>${row.map((cell) => `<Cell><Data ss:Type="${typeof cel
                 if (res) adjTokenRef.current = "";
                 if (res?.success && res?.duplicate) {
                   setAdjMsg("That adjustment was already saved.");
+                  notifySuccess("That adjustment was already saved.");
                   qc.invalidateQueries({ queryKey: ["products"] });
                 } else if (res?.success) {
-                  setAdjMsg(`Stock adjusted: ${res.old_stock ?? current} → ${res.new_stock ?? newQty}.`);
+                  const text = `Stock adjusted: ${res.old_stock ?? current} → ${res.new_stock ?? newQty}.`;
+                  setAdjMsg(text);
+                  notifySuccess(text);
                   setAdjPin("");
-                  qc.invalidateQueries({ queryKey: ["products"] });
+                  await qc.invalidateQueries();
                 } else if (res?.current_stock !== undefined) {
                   setAdjMsg("Stock changed. Refresh, review the latest quantity, and submit again.");
+                  notifyError("Stock changed. Refresh, review the latest quantity, and submit again.");
                   qc.invalidateQueries({ queryKey: ["products"] });
                 } else {
-                  setAdjMsg(res?.error || "Adjustment failed");
+                  const reason = res?.error || "Adjustment failed";
+                  setAdjMsg(reason);
+                  notifyError(reason);
+                }
+                } finally {
+                  setAdjBusy(false);
                 }
               }}
             >

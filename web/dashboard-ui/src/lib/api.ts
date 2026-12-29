@@ -127,9 +127,10 @@ export async function api<T = any>(
 export const GET = <T = any>(path: string, q?: Record<string, string>, timeoutMs?: number) =>
   api<T>("GET", path + (q ? "?" + new URLSearchParams(q) : ""), undefined, false, timeoutMs);
 
-export const POST = <T = any>(path: string, body?: unknown) => api<T>("POST", path, body);
-export const PUT = <T = any>(path: string, body?: unknown) => api<T>("PUT", path, body);
-export const DEL = <T = any>(path: string) => api<T>("DELETE", path);
+const MUTATION_TIMEOUT_MS = 30_000;
+export const POST = <T = any>(path: string, body?: unknown) => api<T>("POST", path, body, false, MUTATION_TIMEOUT_MS);
+export const PUT = <T = any>(path: string, body?: unknown) => api<T>("PUT", path, body, false, MUTATION_TIMEOUT_MS);
+export const DEL = <T = any>(path: string) => api<T>("DELETE", path, undefined, false, MUTATION_TIMEOUT_MS);
 
 export async function login(username: string, password: string) {
   return api<{ token?: string; user?: MbtUser; error?: string }>(

@@ -1692,18 +1692,11 @@ class _CustomerCollectDialog(QDialog):
         self._busy = False
         self._save.setEnabled(True)
         if result.get('error'):
-            QMessageBox.warning(self, 'Payment', result['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, result['error'])
             return
-        cur = self.p._currency
-        lines = '\n'.join(
-            f"{item.get('invoice_number')}  {_fmt(item.get('amount'), cur)}  remaining {_fmt(item.get('balance_after'), cur)}"
-            for item in (result.get('allocations') or [])
-        )
-        QMessageBox.information(
-            self, 'Payment recorded',
-            f"{result.get('collection_receipt')}\n{lines}\n"
-            f"Customer credit {_fmt(result.get('unapplied') or 0, cur)}",
-        )
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, f"Payment recorded · {result.get('collection_receipt') or ''}".strip(" ·"))
         self.accept()
 
 

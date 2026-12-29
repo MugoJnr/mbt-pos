@@ -367,11 +367,12 @@ class AdminTab(QWidget):
             payload['current_password'] = password
         res=self.api.update_user(self._uid, payload)
         if res and res.get('success'):
-            QMessageBox.information(self,'Saved','Permissions updated.'); self.refresh()
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, 'Permissions updated.')
+            self.refresh()
             return
-        QMessageBox.warning(
-            self, 'Not Allowed',
-            (res or {}).get('error') or 'The permissions were not saved.')
+        from desktop.utils.quiet_ui import action_fail
+        action_fail(self, (res or {}).get('error') or 'The permissions were not saved.')
 
     def _capabilities(self):
         if not self._uid:

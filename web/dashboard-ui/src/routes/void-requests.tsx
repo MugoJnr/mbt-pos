@@ -6,6 +6,7 @@ import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, Input, PageHeader, Select } from "@/components/ui-kit";
 import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
 import { GET, POST, PUT } from "@/lib/api";
+import { confirmShopAction, notifyError } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { KES } from "@/lib/format";
 import { loadQueue, queueStatusLine, requestQueueQuery } from "@/lib/queue-sync";
@@ -74,22 +75,40 @@ function VoidRequestsPage() {
   const correctM = useMutation({
     mutationFn: () => PUT<any>(`/void-requests/${openId}`, { reason: draft }),
     onSuccess: async (data) => {
-      setMsg(data?.error || "Reason saved. The original request is still shown.");
-      if (!data?.error) await refresh();
+      if (data?.error) {
+        setMsg(data.error);
+        notifyError(data.error);
+        return;
+      }
+      setMsg("Reason saved. The original request is still shown.");
+      await confirmShopAction(qc, data, "Reason saved.");
+      await refresh();
     },
   });
   const resubmitM = useMutation({
     mutationFn: () => POST<any>(`/void-requests/${openId}/resubmit`, {}),
     onSuccess: async (data) => {
-      setMsg(data?.error || "Sent back for review.");
-      if (!data?.error) await refresh();
+      if (data?.error) {
+        setMsg(data.error);
+        notifyError(data.error);
+        return;
+      }
+      setMsg("Sent back for review.");
+      await confirmShopAction(qc, data, "Sent back for review.");
+      await refresh();
     },
   });
   const returnM = useMutation({
     mutationFn: () => POST<any>(`/void-requests/${openId}/return`, { note }),
     onSuccess: async (data) => {
-      setMsg(data?.error || "Returned for correction.");
-      if (!data?.error) await refresh();
+      if (data?.error) {
+        setMsg(data.error);
+        notifyError(data.error);
+        return;
+      }
+      setMsg("Returned for correction.");
+      await confirmShopAction(qc, data, "Returned for correction.");
+      await refresh();
     },
   });
   const decideM = useMutation({
@@ -107,13 +126,18 @@ function VoidRequestsPage() {
       );
     },
     onSuccess: async (data) => {
-      setMsg(data?.error || data?.message || "Review saved.");
-      if (!data?.error) {
-        setOpenId(null);
-        setPin("");
-        setPinUser("");
-        await refresh();
+      if (!data || data.error || data.success === false) {
+        const reason = data?.error || data?.message || "The review was not saved.";
+        setMsg(reason);
+        notifyError(reason);
+        return;
       }
+      setMsg(data?.message || "Review saved.");
+      setOpenId(null);
+      setPin("");
+      setPinUser("");
+      await confirmShopAction(qc, data, data?.message || "Review saved.");
+      await refresh();
     },
   });
 
@@ -209,9 +233,9 @@ function VoidRequestsPage() {
             <div className="space-y-2">
               <Input aria-label="Corrected reason" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Corrected reason" />
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" onClick={() => correctM.mutate()} disabled={correctM.isPending}>Save correction</Button>
+                <Button size="sm" busy={correctM.isPending} onClick={() => correctM.mutate()} disabled={correctM.isPending}>Save correction</Button>
                 {event.status === "returned" ? (
-                  <Button size="sm" variant="primary" onClick={() => resubmitM.mutate()}>Resubmit</Button>
+                  <Button size="sm" variant="primary" busy={resubmitM.isPending} disabled={resubmitM.isPending} onClick={() => resubmitM.mutate()}>Resubmit</Button>
                 ) : null}
               </div>
             </div>
@@ -229,13 +253,13 @@ function VoidRequestsPage() {
                 </>
               )}
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="primary" onClick={() => {
+                <Button size="sm" variant="primary" busy={decideM.isPending} disabled={decideM.isPending} onClick={() => {
                   const receipt = event?.receipt?.receipt_number || event?.receipt_number || "this receipt";
                   if (!window.confirm(`Void ${receipt}? Stock and the journal entry are reversed.`)) return;
                   decideM.mutate("approve");
                 }}>Approve and void</Button>
-                <Button size="sm" variant="secondary" onClick={() => returnM.mutate()}>Return for correction</Button>
-                <Button size="sm" variant="ghost" onClick={() => decideM.mutate("reject")}>Reject</Button>
+                <Button size="sm" variant="secondary" busy={returnM.isPending} disabled={returnM.isPending} onClick={() => returnM.mutate()}>Return for correction</Button>
+                <Button size="sm" variant="ghost" busy={decideM.isPending} disabled={decideM.isPending} onClick={() => decideM.mutate("reject")}>Reject</Button>
               </div>
             </div>
           ) : null}

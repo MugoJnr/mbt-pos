@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader, Table } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { BusinessDateField } from "@/components/business-date-field";
 import { KES, shopTodayISO } from "@/lib/format";
@@ -153,13 +154,13 @@ function FinancePage() {
       setDescription("");
       setVendor("");
       setMsg(`Saved ${res.expense_number}.`);
-      await qc.invalidateQueries({ queryKey: ["finance-expenses"] });
-      await qc.invalidateQueries({ queryKey: ["finance-summary"] });
-      await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
-      await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+      notifySuccess(`Saved ${res.expense_number}.`);
+      await qc.invalidateQueries();
       return;
     }
-    setMsg(res?.error || "Could not save the expense.");
+    const reason = res?.error || "Could not save the expense.";
+    setMsg(reason);
+    notifyError(reason);
   }
 
   async function saveTransfer() {
@@ -196,11 +197,13 @@ function FinancePage() {
     if (res?.success) {
       setTransferAmount("");
       setMsg(`Transfer ${res.transfer_number} posted. This is not income.`);
-      await qc.invalidateQueries({ queryKey: ["finance-summary"] });
-      await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+      notifySuccess(`Transfer ${res.transfer_number} posted. This is not income.`);
+      await qc.invalidateQueries();
       return;
     }
-    setMsg(res?.error || "Could not post the transfer.");
+    const transferError = res?.error || "Could not post the transfer.";
+    setMsg(transferError);
+    notifyError(transferError);
   }
 
   async function reverseExpense(id: number) {
@@ -249,12 +252,13 @@ function FinancePage() {
       setJournalDesc("");
       setJournalAmount("");
       setMsg("Journal posted. Debits match credits.");
-      await qc.invalidateQueries({ queryKey: ["finance-journals"] });
-      await qc.invalidateQueries({ queryKey: ["finance-tb"] });
-      await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
+      notifySuccess("Journal posted. Debits match credits.");
+      await qc.invalidateQueries();
       return;
     }
-    setMsg(res?.error || "Could not post the journal.");
+    const journalError = res?.error || "Could not post the journal.";
+    setMsg(journalError);
+    notifyError(journalError);
   }
 
   function exportExpenses() {
@@ -438,7 +442,7 @@ function FinancePage() {
           <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description" />
           <Input value={vendor} onChange={(e) => setVendor(e.target.value)} placeholder="Payee" />
         </div>
-        <Button className="mt-3" onClick={saveExpense}>Save expense</Button>
+        <Button className="mt-3" onClick={() => void saveExpense()}>Save expense</Button>
         {msg ? <div className="mt-2 text-sm text-text2">{msg}</div> : null}
       </Card>
       ) : null}

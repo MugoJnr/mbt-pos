@@ -60,9 +60,10 @@ export function DeliveryActions({
     try {
       const saved = await POST<any>(path, body);
       if (!saved?.success) {
-        toast.error(saved?.error || "That was not saved.");
+        toast.error(saved?.error || "That was not saved.", { icon: "✕" });
         return;
       }
+      toast.success("Saved.", { icon: "✓" });
       setPin("");
       setReason("");
       setQty("");

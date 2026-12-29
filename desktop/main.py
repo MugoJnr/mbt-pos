@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-29-v3.1.123"
-APP_VERSION   = "3.1.123"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-29-v3.1.124"
+APP_VERSION   = "3.1.124"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -927,6 +927,11 @@ class MainWindow(QMainWindow):
         self._till_end_timer.setInterval(4000)
         self._till_end_timer.timeout.connect(self._poll_till_end)
         self._till_end_timer.start()
+        self._shop_revision = None
+        self._shop_revision_timer = QTimer(self)
+        self._shop_revision_timer.setInterval(2000)
+        self._shop_revision_timer.timeout.connect(self._poll_shop_revision)
+        self._shop_revision_timer.start()
         QTimer.singleShot(120, self._open_first_tab)
         QTimer.singleShot(200, self._load_saved_theme)
         QTimer.singleShot(600, self._start_services)
@@ -3477,6 +3482,43 @@ class MainWindow(QMainWindow):
 
         buttons.accepted.connect(_save)
         dlg.exec_()
+
+    def _poll_shop_revision(self):
+        """Refresh badges and the visible tab when the web dashboard saved a change."""
+        if getattr(self, '_closing', False):
+            return
+        api = getattr(self, 'api', None)
+        if api is None or not hasattr(api, 'shop_revision'):
+            return
+        try:
+            revision = int((api.shop_revision() or {}).get('revision') or 0)
+        except Exception:
+            return
+        previous = getattr(self, '_shop_revision', None)
+        self._shop_revision = revision
+        if previous is None or revision == previous:
+            return
+        dash = (getattr(self, '_tabs', {}) or {}).get('dashboard')
+        if dash is not None and hasattr(dash, '_refresh_pending_banner'):
+            try:
+                dash._refresh_pending_banner()
+            except Exception:
+                pass
+        tid = getattr(self, '_active_tab_id', None)
+        tab = (getattr(self, '_tabs', {}) or {}).get(tid)
+        if tab is None:
+            return
+        if tid == 'sales' and getattr(tab, 'cart', None):
+            return
+        try:
+            if hasattr(tab, 'load_if_visible'):
+                tab.load_if_visible()
+            elif hasattr(tab, 'refresh'):
+                tab.refresh()
+            elif hasattr(tab, 'on_show'):
+                tab.on_show()
+        except Exception:
+            pass
 
     def _poll_till_end(self):
         if getattr(self, '_closing', False):

@@ -7,6 +7,7 @@ import { Badge, Button, Card, Input, KpiCard, PageHeader, SectionTitle, Table } 
 import { DeliveryActions } from "@/components/delivery-actions";
 import { SaleDocumentPanel } from "@/components/sale-document-panel";
 import { GET, POST, getUser } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { BusinessDateField, canPostBusinessDay } from "@/components/business-date-field";
 import { KES, shopTodayISO } from "@/lib/format";
 import { backdateReasonMissing } from "@/lib/backdate-reason";
@@ -443,11 +444,14 @@ function Debt() {
       return;
     }
     if (!res || res.error) {
-      setPayError(res?.error || "Payment was not recorded.");
+      const reason = res?.error || "Payment was not recorded.";
+      setPayError(reason);
+      notifyError(reason);
       return;
     }
     payToken.current = "";
     setPayAmount("");
+    notifySuccess(res.duplicate ? "Payment was already recorded." : "Payment recorded.");
     setPayNote(
       res.duplicate
         ? `Already recorded. Balance ${KES(res.balance_after, currency)}.`
@@ -770,9 +774,12 @@ function SupplierDebts({ currency }: { currency: string }) {
             paid_at: paidOn,
             backdate_reason: paidBackdate.trim(),
           });
-          setMsg(saved?.pending_approval
+          const payText = saved?.pending_approval
             ? `${saved.reference} is pending approval. The payment was not posted.`
-            : saved?.success ? `${saved.payment_number} recorded.` : (saved?.error || "Could not record the payment."));
+            : saved?.success ? `${saved.payment_number} recorded.` : (saved?.error || "Could not record the payment.");
+          setMsg(payText);
+          if (saved?.success) notifySuccess(payText);
+          else if (!saved?.pending_approval) notifyError(payText);
           if (saved?.success) {
             setAmount("");
             qc.invalidateQueries({ queryKey: ["supplier-payables"] });

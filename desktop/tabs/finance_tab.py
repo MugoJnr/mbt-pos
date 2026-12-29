@@ -720,7 +720,8 @@ class _OverviewPage(QWidget):
         if done.get('error'):
             QMessageBox.warning(self, 'Sale journals', done['error'])
             return
-        QMessageBox.information(self, 'Sale journals', done.get('message') or 'Journals posted.')
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, done.get('message') or 'Journals posted.')
         self.refresh()
 
     def _apply_cost_redate(self):
@@ -743,7 +744,8 @@ class _OverviewPage(QWidget):
         if done.get('error'):
             QMessageBox.warning(self, 'Cost correction dates', done['error'])
             return
-        QMessageBox.information(self, 'Cost correction dates', done.get('message') or 'Dates moved.')
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, done.get('message') or 'Dates moved.')
         self.refresh()
 
     def _apply_duplicate_cogs(self):
@@ -767,7 +769,8 @@ class _OverviewPage(QWidget):
         if done.get('error'):
             QMessageBox.warning(self, 'Duplicate cost of goods', done['error'])
             return
-        QMessageBox.information(self, 'Duplicate cost of goods', done.get('message') or 'Duplicate cost repaired.')
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, done.get('message') or 'Duplicate cost repaired.')
         self.refresh()
 
 
@@ -1502,7 +1505,8 @@ class _JournalsPage(QWidget):
         if done.get('error'):
             QMessageBox.warning(self, 'Sale journals', done['error'])
             return
-        QMessageBox.information(self, 'Sale journals', done.get('message') or 'Journals posted.')
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, done.get('message') or 'Journals posted.')
         self.refresh()
 
     def _apply_cost_redate(self):
@@ -1522,7 +1526,8 @@ class _JournalsPage(QWidget):
         if done.get('error'):
             QMessageBox.warning(self, 'Cost correction dates', done['error'])
             return
-        QMessageBox.information(self, 'Cost correction dates', done.get('message') or 'Dates moved.')
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, done.get('message') or 'Dates moved.')
         self.refresh()
 
     def _apply_duplicate_cogs(self):
@@ -1542,7 +1547,8 @@ class _JournalsPage(QWidget):
         if done.get('error'):
             QMessageBox.warning(self, 'Duplicate cost of goods', done['error'])
             return
-        QMessageBox.information(self, 'Duplicate cost of goods', done.get('message') or 'Duplicate cost repaired.')
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, done.get('message') or 'Duplicate cost repaired.')
         self.refresh()
 
     def _detail(self):

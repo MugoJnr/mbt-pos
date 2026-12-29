@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST, PUT } from "@/lib/api";
+import { confirmShopAction, notifyError, notifySuccess } from "@/lib/action-feedback";
 import { parseQuantity } from "@/lib/quantity";
 import { useAuth } from "@/lib/auth";
 import { loadQueue, queueStatusLine, requestQueueQuery, useQueueNotice } from "@/lib/queue-sync";
@@ -166,11 +167,14 @@ function BackdatingPage() {
     },
     onSuccess: async (data) => {
       if (!data || data.error) {
-        setMessage(data?.error || "The request was not saved.");
+        const reason = data?.error || "The request was not saved.";
+        setMessage(reason);
+        notifyError(reason);
         return;
       }
       setMessage("");
       setSelected(data.id);
+      await confirmShopAction(qc, data, data.status === "approved" ? "Approved. The sale was posted." : "Saved.");
       await refresh();
     },
   });
@@ -404,7 +408,7 @@ function BackdatingPage() {
               ) : null}
               {canReview && detail?.status === "submitted" && !ownRequest ? (
                 <>
-                  <Button variant="success" onClick={() => act("approve")}>Approve and post</Button>
+                  <Button variant="success" busy={run.isPending} disabled={run.isPending} onClick={() => act("approve")}>Approve and post</Button>
                   {["admin", "superadmin"].includes(String(user?.role || "").toLowerCase()) && (detail?.stock_shortfalls || []).length ? (
                     <Button variant="secondary" onClick={async () => {
                       const pin = role === "superadmin" ? "" : window.prompt("Super Admin PIN") || "";
@@ -412,9 +416,10 @@ function BackdatingPage() {
                       const res = await POST<{ error?: string; status?: string }>(`/backdate-requests/${detail.id}/adjust-and-approve`, {
                         version: detail.version, pin, pin_username: pinUser,
                       });
-                      if (res?.error) toast.error(res.error);
+                      if (res?.error) notifyError(res.error);
                       else {
-                        toast.success("Stock was topped up and the sale was posted.");
+                        notifySuccess("Stock was topped up and the sale was posted.");
+                        await qc.invalidateQueries();
                         if (selected) void loadDetail({ id: selected } as RequestRow);
                       }
                     }}>Adjust Stock & Approve</Button>

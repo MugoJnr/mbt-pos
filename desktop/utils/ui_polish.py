@@ -122,8 +122,11 @@ class ToastNotification(QFrame):
             "gold": C["gold"],
         }
         color = tone_map.get(tone, C["ok"])
-        dot = QLabel("*")
-        dot.setStyleSheet(f"color:{color}; font-size:12px; background:transparent; border:none;")
+        mark = {"ok": "✓", "err": "✕", "warn": "!", "info": "i", "gold": "✓"}.get(tone, "✓")
+        dot = QLabel(mark)
+        dot.setStyleSheet(
+            f"color:{color}; font-size:16px; font-weight:800; background:transparent; border:none;"
+        )
         msg = QLabel(message)
         msg.setStyleSheet(
             f"color:{C['text']}; font-size:13px; font-weight:600; background:transparent; border:none;"

@@ -6,6 +6,7 @@ import { Button, Card, Input, PageHeader, Select } from "@/components/ui-kit";
 import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
 import { BulkApproveBar } from "@/components/bulk-approve";
 import { GET, POST, getUser } from "@/lib/api";
+import { confirmShopAction, notifyError } from "@/lib/action-feedback";
 import { loadQueue, queueStatusLine, requestQueueQuery, useQueueNotice } from "@/lib/queue-sync";
 import { KES } from "@/lib/format";
 
@@ -268,18 +269,42 @@ function RequestsCentrePage() {
         return;
       }
       if (!result || result.error || result.success === false) {
-        setDecisionError(result?.error || result?.message || "The request was not changed.");
+        const reason = result?.error || result?.message || "The request was not changed.";
+        setDecisionError(reason);
+        notifyError(reason);
         return;
       }
       setConfirmCredit(false);
       setPin("");
       setReason("");
-      await qc.invalidateQueries({ queryKey: ["requests-centre"] });
-      await qc.invalidateQueries({ queryKey: ["requests-centre-item", selected.source, selected.source_id] });
-      await qc.invalidateQueries({ queryKey: ["sale-detail"] });
-      await qc.invalidateQueries({ queryKey: ["consumption-detail"] });
-      await qc.invalidateQueries({ queryKey: ["products"] });
-      await qc.invalidateQueries({ queryKey: ["pending-requests"] });
+      const status = action === "approve" ? "approved" : action === "reject" ? "rejected" : "returned";
+      setSelected({
+        ...selected,
+        status,
+        status_label: status === "approved" ? "Approved" : status === "rejected" ? "Rejected" : "Returned for correction",
+        next_action: status === "approved" ? "Completed" : "Closed",
+      });
+      const done = action === "approve" ? "Approved. The change was saved." : action === "reject" ? "Rejected. Nothing was posted." : "Returned for correction.";
+      await confirmShopAction(qc, result, done);
+      const listed = await listQ.refetch();
+      const updated = (listed.data?.requests || []).find(
+        (row) => row.source === selected.source && row.source_id === selected.source_id,
+      );
+      if (updated) setSelected(updated);
+      else {
+        const status = action === "approve" ? "approved" : action === "reject" ? "rejected" : "returned";
+        setSelected({
+          ...selected,
+          status,
+          status_label: status === "approved" ? "Approved" : status === "rejected" ? "Rejected" : "Returned for correction",
+          next_action: status === "approved" ? "Completed" : "Closed",
+        });
+      }
+      await detailQ.refetch();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "The request was not changed.";
+      setDecisionError(reason);
+      notifyError(reason);
     } finally {
       setBusy(false);
     }
@@ -304,10 +329,10 @@ function RequestsCentrePage() {
       {decisionError ? <p className="mt-2 text-sm text-err">{decisionError}</p> : null}
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
         {decision.back ? (
-          <Button variant="ghost" disabled={busy} onClick={() => decide("return")}>Return</Button>
+          <Button variant="ghost" busy={busy} disabled={busy} onClick={() => decide("return")}>Return</Button>
         ) : null}
-        <Button variant="secondary" disabled={!decision.reject || busy} onClick={() => decide("reject")}>Reject</Button>
-        <Button variant="primary" disabled={!decision.approve || busy} onClick={() => decide("approve")}>{confirmCredit ? "Void anyway. Collected money stays collected." : "Approve"}</Button>
+        <Button variant="secondary" busy={busy} disabled={!decision.reject || busy} onClick={() => decide("reject")}>Reject</Button>
+        <Button variant="primary" busy={busy} disabled={!decision.approve || busy} onClick={() => decide("approve")}>{busy ? "Saving…" : confirmCredit ? "Void anyway. Collected money stays collected." : "Approve"}</Button>
       </div>
     </div>
   );

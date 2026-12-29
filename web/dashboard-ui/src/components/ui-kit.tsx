@@ -125,10 +125,13 @@ export function Button({
   size = "md",
   className = "",
   children,
+  busy = false,
+  disabled,
   ...rest
 }: {
   variant?: "primary" | "secondary" | "ghost" | "danger" | "success";
   size?: "sm" | "md" | "lg" | "touch";
+  busy?: boolean;
 } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
   const base =
     "inline-flex items-center justify-center gap-2 font-semibold transition-ui rounded-lg focus-visible:outline-none disabled:opacity-50 disabled:pointer-events-none active:scale-[0.98]";
@@ -147,7 +150,13 @@ export function Button({
     success: "bg-ok text-white hover:brightness-110",
   } as const;
   return (
-    <button className={cn(base, sizes[size], variants[variant], className)} {...rest}>
+    <button
+      className={cn(base, sizes[size], variants[variant], className)}
+      disabled={disabled || busy}
+      aria-busy={busy || undefined}
+      {...rest}
+    >
+      {busy ? <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent" aria-hidden="true" /> : null}
       {children}
     </button>
   );

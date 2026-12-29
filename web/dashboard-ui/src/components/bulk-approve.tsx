@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input } from "@/components/ui-kit";
 import { POST, getUser } from "@/lib/api";
+import { notifyError, notifySuccess, refreshShopQueries } from "@/lib/action-feedback";
 
 /** Approve all pending (N) and Approve filtered (M), 3.1.113.
  * Every request still goes through its own single-approval checks on the
@@ -75,10 +76,18 @@ export function BulkApproveBar({ baseFilters, filters, filterLabel }: { baseFilt
       setResult(res);
       setConfirming(null);
       setPin("");
+      if (res.error) notifyError(res.error);
+      else if (res.failed_count) notifyError(`Approved ${res.approved_count || 0} of ${res.total || 0}. Some requests were not saved.`);
+      else notifySuccess(`Approved ${res.approved_count || 0} of ${res.total || 0}.`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Nothing was approved.";
+      setResult({ error: reason });
+      notifyError(reason);
     } finally {
       setBusy(false);
       // Refresh lists and the pending badge right away, even after a partial failure.
       await Promise.all(BULK_REFRESH_KEYS.map((queryKey) => qc.invalidateQueries({ queryKey, refetchType: "all" })));
+      await refreshShopQueries(qc);
     }
   }
 
@@ -130,7 +139,7 @@ export function BulkApproveBar({ baseFilters, filters, filterLabel }: { baseFilt
             <p className="text-xs text-text2">Each request is approved on its own with the same checks as the single Approve button. One failure does not undo the others. Voids over collected credit payments must be approved one at a time.</p>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" disabled={busy} onClick={() => { setConfirming(null); setPin(""); }}>Cancel</Button>
-              <Button variant="primary" disabled={busy || !confirming.preview.total} onClick={() => void run()}>{busy ? "Approving…" : "Confirm approve"}</Button>
+              <Button variant="primary" busy={busy} disabled={busy || !confirming.preview.total} onClick={() => void run()}>{busy ? "Approving…" : "Confirm approve"}</Button>
             </div>
           </div>
         </div>

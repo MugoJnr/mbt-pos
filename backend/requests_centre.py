@@ -158,22 +158,31 @@ def _matches(item: dict, filters: dict, actor: dict) -> bool:
     return True
 
 
+def _backdate_totals(db) -> dict:
+    totals = {}
+    try:
+        for row in db.execute(
+            "SELECT request_id, SUM(amount_paid) AS total FROM backdate_sales GROUP BY request_id"
+        ).fetchall():
+            record = dict(row) if not isinstance(row, dict) else row
+            try:
+                totals[int(record["request_id"])] = round(float(record["total"] or 0), 2)
+            except (TypeError, ValueError, KeyError):
+                continue
+    except Exception:
+        return {}
+    return totals
+
+
 def _backdates(db, actor) -> list[dict]:
     own = "" if _role(actor) in _REVIEW_ROLES else "WHERE cashier_id=?"
     params = () if not own else (actor.get("id"),)
     rows = db.execute(f"SELECT * FROM backdate_requests {own} ORDER BY id DESC", params).fetchall()
+    totals = _backdate_totals(db)
     items = []
     for row in rows:
         record = dict(row)
-        total = None
-        try:
-            sales = db.execute(
-                "SELECT amount_paid FROM backdate_sales WHERE request_id=?",
-                (record["id"],),
-            ).fetchall()
-            total = round(sum(float(item["amount_paid"] or 0) for item in sales), 2)
-        except Exception:
-            total = None
+        total = totals.get(int(record["id"]), 0.0)
         items.append(_row(
             actor=actor,
             source="backdate",
@@ -358,6 +367,32 @@ def list_centre(db, actor: dict, filters: dict | None = None) -> dict:
     except (TypeError, ValueError):
         limit = 80
     return {"requests": queued[:limit], "counts": counts, "total": len(queued)}
+
+
+def pending_count(db, actor: dict) -> int:
+    """How many requests are still waiting. Does not rebuild the full centre list."""
+    if _role(actor) not in _REVIEW_ROLES:
+        return 0
+    tables = _tables(db)
+    total = 0
+    queries = []
+    if "backdate_requests" in tables:
+        queries.append("SELECT COUNT(*) AS c FROM backdate_requests WHERE lower(status) IN ('submitted','pending','escalated')")
+    if "cc_approvals" in tables:
+        queries.append("SELECT COUNT(*) AS c FROM cc_approvals WHERE lower(status) IN ('submitted','pending','escalated')")
+    if "stock_adjustment_requests" in tables:
+        queries.append("SELECT COUNT(*) AS c FROM stock_adjustment_requests WHERE lower(status) IN ('submitted','pending','escalated')")
+    if "supplier_delivery_requests" in tables:
+        queries.append("SELECT COUNT(*) AS c FROM supplier_delivery_requests WHERE lower(status) IN ('submitted','pending','escalated')")
+    if "dated_action_requests" in tables:
+        queries.append("SELECT COUNT(*) AS c FROM dated_action_requests WHERE lower(status) IN ('submitted','pending','escalated')")
+    for sql in queries:
+        try:
+            row = db.execute(sql).fetchone()
+            total += int((row["c"] if row is not None else 0) or 0)
+        except Exception:
+            continue
+    return total
 
 
 def actionable_pending(db, actor: dict, filters: dict | None = None) -> list[dict]:

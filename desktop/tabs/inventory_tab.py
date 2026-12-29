@@ -1536,9 +1536,9 @@ class InventoryTab(QWidget):
                     _audio_play('save')
                 except Exception:
                     pass
-                QMessageBox.information(self, 'Stock Adjusted',
-                    "'%s'\n  Before: %s\n  After:  %s\n  Change: %+g" % (
-                        prod['name'], _fmt_stock(old_s), _fmt_stock(new_s), chg))
+                from desktop.utils.quiet_ui import action_ok
+                action_ok(self, "Stock adjusted for %s: %s → %s" % (
+                    prod['name'], _fmt_stock(old_s), _fmt_stock(new_s)))
                 self.refresh()
             else:
                 try:
@@ -1546,8 +1546,8 @@ class InventoryTab(QWidget):
                     _audio_play('error')
                 except Exception:
                     pass
-                QMessageBox.critical(self, 'Error',
-                    (res or {}).get('error', 'Adjustment failed.'))
+                from desktop.utils.quiet_ui import action_fail
+                action_fail(self, (res or {}).get('error', 'Adjustment failed.'))
         except Exception as e:
             _log.exception('Adjust stock dialog error')
             QMessageBox.critical(

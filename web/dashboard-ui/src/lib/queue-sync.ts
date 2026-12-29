@@ -8,7 +8,7 @@ import { GET } from "@/lib/api";
  * A hung response becomes an error so an empty list is not left on screen.
  */
 
-export const REQUEST_QUEUE_REFRESH_MS = 20_000;
+export const REQUEST_QUEUE_REFRESH_MS = 4_000;
 export const REQUEST_QUEUE_TIMEOUT_MS = 8_000;
 
 export async function loadQueue<T extends { error?: string }>(

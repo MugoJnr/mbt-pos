@@ -41,6 +41,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTheme } from "./theme";
 import { useAuth } from "@/lib/auth";
+import { useShopRevisionSync } from "@/lib/shop-revision";
 import { GET, POST } from "@/lib/api";
 import { installWheelScroll, scrollInterval } from "@/lib/wheel-scroll";
 import { tillBannerModel, updateSessionCopy } from "@/lib/update-session";
@@ -651,8 +652,8 @@ function TillUpdateNotice() {
                 setInstalling(true);
                 try {
                   const res = await POST<{ success?: boolean; error?: string }>("/updates/install", {});
-                  if (!res?.success) toast.error(res?.error || "The update was not started.");
-                  else toast.success("The till will install the update when it is safe.");
+                  if (!res?.success) toast.error(res?.error || "The update was not started.", { icon: "✕" });
+                  else toast.success("The till will install the update when it is safe.", { icon: "✓" });
                 } finally {
                   setInstalling(false);
                 }
@@ -697,6 +698,7 @@ export function AppShell({
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { user } = useAuth();
+  useShopRevisionSync(Boolean(user));
   const [mobileOpen, setMobileOpen] = useState(false);
   const [sidebar, setSidebar] = useState(() => {
     try {

@@ -357,14 +357,14 @@ function Settings() {
       return res;
     },
     onSuccess: () => {
-      toast.success("Settings saved");
+      toast.success("Settings saved", { icon: "✓" });
       setDirty(false);
       qc.invalidateQueries({ queryKey: ["settings"] });
       qc.invalidateQueries({ queryKey: ["settings-meta"] });
       qc.invalidateQueries({ queryKey: ["settings-history"] });
     },
     onError: (error: Error & { conflict?: boolean }) => {
-      toast.error(error.message);
+      toast.error(error.message, { icon: "✕" });
       if (error.conflict) qc.invalidateQueries({ queryKey: ["settings-meta"] });
     },
   });

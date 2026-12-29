@@ -6,6 +6,7 @@ import { AppShell } from "@/components/app-shell";
 import { BulkApproveBar } from "@/components/bulk-approve";
 import { Badge, Button, Card, EmptyState, Input, PageHeader, Select } from "@/components/ui-kit";
 import { POST } from "@/lib/api";
+import { confirmShopAction, notifyError } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
 import { KES } from "@/lib/format";
@@ -114,36 +115,40 @@ function ApprovalsPage() {
       }
       setCreditConfirm(null);
       if (!data || data.error || data.success === false) {
-        setActionError(data?.error || "The approval was not completed.");
+        const reason = data?.error || "The approval was not completed.";
+        setActionError(reason);
+        notifyError(reason);
         return;
       }
       setActionError("");
-      qc.invalidateQueries({ queryKey: ["approvals"] });
-      qc.invalidateQueries({ queryKey: ["sale-detail"] });
-      qc.invalidateQueries({ queryKey: ["products"] });
+      void confirmShopAction(qc, data, "Approved. The change was saved.");
     },
   });
   const rejectM = useMutation({
     mutationFn: (id: number) => POST<{ success?: boolean; error?: string }>(`/approvals/${id}/reject`, rejectNote.trim() ? { note: rejectNote.trim() } : {}),
     onSuccess: (data) => {
       if (!data || data.error || data.success === false) {
-        setActionError(data?.error || "The request was not rejected.");
+        const reason = data?.error || "The request was not rejected.";
+        setActionError(reason);
+        notifyError(reason);
         return;
       }
       setRejectNote("");
       setActionError("");
-      qc.invalidateQueries({ queryKey: ["approvals"] });
+      void confirmShopAction(qc, data, "Rejected. The sale and stock were left unchanged.");
     },
   });
   const escalateM = useMutation({
     mutationFn: (id: number) => POST<{ success?: boolean; error?: string }>(`/approvals/${id}/escalate`, {}),
     onSuccess: (data) => {
       if (!data || data.error || data.success === false) {
-        setActionError(data?.error || "The request was not escalated.");
+        const reason = data?.error || "The request was not escalated.";
+        setActionError(reason);
+        notifyError(reason);
         return;
       }
       setActionError("");
-      qc.invalidateQueries({ queryKey: ["approvals"] });
+      void confirmShopAction(qc, data, "Escalated.");
     },
   });
   const createM = useMutation({
@@ -154,10 +159,16 @@ function ApprovalsPage() {
         details: form.details,
         amount: Number(form.amount) || 0,
       }),
-    onSuccess: () => {
+    onSuccess: (data) => {
+      if (!data || (data as { error?: string }).error || (data as { success?: boolean }).success === false) {
+        const reason = (data as { error?: string } | null)?.error || "The request was not created.";
+        setActionError(reason);
+        notifyError(reason);
+        return;
+      }
       setShowNew(false);
       setForm({ type: "refund", title: "", details: "", amount: "" });
-      qc.invalidateQueries({ queryKey: ["approvals"] });
+      void confirmShopAction(qc, data, "Request sent.");
     },
   });
 
@@ -521,6 +532,8 @@ function ApprovalsPage() {
                     <Button
                       className="flex-1 min-h-[44px]"
                       variant="success"
+                      busy={approveM.isPending}
+                      disabled={approveM.isPending}
                       onClick={() => approveM.mutate({ id: a.id, type: a.type })}
                     >
                       <Check className="h-4 w-4" /> Approve
@@ -528,6 +541,8 @@ function ApprovalsPage() {
                     <Button
                       className="flex-1 min-h-[44px]"
                       variant="danger"
+                      busy={rejectM.isPending}
+                      disabled={rejectM.isPending}
                       onClick={() => rejectM.mutate(a.id)}
                     >
                       <X className="h-4 w-4" /> Reject

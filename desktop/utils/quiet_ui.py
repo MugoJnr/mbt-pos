@@ -90,6 +90,60 @@ def soft_warn(parent, message: str) -> None:
     info_toast(parent, message, tone="warn", ms=3200)
 
 
+def action_ok(parent, message: str) -> None:
+    """Non-blocking success with a green check. Never reports a write that did not commit."""
+    text = (message or "Saved.").strip()
+    if not text.startswith("✓"):
+        text = f"✓ {text}"
+    info_toast(parent, text, tone="ok", ms=4000)
+    try:
+        win = parent.window() if parent is not None else None
+        if win is not None and hasattr(win, "_set_status"):
+            win._set_status(text.replace("✓", "").strip()[:48])
+    except Exception:
+        pass
+
+
+def action_fail(parent, message: str) -> None:
+    """Non-blocking failure with the reason. Never looks like success."""
+    text = (message or "The change was not saved.").strip()
+    if not text.startswith("✕"):
+        text = f"✕ {text}"
+    info_toast(parent, text, tone="err", ms=5500)
+    try:
+        win = parent.window() if parent is not None else None
+        if win is not None and hasattr(win, "_set_status"):
+            win._set_status(text.replace("✕", "").strip()[:48])
+    except Exception:
+        pass
+
+
+def set_busy(parent, busy: bool, widgets=()) -> None:
+    """Disable action buttons and show a wait cursor while a write runs."""
+    try:
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None:
+            if busy:
+                app.setOverrideCursor(Qt.WaitCursor)
+            else:
+                app.restoreOverrideCursor()
+    except Exception:
+        pass
+    for widget in widgets or ():
+        try:
+            widget.setEnabled(not busy)
+        except Exception:
+            pass
+    try:
+        if parent is not None and hasattr(parent, "setEnabled") and parent.__class__.__name__.endswith("Dialog"):
+            # Keep the dialog usable enough to see the busy state; buttons are disabled above.
+            pass
+    except Exception:
+        pass
+
+
 def _live_colors():
     try:
         from desktop.utils.theme import C
