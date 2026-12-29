@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -566,28 +567,43 @@ class MainTillDuplicateCogs(_Shop):
                 next(btn for btn in dialog.findChildren(QPushButton) if btn.text() == "Repair duplicate cost of goods").click()
             return QDialog.Accepted
 
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+        install_ui_dispatcher()
+
+        def _wait_until_repaired():
+            deadline = time.time() + 8
+            preview = self.owner.duplicate_cogs_repair_preview()
+            while time.time() < deadline and int(preview.get("eligible_sales") or 0):
+                self._app.processEvents()
+                time.sleep(0.05)
+                preview = self.owner.duplicate_cogs_repair_preview()
+            return preview
+
         with patch.object(QDialog, "exec_", fake_exec), \
                 patch.object(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes), \
                 patch.object(QMessageBox, "information", lambda *a, **k: None):
             inv._open_issues()
-        self.assertTrue(seen, seen)
-        self.assertIn("Repair duplicate cost of goods", seen[0])
-        preview = self.owner.duplicate_cogs_repair_preview()
-        self.assertEqual(int(preview.get("eligible_sales") or 0), 0)
-        self.trial_balanced()
+            preview = _wait_until_repaired()
+            for _ in range(10):
+                self._app.processEvents()
+            self.assertTrue(seen, seen)
+            self.assertIn("Repair duplicate cost of goods", seen[0])
+            self.assertEqual(int(preview.get("eligible_sales") or 0), 0)
+            self.trial_balanced()
 
-        rice2 = self.product("Finance Beans", 90, 30, 10)
-        sold2 = self.sell(rice2, 1, 90, "till-dup-2", NOV)
-        self.add_duplicate_correction(sold2["sale_id"], rice2, 1, 30, NOV)
-        fin = FinanceTab(self.owner, user, self._db_path, lambda: {})
-        self._tabs.append(fin)
-        overview = fin._pages["overview"]
-        overview.refresh()
-        self.assertTrue(hasattr(overview, "_dup_cogs_btn"))
-        with patch.object(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes), \
-                patch.object(QMessageBox, "information", lambda *a, **k: None):
+            rice2 = self.product("Finance Beans", 90, 30, 10)
+            sold2 = self.sell(rice2, 1, 90, "till-dup-2", NOV)
+            self.add_duplicate_correction(sold2["sale_id"], rice2, 1, 30, NOV)
+            fin = FinanceTab(self.owner, user, self._db_path, lambda: {})
+            self._tabs.append(fin)
+            overview = fin._pages["overview"]
+            overview.refresh()
+            self.assertTrue(hasattr(overview, "_dup_cogs_btn"))
             overview._apply_duplicate_cogs()
-        self.assertEqual(int(self.owner.duplicate_cogs_repair_preview().get("eligible_sales") or 0), 0)
+            preview = _wait_until_repaired()
+            for _ in range(10):
+                self._app.processEvents()
+        self.assertEqual(int(preview.get("eligible_sales") or 0), 0)
 
 
 if __name__ == "__main__":

@@ -2057,15 +2057,17 @@ class SettingsTab(QWidget):
                 _audio_play('save')
             except Exception:
                 pass
-            QMessageBox.information(self, 'Saved', 'Settings saved.')
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, 'Settings saved.')
         else:
             try:
                 from desktop.utils.audio_manager import play as _audio_play
                 _audio_play('error')
             except Exception:
                 pass
-            QMessageBox.critical(
-                self, 'Error',
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(
+                self,
                 (res or {}).get('error') or 'Failed to save settings. Your entries are still on this form.')
 
     def _apply_checkout_layout_live(self):
@@ -2312,8 +2314,9 @@ class SecuritySettingsTab(QWidget):
                 QMessageBox.warning(self,'Required','Enter current PIN to change it.'); return
             if not verify_superadmin_pin(curr, self.api, self, log_attempt=True):
                 return
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if set_superadmin_pin(new, self.api):
-            QMessageBox.information(self,'✓ Saved','Super-Admin PIN updated.')
+            action_ok(self, 'Super-Admin PIN updated.')
             self._current.clear(); self._new.clear(); self._confirm.clear()
         else:
-            QMessageBox.critical(self,'Error','Failed to save PIN.')
+            action_fail(self, 'Failed to save PIN.')

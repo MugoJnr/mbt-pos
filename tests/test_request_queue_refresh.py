@@ -59,5 +59,5 @@ class RequestQueueRefreshTests(unittest.TestCase):
         self.assertEqual(dialog.receipt.toPlainText(), "Keep this receipt on screen.")
         self.assertIn("out of date", dialog.freshness.text())
         self.assertEqual(warnings, [])
-        self.assertEqual(dialog._timer.interval(), 20000)
+        self.assertEqual(dialog._timer.interval(), 2000)
         dialog.close()

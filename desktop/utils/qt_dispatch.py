@@ -61,5 +61,8 @@ def run_on_ui_thread(callback: Callable[[], None]) -> bool:
     if threading.current_thread() is threading.main_thread():
         callback()
     else:
-        dispatcher.requested.emit(callback)
+        try:
+            dispatcher.requested.emit(callback)
+        except RuntimeError:
+            return False
     return True

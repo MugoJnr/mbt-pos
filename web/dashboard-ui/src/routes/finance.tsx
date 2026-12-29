@@ -4,7 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader, Table } from "@/components/ui-kit";
-import { GET, POST } from "@/lib/api";
+import { GET, POST, POST_LONG } from "@/lib/api";
+import { actionFailed, notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { BusinessDateField } from "@/components/business-date-field";
 import { KES, shopTodayISO } from "@/lib/format";
@@ -153,13 +154,13 @@ function FinancePage() {
       setDescription("");
       setVendor("");
       setMsg(`Saved ${res.expense_number}.`);
-      await qc.invalidateQueries({ queryKey: ["finance-expenses"] });
-      await qc.invalidateQueries({ queryKey: ["finance-summary"] });
-      await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
-      await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+      notifySuccess(`Saved ${res.expense_number}.`);
+      await qc.invalidateQueries();
       return;
     }
-    setMsg(res?.error || "Could not save the expense.");
+    const reason = res?.error || "Could not save the expense.";
+    setMsg(reason);
+    notifyError(reason);
   }
 
   async function saveTransfer() {
@@ -196,11 +197,13 @@ function FinancePage() {
     if (res?.success) {
       setTransferAmount("");
       setMsg(`Transfer ${res.transfer_number} posted. This is not income.`);
-      await qc.invalidateQueries({ queryKey: ["finance-summary"] });
-      await qc.invalidateQueries({ queryKey: ["finance-journals"] });
+      notifySuccess(`Transfer ${res.transfer_number} posted. This is not income.`);
+      await qc.invalidateQueries();
       return;
     }
-    setMsg(res?.error || "Could not post the transfer.");
+    const transferError = res?.error || "Could not post the transfer.";
+    setMsg(transferError);
+    notifyError(transferError);
   }
 
   async function reverseExpense(id: number) {
@@ -249,12 +252,13 @@ function FinancePage() {
       setJournalDesc("");
       setJournalAmount("");
       setMsg("Journal posted. Debits match credits.");
-      await qc.invalidateQueries({ queryKey: ["finance-journals"] });
-      await qc.invalidateQueries({ queryKey: ["finance-tb"] });
-      await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
+      notifySuccess("Journal posted. Debits match credits.");
+      await qc.invalidateQueries();
       return;
     }
-    setMsg(res?.error || "Could not post the journal.");
+    const journalError = res?.error || "Could not post the journal.";
+    setMsg(journalError);
+    notifyError(journalError);
   }
 
   function exportExpenses() {
@@ -349,13 +353,13 @@ function FinancePage() {
                   const n = Number(saleJournalQ.data?.eligible_sales || 0);
                   if (!window.confirm(`Post journals for ${n} completed sale${n === 1 ? "" : "s"}? Sale totals and stock quantities do not change.`)) return;
                   setBooksBusy("sales");
-                  const res = await POST<any>("/finance/sale-journals/backfill", {});
+                  const res = await POST_LONG<any>("/finance/sale-journals/backfill", {});
                   setBooksBusy("");
-                  if (!res || res.error) {
-                    toast.error(res?.error || "The sale journals were not posted.");
+                  if (actionFailed(res)) {
+                    notifyError(actionFailed(res) || "The sale journals were not posted.");
                     return;
                   }
-                  toast.success(res.message || "Journals posted.");
+                  notifySuccess(res.message || "Journals posted.");
                   await qc.invalidateQueries({ queryKey: ["sale-journal-backfill"] });
                   await qc.invalidateQueries({ queryKey: ["finance-journals"] });
                   await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
@@ -375,13 +379,13 @@ function FinancePage() {
                   const n = Number(redateQ.data?.eligible_journals || 0);
                   if (!window.confirm(`Move ${n} cost correction${n === 1 ? "" : "s"} onto the sale day? Posted dates are not edited.`)) return;
                   setBooksBusy("dates");
-                  const res = await POST<any>("/finance/cost-corrections/redate", {});
+                  const res = await POST_LONG<any>("/finance/cost-corrections/redate", {});
                   setBooksBusy("");
-                  if (!res || res.error) {
-                    toast.error(res?.error || "The cost-correction dates were not moved.");
+                  if (actionFailed(res)) {
+                    notifyError(actionFailed(res) || "The cost-correction dates were not moved.");
                     return;
                   }
-                  toast.success(res.message || "Dates moved.");
+                  notifySuccess(res.message || "Dates moved.");
                   await qc.invalidateQueries({ queryKey: ["cost-correction-redate"] });
                   await qc.invalidateQueries({ queryKey: ["finance-journals"] });
                   await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
@@ -400,13 +404,13 @@ function FinancePage() {
                   const n = Number(dupCogsQ.data?.eligible_sales || 0);
                   if (!window.confirm(`Remove duplicate cost of goods for ${n} sale${n === 1 ? "" : "s"}? Sale totals and stock quantities do not change.`)) return;
                   setBooksBusy("cogs");
-                  const res = await POST<any>("/finance/duplicate-cogs/repair", {});
+                  const res = await POST_LONG<any>("/finance/duplicate-cogs/repair", {});
                   setBooksBusy("");
-                  if (!res || res.error) {
-                    toast.error(res?.error || "The duplicate cost of goods was not repaired.");
+                  if (actionFailed(res)) {
+                    notifyError(actionFailed(res) || "The duplicate cost of goods was not repaired.");
                     return;
                   }
-                  toast.success(res.message || "Duplicate cost repaired.");
+                  notifySuccess(res.message || "Duplicate cost repaired.");
                   await qc.invalidateQueries({ queryKey: ["duplicate-cogs-repair"] });
                   await qc.invalidateQueries({ queryKey: ["finance-journals"] });
                   await qc.invalidateQueries({ queryKey: ["finance-pnl"] });
@@ -438,7 +442,7 @@ function FinancePage() {
           <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description" />
           <Input value={vendor} onChange={(e) => setVendor(e.target.value)} placeholder="Payee" />
         </div>
-        <Button className="mt-3" onClick={saveExpense}>Save expense</Button>
+        <Button className="mt-3" onClick={() => void saveExpense()}>Save expense</Button>
         {msg ? <div className="mt-2 text-sm text-text2">{msg}</div> : null}
       </Card>
       ) : null}

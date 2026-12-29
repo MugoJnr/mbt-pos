@@ -6,6 +6,7 @@ import { Button, Card, Input, PageHeader, Select } from "@/components/ui-kit";
 import { RequestReceiptDialog } from "@/components/request-receipt-dialog";
 import { BulkApproveBar } from "@/components/bulk-approve";
 import { GET, POST, getUser } from "@/lib/api";
+import { actionFailed, confirmShopAction, notifyError } from "@/lib/action-feedback";
 import { loadQueue, queueStatusLine, requestQueueQuery, useQueueNotice } from "@/lib/queue-sync";
 import { KES } from "@/lib/format";
 
@@ -241,45 +242,69 @@ function RequestsCentrePage() {
     }
     setBusy(true);
     try {
-      let result: { error?: string; success?: boolean; message?: string; credit_payments_exist?: boolean } = {};
+      let result: { error?: string; success?: boolean; message?: string; credit_payments_exist?: boolean } | null = null;
       if (selected.source === "dated") {
-        result = (await POST(`/dated-actions/${selected.source_id}/${action}`, action === "approve" ? {} : { reason })) ?? {};
+        result = await POST(`/dated-actions/${selected.source_id}/${action}`, action === "approve" ? {} : { reason });
       } else if (selected.source === "backdate") {
-        result = (await POST(`/backdate-requests/${selected.source_id}/${action}`, action === "approve" ? {} : { reason })) ?? {};
+        result = await POST(`/backdate-requests/${selected.source_id}/${action}`, action === "approve" ? {} : { reason });
       } else if (selected.source === "delivery") {
-        result = (await POST(`/supplier-delivery-requests/${selected.source_id}`, {
+        result = await POST(`/supplier-delivery-requests/${selected.source_id}`, {
           decision: action === "approve" ? "approve" : "reject",
           note: reason,
           pin,
           pin_username: pinUser.trim(),
-        })) ?? {};
+        });
       } else if (selected.source === "stock") {
-        result = (await POST(`/stock-adjustment-requests/${selected.source_id}/review`, {
+        result = await POST(`/stock-adjustment-requests/${selected.source_id}/review`, {
           decision: action === "approve" ? "approved" : "rejected",
           pin,
           note: reason,
-        })) ?? {};
+        });
       } else {
-        result = (await POST(`/approvals/${selected.source_id}/${action}`, action === "approve" ? { pin, pin_username: pinUser.trim(), confirm_credit_payments: confirmCredit } : { note: reason })) ?? {};
+        result = await POST(`/approvals/${selected.source_id}/${action}`, action === "approve" ? { pin, pin_username: pinUser.trim(), confirm_credit_payments: confirmCredit } : { note: reason });
       }
       if (result?.credit_payments_exist && !confirmCredit) {
         setConfirmCredit(true);
         setDecisionError(result.message || result.error || "This sale already has money collected.");
         return;
       }
-      if (!result || result.error || result.success === false) {
-        setDecisionError(result?.error || result?.message || "The request was not changed.");
+      const failed = actionFailed(result);
+      if (failed) {
+        setDecisionError(failed);
+        notifyError(failed);
         return;
       }
       setConfirmCredit(false);
       setPin("");
       setReason("");
-      await qc.invalidateQueries({ queryKey: ["requests-centre"] });
-      await qc.invalidateQueries({ queryKey: ["requests-centre-item", selected.source, selected.source_id] });
-      await qc.invalidateQueries({ queryKey: ["sale-detail"] });
-      await qc.invalidateQueries({ queryKey: ["consumption-detail"] });
-      await qc.invalidateQueries({ queryKey: ["products"] });
-      await qc.invalidateQueries({ queryKey: ["pending-requests"] });
+      const status = action === "approve" ? "approved" : action === "reject" ? "rejected" : "returned";
+      setSelected({
+        ...selected,
+        status,
+        status_label: status === "approved" ? "Approved" : status === "rejected" ? "Rejected" : "Returned for correction",
+        next_action: status === "approved" ? "Completed" : "Closed",
+      });
+      const done = action === "approve" ? "Approved. The change was saved." : action === "reject" ? "Rejected. Nothing was posted." : "Returned for correction.";
+      await confirmShopAction(qc, result, done);
+      const listed = await listQ.refetch();
+      const updated = (listed.data?.requests || []).find(
+        (row) => row.source === selected.source && row.source_id === selected.source_id,
+      );
+      if (updated) setSelected(updated);
+      else {
+        const status = action === "approve" ? "approved" : action === "reject" ? "rejected" : "returned";
+        setSelected({
+          ...selected,
+          status,
+          status_label: status === "approved" ? "Approved" : status === "rejected" ? "Rejected" : "Returned for correction",
+          next_action: status === "approved" ? "Completed" : "Closed",
+        });
+      }
+      await detailQ.refetch();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "The request was not changed.";
+      setDecisionError(reason);
+      notifyError(reason);
     } finally {
       setBusy(false);
     }
@@ -304,10 +329,10 @@ function RequestsCentrePage() {
       {decisionError ? <p className="mt-2 text-sm text-err">{decisionError}</p> : null}
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
         {decision.back ? (
-          <Button variant="ghost" disabled={busy} onClick={() => decide("return")}>Return</Button>
+          <Button variant="ghost" busy={busy} disabled={busy} onClick={() => decide("return")}>Return</Button>
         ) : null}
-        <Button variant="secondary" disabled={!decision.reject || busy} onClick={() => decide("reject")}>Reject</Button>
-        <Button variant="primary" disabled={!decision.approve || busy} onClick={() => decide("approve")}>{confirmCredit ? "Void anyway. Collected money stays collected." : "Approve"}</Button>
+        <Button variant="secondary" busy={busy} disabled={!decision.reject || busy} onClick={() => decide("reject")}>Reject</Button>
+        <Button variant="primary" busy={busy} disabled={!decision.approve || busy} onClick={() => decide("approve")}>{busy ? "Saving…" : confirmCredit ? "Void anyway. Collected money stays collected." : "Approve"}</Button>
       </div>
     </div>
   );

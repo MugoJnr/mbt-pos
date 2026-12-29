@@ -99,9 +99,11 @@ class BulkProductsDialog(QDialog):
             })
         result = self.api.bulk_update_products(items)
         if result.get('error'):
-            QMessageBox.warning(self, 'Bulk prices', result['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, result['error'])
             return
-        QMessageBox.information(self, 'Bulk prices', f"Saved {result.get('updated') or 0} product(s).")
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, f"Saved {result.get('updated') or 0} product(s).")
         self.reload()
 
     def _selected_ids(self):
@@ -119,8 +121,11 @@ class BulkProductsDialog(QDialog):
             [{'id': pid, 'is_active': 1 if active else 0} for pid in ids]
         )
         if result.get('error'):
-            QMessageBox.warning(self, 'Bulk prices', result['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, result['error'])
             return
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, 'Products updated.')
         self.reload()
 
     def export_csv(self):

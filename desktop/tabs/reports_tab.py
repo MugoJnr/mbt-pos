@@ -992,10 +992,15 @@ class ReportsTab(QWidget):
                 'auto_report_interval_hours': '4',
                 'auto_report_weekday': str(self._sched_day.currentIndex()),
             })
-            self.api.update_settings(settings)
-            QMessageBox.information(self, 'Saved', 'Report schedule saved.')
+            res = self.api.update_settings(settings) or {}
+            from desktop.utils.quiet_ui import action_fail, action_ok
+            if res.get('error') or res.get('success') is False:
+                action_fail(self, res.get('error') or 'The report schedule was not saved.')
+                return
+            action_ok(self, 'Report schedule saved.')
         except Exception as e:
-            QMessageBox.critical(self, 'Error', str(e))
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, str(e))
 
     def apply_theme(self, is_light=None):
         """Refresh chart cards + labels when app theme toggles."""

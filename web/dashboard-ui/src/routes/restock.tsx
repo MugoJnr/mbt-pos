@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { DEL, GET, POST, PUT } from "@/lib/api";
+import { notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 
 export const Route = createFileRoute("/restock")({
@@ -209,6 +210,7 @@ function RestockPage() {
       return;
     }
     setSaveState("Saved");
+    notifySuccess("Restock list saved.");
     setCurrent(data.request);
     loadList();
   }

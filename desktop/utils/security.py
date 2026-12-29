@@ -1076,9 +1076,8 @@ def prompt_void_sale(api, parent_widget=None, receipt_prefill: str = '') -> bool
                 link.close()
             except Exception:
                 pass
-            QMessageBox.information(
-                parent_widget, 'Receipt voided',
-                f'Sale {receipt} is voided. Stock was put back once.')
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(parent_widget, f'Sale {receipt} is voided. Stock was put back once.')
         elif res.get('duplicate'):
             QMessageBox.information(
                 parent_widget, 'Already requested',
@@ -1089,8 +1088,8 @@ def prompt_void_sale(api, parent_widget=None, receipt_prefill: str = '') -> bool
                 f'Sale {receipt} was sent for approval. It stays completed until a manager approves it.')
         return True
 
-    QMessageBox.critical(parent_widget, 'Error',
-                         (res or {}).get('error', 'Could not send the void request.'))
+    from desktop.utils.quiet_ui import action_fail
+    action_fail(parent_widget, (res or {}).get('error', 'Could not send the void request.'))
     return False
 
 

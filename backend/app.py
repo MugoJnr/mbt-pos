@@ -262,13 +262,18 @@ logger = logging.getLogger(__name__)
 
 def get_db():
     if 'db' not in g:
-        g.db = sqlite3.connect(DB_PATH, timeout=5.0)
+        g.db = sqlite3.connect(DB_PATH, timeout=3.0)
         g.db.row_factory = sqlite3.Row
         configure_sqlite_connection(g.db)
         from desktop.utils.api_client import _ensure_permission_columns
         _ensure_permission_columns(g.db)
         from desktop.utils.user_identity import ensure as _ensure_identity
         _ensure_identity(g.db)
+        try:
+            from backend.shop_revision import ensure_shop_revision
+            ensure_shop_revision(g.db)
+        except Exception:
+            logger.warning('shop revision counter could not be installed', exc_info=True)
     return g.db
 
 
@@ -3473,6 +3478,13 @@ def _centre_response(body: dict):
         missing = 'not in this shop' in str(body['error']) or 'not supported' in str(body['error'])
         return jsonify(body), 404 if missing else 403
     return jsonify(body)
+
+
+@app.route('/api/shop-revision', methods=['GET'])
+@token_required
+def shop_revision_http():
+    from backend.shop_revision import read_shop_revision_readonly
+    return jsonify({'revision': int(read_shop_revision_readonly(DB_PATH) or 0)})
 
 
 @app.route('/api/requests-centre', methods=['GET'])

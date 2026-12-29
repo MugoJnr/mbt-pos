@@ -935,20 +935,23 @@ class ReceiveStockDialog(QDialog):
             delivery_extra=float(self._extra.value()),
         )
         if not res or not res.get('success'):
-            QMessageBox.critical(self, 'Error', (res or {}).get('error', 'Receive failed.'))
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, (res or {}).get('error', 'Receive failed.'))
             return
         if res.get('duplicate'):
-            info_toast(self, f"{res.get('receipt_number')} was already saved. Stock was not added again.")
+            saved = f"{res.get('receipt_number')} was already saved. Stock was not added again."
             full = self.api.get_stock_receipt(res.get('receipt_id')) if res.get('receipt_id') else res
         else:
-            info_toast(
-                self,
-                f"{res.get('receipt_number')} · {len(res.get('lines') or self._lines)} products · {_money(res.get('grand_total'))}",
+            saved = (
+                f"{res.get('receipt_number')} · {len(res.get('lines') or self._lines)} products · {_money(res.get('grand_total'))}"
             )
             full = res
         if full and not full.get('error'):
             DeliveryReceiptDialog(self.api, full, self).exec_()
+        from desktop.utils.quiet_ui import action_ok, stable_toast_host
+        host = stable_toast_host(self.parent() or self)
         self.accept()
+        action_ok(host, saved)
 
 
 class DeliveryReceiptDialog(QDialog):
@@ -1161,10 +1164,14 @@ class DeliveryReceiptDialog(QDialog):
         if not ok:
             return
         res = self.api.update_stock_receipt_header(self.receipt.get('id'), reference=reference)
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not res or not res.get('success'):
-            QMessageBox.warning(self, 'Edit', (res or {}).get('error', 'Could not edit the delivery.'))
+            action_fail(self, (res or {}).get('error', 'Could not edit the delivery.'))
             return
+        from desktop.utils.quiet_ui import stable_toast_host
+        host = stable_toast_host(self.parent() or self)
         self._reload()
+        action_ok(host, res.get('message') or 'Delivery details saved.')
 
     def _backdate(self):
         from PyQt5.QtWidgets import QInputDialog
@@ -1224,10 +1231,11 @@ class DeliveryReceiptDialog(QDialog):
         if not ok or not reason.strip():
             return
         res = self.api.request_delivery_action(self.receipt.get('id'), 'void', reason.strip())
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not res or not res.get('success'):
-            QMessageBox.warning(self, 'Request', (res or {}).get('error', 'Could not send the request.'))
+            action_fail(self, (res or {}).get('error', 'Could not send the request.'))
             return
-        QMessageBox.information(self, 'Request', 'Void request sent. Nothing is reversed until an admin approves it.')
+        action_ok(self, 'Void request sent. Nothing is reversed until an admin approves it.')
 
     def _return_line(self):
         from PyQt5.QtWidgets import QInputDialog

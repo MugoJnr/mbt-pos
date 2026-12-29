@@ -45,8 +45,8 @@ log.info('MBT POS data root: %s', PROJECT_ROOT)
 log.info('MBT POS database: %s', get_db_path())
 
 # Update this tag whenever shipping visual/runtime patches.
-APP_BUILD_TAG = "RC-2026-12-29-v3.1.123"
-APP_VERSION   = "3.1.123"   # must match version.json; RC tag may add a prerelease suffix
+APP_BUILD_TAG = "RC-2026-12-29-v3.1.124"
+APP_VERSION   = "3.1.124"   # must match version.json; RC tag may add a prerelease suffix
 
 
 def install_crash_handler():
@@ -927,6 +927,11 @@ class MainWindow(QMainWindow):
         self._till_end_timer.setInterval(4000)
         self._till_end_timer.timeout.connect(self._poll_till_end)
         self._till_end_timer.start()
+        self._shop_revision = None
+        self._shop_revision_timer = QTimer(self)
+        self._shop_revision_timer.setInterval(2000)
+        self._shop_revision_timer.timeout.connect(self._poll_shop_revision)
+        self._shop_revision_timer.start()
         QTimer.singleShot(120, self._open_first_tab)
         QTimer.singleShot(200, self._load_saved_theme)
         QTimer.singleShot(600, self._start_services)
@@ -2026,7 +2031,11 @@ class MainWindow(QMainWindow):
                 return
             line = info.get('line') or (err or 'Try again.').split('\n', 1)[0]
             self._show_update_session('failed', version, detail=line[:120])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, line[:120] or 'The update was not started.')
             return
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, 'The update is installing.')
         self._pending_installer_path = getattr(updater, '_installer_path', path) or path
         self._stop_services()
         if app is not None:
@@ -3477,6 +3486,135 @@ class MainWindow(QMainWindow):
 
         buttons.accepted.connect(_save)
         dlg.exec_()
+
+    def _shop_view_is_busy(self, tab) -> bool:
+        """Do not reload a view that has unsaved edits, a focused field, or an open dialog."""
+        try:
+            from PyQt5.QtWidgets import QApplication, QDialog
+            app = QApplication.instance()
+            if app is not None:
+                modal = app.activeModalWidget()
+                if modal is not None:
+                    return True
+                for widget in app.topLevelWidgets():
+                    if isinstance(widget, QDialog) and widget.isVisible() and widget is not self:
+                        return True
+                focus = app.focusWidget()
+                if focus is not None and hasattr(focus, 'isReadOnly') and not focus.isReadOnly():
+                    name = focus.__class__.__name__
+                    if name in ('QLineEdit', 'QTextEdit', 'QPlainTextEdit', 'QSpinBox', 'QDoubleSpinBox', 'QComboBox'):
+                        return True
+        except Exception:
+            pass
+        if tab is not None and hasattr(tab, 'has_unsaved') and tab.has_unsaved():
+            return True
+        return False
+
+    def _apply_shop_revision(self, revision: int):
+        previous = getattr(self, '_shop_revision', None)
+        pending = bool(getattr(self, '_shop_refresh_pending', False))
+        if previous is None:
+            self._shop_revision = revision
+            return
+        if revision == previous and not pending:
+            if getattr(self, '_sales_refresh_pending', False):
+                sales = (getattr(self, '_tabs', {}) or {}).get('sales')
+                if sales is not None and not getattr(sales, 'cart', None):
+                    self._sales_refresh_pending = False
+                    try:
+                        if hasattr(sales, 'invalidate_catalog'):
+                            sales.invalidate_catalog()
+                    except Exception:
+                        pass
+            return
+        if revision != previous:
+            dash = (getattr(self, '_tabs', {}) or {}).get('dashboard')
+            if dash is not None and hasattr(dash, '_refresh_pending_banner'):
+                try:
+                    dash._refresh_pending_banner()
+                except Exception:
+                    pass
+        tid = getattr(self, '_active_tab_id', None)
+        tab = (getattr(self, '_tabs', {}) or {}).get(tid)
+        if tab is None:
+            self._shop_revision = revision
+            self._shop_refresh_pending = False
+            return
+        if self._shop_view_is_busy(tab):
+            self._shop_refresh_pending = True
+            self._shop_revision_target = revision
+            return
+        if tid == 'sales' and getattr(tab, 'cart', None):
+            self._sales_refresh_pending = True
+            self._shop_refresh_pending = True
+            self._shop_revision_target = revision
+            return
+        try:
+            if tid == 'dashboard' and hasattr(tab, 'load_if_visible'):
+                tab.load_if_visible()
+            elif hasattr(tab, 'refresh'):
+                tab.refresh()
+            elif hasattr(tab, 'load_if_visible'):
+                tab.load_if_visible()
+        except Exception:
+            self._shop_refresh_pending = True
+            self._shop_revision_target = revision
+            return
+        self._shop_revision = revision
+        self._shop_refresh_pending = False
+        self._sales_refresh_pending = False
+
+    def _retry_pending_shop_refresh(self):
+        if not getattr(self, '_shop_refresh_pending', False):
+            return
+        target = int(getattr(self, '_shop_revision_target', getattr(self, '_shop_revision', 0)) or 0)
+        self._apply_shop_revision(target)
+
+    def _poll_shop_revision(self):
+        """Read the change counter off the UI thread so a locked DB cannot freeze the till."""
+        if getattr(self, '_closing', False) or getattr(self, '_shop_revision_busy', False):
+            return
+        api = getattr(self, 'api', None)
+        if api is None or not hasattr(api, 'shop_revision'):
+            return
+        self._shop_revision_busy = True
+
+        def _work():
+            try:
+                revision = int((api.shop_revision() or {}).get('revision') or 0)
+            except Exception:
+                revision = None
+            def _done():
+                self._shop_revision_busy = False
+                if revision is None:
+                    return
+                pending = getattr(self, '_shop_revision_pending', None)
+                self._shop_revision_pending = revision
+                timer = getattr(self, '_shop_revision_apply', None)
+                if timer is None:
+                    self._shop_revision_apply = QTimer(self)
+                    self._shop_revision_apply.setSingleShot(True)
+                    self._shop_revision_apply.timeout.connect(
+                        lambda: self._apply_shop_revision(int(getattr(self, '_shop_revision_pending', 0) or 0))
+                    )
+                    timer = self._shop_revision_apply
+                timer.start(400)
+                retry = getattr(self, '_shop_refresh_retry', None)
+                if retry is None:
+                    self._shop_refresh_retry = QTimer(self)
+                    self._shop_refresh_retry.setInterval(500)
+                    self._shop_refresh_retry.timeout.connect(self._retry_pending_shop_refresh)
+                    retry = self._shop_refresh_retry
+                if not retry.isActive():
+                    retry.start()
+            try:
+                from desktop.utils.qt_dispatch import run_on_ui_thread
+                run_on_ui_thread(_done)
+            except Exception:
+                self._shop_revision_busy = False
+
+        import threading
+        threading.Thread(target=_work, name='mbt-shop-revision', daemon=True).start()
 
     def _poll_till_end(self):
         if getattr(self, '_closing', False):

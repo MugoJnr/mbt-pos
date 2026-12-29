@@ -2,13 +2,13 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Smartphone } from "lucide-react";
-import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { MpesaStatusBanner } from "@/components/mpesa/status-banner";
 import { MpesaSetupWizard } from "@/components/mpesa/setup-wizard";
 import { MpesaMonitoring } from "@/components/mpesa/monitoring";
 import { GET, POST, PUT } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import type { MpesaProfile, MpesaStatus } from "@/lib/mpesa";
 
@@ -56,8 +56,8 @@ function MpesaCentre() {
 
   const check = async (id: string) => {
     const r = await POST<Record<string, any>>("/mpesa/profiles/" + id + "/authenticate", {});
-    if (r?.error) toast.error(r.error);
-    else toast.success(r?.message || "Safaricom accepted the keys.");
+    if (r?.error) notifyError(r.error);
+    else notifySuccess(r?.message || "Safaricom accepted the keys.");
     refresh();
   };
 
@@ -129,7 +129,7 @@ function MpesaCentre() {
                 {canReview ? <Button type="button" variant="secondary" onClick={() => void check(row.id)}>Check connection</Button> : null}
                 {canConfigure ? <Button type="button" variant="secondary" onClick={() => setWizard({ open: true, profile: row })}>Edit / troubleshoot</Button> : null}
                 {canConfigure && row.status === "active" ? (
-                  <Button type="button" variant="ghost" onClick={() => void POST("/mpesa/profiles/" + row.id + "/deactivate", {}).then((r) => { if (r?.error) toast.error(r.error); else toast.success("Turned off."); refresh(); })}>Turn off</Button>
+                  <Button type="button" variant="ghost" onClick={() => void POST("/mpesa/profiles/" + row.id + "/deactivate", {}).then((r) => { if (r?.error) notifyError(r.error); else notifySuccess("Turned off."); refresh(); })}>Turn off</Button>
                 ) : null}
               </div>
             </div>
@@ -146,7 +146,7 @@ function MpesaCentre() {
             <p className="text-text2 mt-2">{diagnostics.data?.message || ""}</p>
             <div className="flex flex-wrap gap-2 mt-2">
               <Input type="password" value={token} placeholder="Payment service token" onChange={(e) => setToken(e.target.value)} className="max-w-sm" />
-              <Button type="button" variant="secondary" onClick={() => void PUT("/mpesa/service-token", { service_token: token }).then((r) => { setToken(""); if (!r || r.error) toast.error(r?.error || "Token was not saved"); else toast.success("Token saved. It is not shown again."); refresh(); })}>Save token</Button>
+              <Button type="button" variant="secondary" onClick={() => void PUT("/mpesa/service-token", { service_token: token }).then((r) => { setToken(""); if (!r || r.error) notifyError(r?.error || "Token was not saved"); else notifySuccess("Token saved. It is not shown again."); refresh(); })}>Save token</Button>
             </div>
           </details>
         </Card>

@@ -373,6 +373,11 @@ def _db(*, ensure_schema: bool = True) -> sqlite3.Connection:
             repair_uncosted_stocktake_shortages(conn)
         except Exception:
             logger.exception('stocktake cost repair skipped')
+    try:
+        from backend.shop_revision import ensure_shop_revision
+        ensure_shop_revision(conn)
+    except Exception:
+        logger.warning('shop revision counter could not be installed', exc_info=True)
     _ensure_permission_columns(conn, db_path)
     return conn
 
@@ -9653,17 +9658,20 @@ class APIClient:
             db.close()
 
     def pending_reviews(self) -> dict:
-        from backend.requests_centre import list_centre
+        from backend.requests_centre import pending_count
         from desktop.utils.security import client_actor
         actor = client_actor(self)
         if str(actor.get('role') or '').lower() not in ('manager', 'admin', 'superadmin'):
             return {'pending': 0}
         db = _db()
         try:
-            data = list_centre(db, actor, {'limit': 1})
-            return {'pending': int((data.get('counts') or {}).get('pending') or 0)}
+            return {'pending': int(pending_count(db, actor) or 0)}
         finally:
             db.close()
+
+    def shop_revision(self) -> dict:
+        from backend.shop_revision import read_shop_revision_readonly
+        return {'revision': int(read_shop_revision_readonly(get_db_path()) or 0)}
 
     def quote_batch_override(self, product_id, picks, reason: str = '') -> dict:
         """Preview a chosen-batch sale. Does not take stock."""

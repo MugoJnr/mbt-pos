@@ -27,6 +27,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { toast } from "sonner";
+import { notifySuccess } from "@/lib/action-feedback";
 import { AppShell } from "@/components/app-shell";
 import { ProductPhoto, productPhotoSrc } from "@/components/product-photo";
 import { Button, Card, EmptyState, Input, Select, Skeleton } from "@/components/ui-kit";
@@ -803,7 +804,7 @@ function POS() {
       return { ...res, request: false as const, queued: false };
     },
     onSuccess: (res) => {
-      toast.success(res.queued
+      notifySuccess(res.queued
         ? "Sale sent to Requests" + (res.receipt_number ? " (" + res.receipt_number + ")" : "") + ". It is recorded when a manager approves it."
         : res.request
           ? `Request ${res.receipt_number} is waiting for approval. The sale was not recorded.`

@@ -697,6 +697,7 @@ class MainTillScreens(_Shop):
                 return False
 
         with patch("desktop.tabs.inventory_tab._ProdDlg", FakeDlg), \
+                patch("desktop.utils.quiet_ui.action_ok", lambda _parent, message: shown.append(message)), \
                 patch.object(QMessageBox, "information", lambda *a, **k: shown.append(a[2])), \
                 patch.object(QMessageBox, "question", lambda *a, **k: shown.append("ASKED") or QMessageBox.No):
             tab._edit(rice)
@@ -713,6 +714,7 @@ class MainTillScreens(_Shop):
         tab = self._tab("owner")
         asked, shown = [], []
         with patch.object(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.Yes), \
+                patch("desktop.utils.quiet_ui.action_ok", lambda _parent, message: shown.append(message)), \
                 patch.object(QMessageBox, "information", lambda *a, **k: shown.append(a[2])):
             tab._offer_cost_fix(rice)
         self.assertTrue(asked and "3 units" in asked[0] and "80.00" in asked[0], asked)

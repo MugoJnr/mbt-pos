@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -527,16 +528,28 @@ class MainTillBooksRepair(_Shop):
                     next(btn for btn in dialog.findChildren(QPushButton) if btn.text() == label).click()
             return QDialog.Accepted
 
+        from desktop.utils.qt_dispatch import install_ui_dispatcher
+        install_ui_dispatcher()
         with patch.object(QDialog, "exec_", fake_exec), \
                 patch.object(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes), \
                 patch.object(QMessageBox, "information", lambda *a, **k: None):
             inv._open_issues()
+            deadline = time.time() + 8
+            preview = self.owner.sale_journal_backfill_preview()
+            dates = self.owner.cost_correction_redate_preview()
+            while time.time() < deadline and (
+                int(preview.get("eligible_sales") or 0) or int(dates.get("eligible_journals") or 0)
+            ):
+                self._app.processEvents()
+                time.sleep(0.05)
+                preview = self.owner.sale_journal_backfill_preview()
+                dates = self.owner.cost_correction_redate_preview()
+            for _ in range(10):
+                self._app.processEvents()
         self.assertTrue(seen, seen)
         self.assertIn("Post missing sale journals", seen[0])
         self.assertIn("Move cost corrections to the sale day", seen[0])
-        preview = self.owner.sale_journal_backfill_preview()
         self.assertEqual(int(preview.get("eligible_sales") or 0), 0)
-        dates = self.owner.cost_correction_redate_preview()
         self.assertEqual(int(dates.get("eligible_journals") or 0), 0)
         self.trial_balanced()
 

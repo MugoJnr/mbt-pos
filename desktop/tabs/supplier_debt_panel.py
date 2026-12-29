@@ -169,6 +169,9 @@ class SupplierDebtPanel(QWidget):
             allow_overpay=bool(chosen.get('allow_overpay')),
         )
         if not res or not res.get('success'):
-            QMessageBox.warning(self, 'Payment', (res or {}).get('error', 'Could not record the payment.'))
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, (res or {}).get('error', 'Could not record the payment.'))
             return
+        from desktop.utils.quiet_ui import action_ok
+        action_ok(self, f"Supplier payment recorded · {res.get('payment_number') or ''}".strip(" ·"))
         self.refresh()

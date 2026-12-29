@@ -1384,13 +1384,15 @@ class _CollectPaymentDialog(QDialog):
                        f"Amount Paid: {_fmt(amt, cur)}\n"
                        f"Balance After: {_fmt(bal_after, cur)}\n\n"
                        f"{'PAID IN FULL' if status == 'paid' else f'Remaining: {_fmt(bal_after, cur)}'}")
-                QMessageBox.information(self, 'Payment Recorded ?', msg)
+                from desktop.utils.quiet_ui import action_ok, stable_toast_host
+                host = stable_toast_host(self.parent() or self.p)
                 try:
                     from desktop.utils.state_reset import StateResetManager
                     StateResetManager.reset_debt_payment(self)
                 except Exception:
                     pass
                 self.accept()
+                action_ok(host, msg)
             else:
                 QMessageBox.critical(self, 'Error', res.get('error', 'Failed.'))
         except Exception as e:
@@ -1692,19 +1694,21 @@ class _CustomerCollectDialog(QDialog):
         self._busy = False
         self._save.setEnabled(True)
         if result.get('error'):
-            QMessageBox.warning(self, 'Payment', result['error'])
+            from desktop.utils.quiet_ui import action_fail
+            action_fail(self, result['error'])
             return
+        from desktop.utils.quiet_ui import action_ok
         cur = self.p._currency
-        lines = '\n'.join(
-            f"{item.get('invoice_number')}  {_fmt(item.get('amount'), cur)}  remaining {_fmt(item.get('balance_after'), cur)}"
+        lines = [
+            f"{item.get('invoice_number')} {_fmt(item.get('amount'), cur)} remaining {_fmt(item.get('balance_after'), cur)}"
             for item in (result.get('allocations') or [])
-        )
-        QMessageBox.information(
-            self, 'Payment recorded',
-            f"{result.get('collection_receipt')}\n{lines}\n"
-            f"Customer credit {_fmt(result.get('unapplied') or 0, cur)}",
-        )
+        ]
+        detail = " · ".join(lines[:4])
+        receipt = result.get('collection_receipt') or ''
+        from desktop.utils.quiet_ui import stable_toast_host
+        host = stable_toast_host(self.parent() or self.p)
         self.accept()
+        action_ok(host, f"Payment recorded {receipt}. {detail}".strip())
 
 
 class _CustomerLedgerDialog(QDialog):

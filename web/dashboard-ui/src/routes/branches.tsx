@@ -4,6 +4,7 @@ import { GitBranch, MapPin, Check } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, EmptyState, PageHeader, SectionTitle } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
+import { actionFailed, notifyError, notifySuccess } from "@/lib/action-feedback";
 import { KES } from "@/lib/format";
 
 export const Route = createFileRoute("/branches")({
@@ -31,7 +32,12 @@ function BranchesPage() {
   });
   const selectM = useMutation({
     mutationFn: (id: number) => POST(`/branches/${id}/select`, {}),
-    onSuccess: (_data, id) => {
+    onSuccess: (data, id) => {
+      if (actionFailed(data)) {
+        notifyError(actionFailed(data) || "The branch was not selected.");
+        return;
+      }
+      notifySuccess("Branch selected.");
       localStorage.setItem(BRANCH_KEY, String(id));
       qc.invalidateQueries({ queryKey: ["branches"] });
     },

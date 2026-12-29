@@ -31,18 +31,24 @@ def ensure(db) -> None:
     for name, ddl in additions:
         if name not in user_cols:
             db.execute(f'ALTER TABLE users ADD COLUMN {name} {ddl}')
-    db.execute(
-        "UPDATE users SET identity_status='incomplete' "
-        "WHERE identity_status IS NULL OR TRIM(identity_status)=''"
-    )
-    db.execute(
-        "UPDATE users SET account_kind='human' "
-        "WHERE account_kind IS NULL OR TRIM(account_kind)=''"
-    )
-    db.execute(
-        "UPDATE users SET name_format='given_surname' "
-        "WHERE name_format IS NULL OR TRIM(name_format)=''"
-    )
+    pending = db.execute(
+        "SELECT 1 FROM users WHERE identity_status IS NULL OR TRIM(identity_status)='' "
+        "OR account_kind IS NULL OR TRIM(account_kind)='' "
+        "OR name_format IS NULL OR TRIM(name_format)='' LIMIT 1"
+    ).fetchone()
+    if pending:
+        db.execute(
+            "UPDATE users SET identity_status='incomplete' "
+            "WHERE identity_status IS NULL OR TRIM(identity_status)=''"
+        )
+        db.execute(
+            "UPDATE users SET account_kind='human' "
+            "WHERE account_kind IS NULL OR TRIM(account_kind)=''"
+        )
+        db.execute(
+            "UPDATE users SET name_format='given_surname' "
+            "WHERE name_format IS NULL OR TRIM(name_format)=''"
+        )
     audit_cols = {row[1] for row in db.execute('PRAGMA table_info(audit_log)').fetchall()}
     if audit_cols and 'actor_display_name' not in audit_cols:
         db.execute('ALTER TABLE audit_log ADD COLUMN actor_display_name TEXT')

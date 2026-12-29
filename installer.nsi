@@ -15,8 +15,8 @@
 ;=============================================================================
 ; General Settings
 ;=============================================================================
-!define APP_VERSION "3.1.123"
-!define APP_VERSION_QUAD "3.1.123.0"
+!define APP_VERSION "3.1.124"
+!define APP_VERSION_QUAD "3.1.124.0"
 Unicode True
 Name "MBT POS"
 OutFile "dist\MBT_POS_Setup.exe"

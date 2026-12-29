@@ -14,25 +14,79 @@ from typing import Optional
 log = logging.getLogger("mbt.quiet_ui")
 
 
-def _resolve_toast_host(parent):
-    """Prefer a real window host — never birth a parentless toast HWND."""
+def _is_dialog_host(widget) -> bool:
+    if widget is None:
+        return False
     try:
-        if parent is not None:
-            win = parent.window() if hasattr(parent, "window") else parent
-            if win is not None:
-                return win
+        from PyQt5.QtWidgets import QDialog
+        if isinstance(widget, QDialog):
+            return True
     except Exception:
         pass
+    name = widget.__class__.__name__
+    return name.endswith("Dialog") or name.endswith("Dlg")
+
+
+def stable_toast_host(parent):
+    """Keep the toast on a window that stays open after a dialog closes."""
+    widget = parent
+    seen = set()
+    while widget is not None and id(widget) not in seen:
+        seen.add(id(widget))
+        try:
+            window = widget.window() if hasattr(widget, "window") else widget
+        except Exception:
+            window = widget
+        if window is not None and not _is_dialog_host(window):
+            return window
+        nxt = None
+        try:
+            nxt = window.parent() if window is not None else None
+        except Exception:
+            nxt = None
+        if nxt is None and widget is not window:
+            try:
+                nxt = widget.parent()
+            except Exception:
+                nxt = None
+        widget = nxt
     try:
         from PyQt5.QtWidgets import QApplication
         app = QApplication.instance()
         if app is not None:
-            aw = app.activeWindow()
-            if aw is not None:
-                return aw
-            for w in app.topLevelWidgets():
-                if w is not None and w.isVisible() and w.__class__.__name__ == "MainWindow":
-                    return w
+            for candidate in app.topLevelWidgets():
+                if (
+                    candidate is not None
+                    and candidate.isVisible()
+                    and candidate.__class__.__name__ == "MainWindow"
+                ):
+                    return candidate
+            active = app.activeWindow()
+            if active is not None and not _is_dialog_host(active):
+                return active
+    except Exception:
+        pass
+    # A parentless dialog that stays open is still a usable host.
+    try:
+        if parent is not None:
+            window = parent.window() if hasattr(parent, "window") else parent
+            if window is not None:
+                return window
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_toast_host(parent):
+    """Prefer a real window host — never birth a parentless toast HWND."""
+    host = stable_toast_host(parent)
+    if host is not None:
+        return host
+    try:
+        if parent is not None:
+            win = parent.window() if hasattr(parent, "window") else parent
+            if win is not None and not _is_dialog_host(win):
+                return win
     except Exception:
         pass
     return None
@@ -49,7 +103,7 @@ def info_toast(parent, message: str, *, tone: str = "ok", ms: int = 3500) -> Non
         return
     try:
         from desktop.utils.ui_polish import ToastNotification
-        ToastNotification.show_toast(host, msg.replace("\n", " · ")[:160], tone=tone, ms=ms)
+        ToastNotification.show_toast(host, msg.replace("\n", " · ")[:280], tone=tone, ms=ms)
     except Exception as e:
         log.debug("toast failed: %s", e)
         try:
@@ -88,6 +142,62 @@ def sale_complete_feedback(parent, title: str, body: str) -> None:
 
 def soft_warn(parent, message: str) -> None:
     info_toast(parent, message, tone="warn", ms=3200)
+
+
+def action_ok(parent, message: str) -> None:
+    """Non-blocking success with a green check. Never reports a write that did not commit."""
+    text = (message or "Saved.").strip().lstrip("✓").strip()
+    info_toast(parent, text, tone="ok", ms=4000)
+    try:
+        win = parent.window() if parent is not None else None
+        if win is not None and hasattr(win, "_set_status"):
+            win._set_status(text[:48])
+    except Exception:
+        pass
+
+
+def action_fail(parent, message: str) -> None:
+    """Non-blocking failure with the reason. Never looks like success."""
+    text = (message or "The change was not saved.").strip().lstrip("✕").strip()
+    info_toast(parent, text, tone="err", ms=5500)
+    try:
+        win = parent.window() if parent is not None else None
+        if win is not None and hasattr(win, "_set_status"):
+            win._set_status(text[:48])
+    except Exception:
+        pass
+
+
+def action_partial(parent, message: str) -> None:
+    """One amber summary when some items saved and others did not."""
+    text = (message or "Some changes were not saved.").strip()
+    info_toast(parent, text, tone="warn", ms=6500)
+
+
+def set_busy(parent, busy: bool, widgets=()) -> None:
+    """Disable action buttons and show a wait cursor while a write runs."""
+    try:
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None:
+            if busy:
+                app.setOverrideCursor(Qt.WaitCursor)
+            else:
+                app.restoreOverrideCursor()
+    except Exception:
+        pass
+    for widget in widgets or ():
+        try:
+            widget.setEnabled(not busy)
+        except Exception:
+            pass
+    try:
+        if parent is not None and hasattr(parent, "setEnabled") and parent.__class__.__name__.endswith("Dialog"):
+            # Keep the dialog usable enough to see the busy state; buttons are disabled above.
+            pass
+    except Exception:
+        pass
 
 
 def _live_colors():

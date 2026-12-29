@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AppShell } from "@/components/app-shell";
 import { Badge, Button, Card, Input, PageHeader, Table } from "@/components/ui-kit";
 import { GET, POST, PUT } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { RoleDefaults, UserCapabilities } from "@/components/user-capabilities";
 
@@ -176,7 +177,9 @@ function Users() {
                 current_password: ownerPassword,
               });
               if (res?.success) {
-                setUserMsg(res.display_name ? `${res.display_name} was created.` : "Account created.");
+                const created = res.display_name ? `${res.display_name} was created.` : "Account created.";
+                setUserMsg(created);
+                notifySuccess(created);
                 setFirstName("");
                 setMiddleName("");
                 setSurname("");
@@ -187,7 +190,9 @@ function Users() {
                 setOwnerPassword("");
                 qc.invalidateQueries({ queryKey: ["users"] });
               } else {
-                setUserMsg(res?.error || "Could not create that account.");
+                const reason = res?.error || "Could not create that account.";
+                setUserMsg(reason);
+                notifyError(reason);
               }
             }}
           >
@@ -352,7 +357,9 @@ function Users() {
                                 setUserMsg(saved?.error || "The role was not changed.");
                                 return;
                               }
-                              setUserMsg(`${u.public_name || u.username} is now ${next}.`);
+                              const roleSaved = `${u.public_name || u.username} is now ${next}.`;
+                              setUserMsg(roleSaved);
+                              notifySuccess(roleSaved);
                               await qc.invalidateQueries({ queryKey: ["users"] });
                             }}
                           >
@@ -389,10 +396,14 @@ function Users() {
                               current_password: u.role === "superadmin" ? ownerPassword : "",
                             });
                             if (!saved?.success) {
-                              setUserMsg(saved?.error || "This account was not changed.");
+                              const reason = saved?.error || "This account was not changed.";
+                              setUserMsg(reason);
+                              notifyError(reason);
                               return;
                             }
-                            setUserMsg(turningOff ? `${u.username} is disabled.` : `${u.username} is active again.`);
+                            const changed = turningOff ? `${u.username} is disabled.` : `${u.username} is active again.`;
+                            setUserMsg(changed);
+                            notifySuccess(changed);
                             await qc.invalidateQueries({ queryKey: ["users"] });
                           }}
                         >
@@ -469,10 +480,13 @@ function Users() {
                     name_format: editing.name_format || "given_surname",
                   });
                   if (!saved?.success) {
-                    setUserMsg(saved?.error || "The account was not saved.");
+                    const reason = saved?.error || "The account was not saved.";
+                    setUserMsg(reason);
+                    notifyError(reason);
                     return;
                   }
                   setUserMsg("Account details saved.");
+                  notifySuccess("Account details saved.");
                   setEditing(null);
                   await qc.invalidateQueries({ queryKey: ["users"] });
                 }}>Save details</Button>

@@ -120,6 +120,33 @@ class IssuesGroupedRouteTests(unittest.TestCase):
         unknown = self.client.post("/api/issues/product/1/repair", headers=self.owner, json={"rule_code": "NOPE"})
         self.assertEqual(unknown.status_code, 404)
 
+    def test_dismiss_and_snooze_return_200_with_the_saved_status(self):
+        self.client.get("/api/issues?status=open&scan=1", headers=self.owner)
+        issues = self.client.get("/api/issues?status=open", headers=self.owner).get_json()["issues"]
+        self.assertGreaterEqual(len(issues), 2)
+        dismissed = self.client.post(
+            f"/api/issues/{issues[0]['id']}/dismiss",
+            headers=self.owner,
+            json={"reason": "Seasonal sample, price is intentional"},
+        )
+        self.assertEqual(dismissed.status_code, 200, dismissed.get_json())
+        self.assertTrue(dismissed.get_json().get("success"))
+        self.assertEqual(dismissed.get_json().get("status"), "dismissed")
+        snoozed = self.client.post(
+            f"/api/issues/{issues[1]['id']}/snooze",
+            headers=self.owner,
+            json={"reason": "Check again after the delivery", "days": 3},
+        )
+        self.assertEqual(snoozed.status_code, 200, snoozed.get_json())
+        self.assertTrue(snoozed.get_json().get("success"))
+        self.assertEqual(snoozed.get_json().get("status"), "snoozed")
+        short = self.client.post(
+            f"/api/issues/{issues[1]['id']}/dismiss",
+            headers=self.owner,
+            json={"reason": "no"},
+        )
+        self.assertEqual(short.status_code, 400, short.get_json())
+
 
 if __name__ == "__main__":
     unittest.main()

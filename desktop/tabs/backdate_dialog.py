@@ -153,7 +153,8 @@ class BackdateDialog(QDialog):
         self._current = None
         self._build()
         self._timer = QTimer(self)
-        self._timer.setInterval(20000)
+        self._timer.setInterval(2000)
+        self._seen_revision = None
         self._timer.timeout.connect(self._refresh_quiet)
         self._timer.start()
         self._reload()
@@ -316,6 +317,14 @@ class BackdateDialog(QDialog):
 
     def _refresh_quiet(self):
         """While this list is open, pick up a decision made on the web. A closed dialog does not poll."""
+        try:
+            revision = int((self.api.shop_revision() or {}).get('revision') or 0)
+        except Exception:
+            revision = None
+        if revision is not None and revision == getattr(self, '_seen_revision', None):
+            return
+        if revision is not None:
+            self._seen_revision = revision
         self._reload(quiet=True)
 
     def _date_params(self) -> dict:
@@ -530,18 +539,27 @@ class BackdateDialog(QDialog):
         self._after_bulk(self.api.bulk_approve_backdate_requests('day', day))
 
     def _after_bulk(self, result):
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not result or result.get('error'):
-            QMessageBox.warning(self, 'Backdating', (result or {}).get('error') or 'Nothing was approved.')
+            action_fail(self, (result or {}).get('error') or 'Nothing was approved.')
             self._reload()
             return
         self._reload()
-        QMessageBox.information(
-            self, 'Backdating',
-            f"Approved {result.get('approved', 0)}. "
-            f"Failed {result.get('failed', 0)}. "
-            f"Skipped {result.get('skipped', 0)}. "
-            f"Posted {_ksh(result.get('approved_total'))}.",
+        approved = int(result.get('approved') or 0)
+        failed = int(result.get('failed') or 0)
+        skipped = int(result.get('skipped') or 0)
+        summary = (
+            f"Approved {approved}. Failed {failed}. Skipped {skipped}. "
+            f"Posted {_ksh(result.get('approved_total'))}."
         )
+        if failed or approved <= 0:
+            from desktop.utils.quiet_ui import action_fail, action_partial
+            if approved:
+                action_partial(self, summary)
+            else:
+                action_fail(self, summary)
+            return
+        action_ok(self, summary)
 
     def _disapprove(self):
         detail = self._current
@@ -574,8 +592,15 @@ class BackdateDialog(QDialog):
             f"Post {detail.get('reference')} once? This creates the sale, stock movement, and any debt.",
         ) != QMessageBox.Yes:
             return
-        result = self.api.approve_backdate_request(detail['id'], detail.get('version'))
-        self._after(result, 'Approved. The sale was posted once.')
+        from desktop.utils.shop_action import run_shop_action
+        request_id = detail['id']
+        version = detail.get('version')
+        run_shop_action(
+            self,
+            lambda: self.api.approve_backdate_request(request_id, version),
+            success='Approved. The sale was posted once.',
+            on_success=lambda result: self._after(result, 'Approved. The sale was posted once.', already_toasted=True),
+        )
 
     def _adjust_and_approve(self):
         detail = self._current
@@ -596,8 +621,14 @@ class BackdateDialog(QDialog):
             'Top up the missing stock, then post this backdated sale once?',
         ) != QMessageBox.Yes:
             return
-        result = self.api.adjust_and_approve_backdate_request(detail['id'], payload)
-        self._after(result, 'Stock was topped up and the sale was posted once.')
+        from desktop.utils.shop_action import run_shop_action
+        request_id = detail['id']
+        run_shop_action(
+            self,
+            lambda: self.api.adjust_and_approve_backdate_request(request_id, payload),
+            success='Stock was topped up and the sale was posted once.',
+            on_success=lambda result: self._after(result, 'Stock was topped up and the sale was posted once.', already_toasted=True),
+        )
 
     def _decide(self, action):
         detail = self._current
@@ -611,13 +642,19 @@ class BackdateDialog(QDialog):
         if len(reason) < 3:
             QMessageBox.warning(self, 'Backdating', 'Enter a reason of at least 3 characters.')
             return
+        from desktop.utils.shop_action import run_shop_action
+        request_id = detail['id']
+        version = detail.get('version')
         if action == 'reject':
-            result = self.api.reject_backdate_request(detail['id'], reason, detail.get('version'))
             message = 'Rejected. No sale, stock movement, or debt was created.'
+            work = lambda: self.api.reject_backdate_request(request_id, reason, version)
         else:
-            result = self.api.return_backdate_request(detail['id'], reason, detail.get('version'))
             message = 'Returned for correction. Nothing was posted.'
-        self._after(result, message)
+            work = lambda: self.api.return_backdate_request(request_id, reason, version)
+        run_shop_action(
+            self, work, success=message,
+            on_success=lambda result: self._after(result, message, already_toasted=True),
+        )
 
     def _withdraw(self):
         detail = self._current
@@ -630,12 +667,15 @@ class BackdateDialog(QDialog):
         result = self.api.withdraw_backdate_request(detail['id'], reason, detail.get('version'))
         self._after(result, 'The request was withdrawn.')
 
-    def _after(self, result, message):
+    def _after(self, result, message, already_toasted=False):
+        from desktop.utils.quiet_ui import action_fail, action_ok
         if not result or result.get('error'):
-            QMessageBox.warning(self, 'Backdating', (result or {}).get('error') or 'The request was not saved.')
+            if not already_toasted:
+                action_fail(self, (result or {}).get('error') or 'The request was not saved.')
             return
         self._reload()
         self._current = result
         self.receipt.setPlainText(receipt_text(result))
         self._set_actions(result)
-        QMessageBox.information(self, 'Backdating', message)
+        if not already_toasted:
+            action_ok(self, message)

@@ -367,11 +367,12 @@ class AdminTab(QWidget):
             payload['current_password'] = password
         res=self.api.update_user(self._uid, payload)
         if res and res.get('success'):
-            QMessageBox.information(self,'Saved','Permissions updated.'); self.refresh()
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, 'Permissions updated.')
+            self.refresh()
             return
-        QMessageBox.warning(
-            self, 'Not Allowed',
-            (res or {}).get('error') or 'The permissions were not saved.')
+        from desktop.utils.quiet_ui import action_fail
+        action_fail(self, (res or {}).get('error') or 'The permissions were not saved.')
 
     def _capabilities(self):
         if not self._uid:
@@ -394,10 +395,12 @@ class AdminTab(QWidget):
             return
         res = self.api.update_user(self._uid, dlg.payload())
         if res and res.get('success'):
-            QMessageBox.information(self, 'Saved', 'Capabilities updated. They apply on the next action.')
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, 'Capabilities updated. They apply on the next action.')
             self.refresh()
             return
-        QMessageBox.warning(self, 'Capabilities', (res or {}).get('error') or 'The permissions were not saved.')
+        from desktop.utils.quiet_ui import action_fail
+        action_fail(self, (res or {}).get('error') or 'The permissions were not saved.')
 
     def _discount_limit(self):
         """Set one person's discount cap. Other people in the same role keep theirs."""
@@ -425,17 +428,24 @@ class AdminTab(QWidget):
         text = (text or '').strip().replace('%', '')
         res = self.api.update_user(self._uid, {'discount_max_pct': text if text else None})
         if res and res.get('success'):
-            QMessageBox.information(self, 'Saved', 'Discount limit updated.')
+            from desktop.utils.quiet_ui import action_ok
+            action_ok(self, 'Discount limit updated.')
             self.refresh()
             return
-        QMessageBox.warning(self, 'Discount limit', (res or {}).get('error') or 'The limit was not saved.')
+        from desktop.utils.quiet_ui import action_fail
+        action_fail(self, (res or {}).get('error') or 'The limit was not saved.')
 
     def _reset_pw(self):
         if not self._uid: return
         pw,ok=QInputDialog.getText(self,'Reset Password','New password:',QLineEdit.Password)
         if ok and len(pw)>=6:
             res=self.api.update_user(self._uid,{'password':pw})
-            if res and res.get('success'): QMessageBox.information(self,'Done','Password reset.')
+            if res and res.get('success'):
+                from desktop.utils.quiet_ui import action_ok
+                action_ok(self, 'Password reset.')
+            else:
+                from desktop.utils.quiet_ui import action_fail
+                action_fail(self, (res or {}).get('error') or 'The password was not reset.')
     def _toggle(self):
         if not self._uid: return
         if not require_permission(self.user, 'users.delete', self):
@@ -481,10 +491,13 @@ class AdminTab(QWidget):
         if dlg.exec_()==QDialog.Accepted:
             res=self.api.create_user(dlg.data())
             if res and res.get('success'):
+                from desktop.utils.quiet_ui import action_ok
+                action_ok(self, 'Account created.')
                 self.refresh()
             else:
                 err = (res or {}).get('error') or 'Failed. Username may already exist.'
-                QMessageBox.critical(self, 'Error', err)
+                from desktop.utils.quiet_ui import action_fail
+                action_fail(self, err)
     def _load_audit(self):
         try:
             if not self.api.can_view_audit():

@@ -1,10 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { GET, POST } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 
 export const Route = createFileRoute("/bulk-products")({
@@ -65,10 +65,10 @@ function BulkProductsPage() {
     }),
     onSuccess: (res) => {
       if (!res?.success) {
-        toast.error(res?.error || "The products were not saved.");
+        notifyError(res?.error || "The products were not saved.");
         return;
       }
-      toast.success(`Saved ${res.updated || 0} product(s).`);
+      notifySuccess(`Saved ${res.updated || 0} product(s).`);
       setDraft({});
       void qc.invalidateQueries({ queryKey: ["bulk-products"] });
     },
@@ -86,9 +86,10 @@ function BulkProductsPage() {
       ids: selected, active,
     });
     if (!res?.success) {
-      toast.error(res?.error || "The products were not updated.");
+      notifyError(res?.error || "The products were not updated.");
       return;
     }
+    notifySuccess(active ? "Products restored." : "Products archived.");
     setSelected([]);
     void qc.invalidateQueries({ queryKey: ["bulk-products"] });
   }
@@ -109,10 +110,10 @@ function BulkProductsPage() {
     const text = await file.text();
     const res = await POST<{ success?: boolean; error?: string; updated?: number }>("/products/bulk/import", { csv: text });
     if (!res?.success) {
-      toast.error(res?.error || "The CSV was not imported.");
+      notifyError(res?.error || "The CSV was not imported.");
       return;
     }
-    toast.success(`Imported ${res.updated || 0} product(s).`);
+    notifySuccess(`Imported ${res.updated || 0} product(s).`);
     void qc.invalidateQueries({ queryKey: ["bulk-products"] });
   }
 

@@ -2,11 +2,11 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Save, Store, Palette, SlidersHorizontal } from "lucide-react";
-import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { Button, Card, Input, PageHeader } from "@/components/ui-kit";
 import { useTheme, type ThemeVariant } from "@/components/theme";
 import { GET, POST, PUT } from "@/lib/api";
+import { notifyError, notifySuccess } from "@/lib/action-feedback";
 import { useAuth } from "@/lib/auth";
 import { DEFAULT_PREFS, loadPrefs, savePrefs, type DashboardPrefs } from "@/lib/prefs";
 import { WHEEL_DEFAULTS } from "@/lib/wheel-steps";
@@ -205,7 +205,7 @@ function Settings() {
       job = created?.command || null;
       if (!created?.success || !job?.id) {
         setPrintBusy(false);
-        toast.error(created?.error || "The till request was not accepted.");
+        notifyError(created?.error || "The till request was not accepted.");
         return;
       }
       setPrintJob(job);
@@ -357,14 +357,14 @@ function Settings() {
       return res;
     },
     onSuccess: () => {
-      toast.success("Settings saved");
+      notifySuccess("Settings saved");
       setDirty(false);
       qc.invalidateQueries({ queryKey: ["settings"] });
       qc.invalidateQueries({ queryKey: ["settings-meta"] });
       qc.invalidateQueries({ queryKey: ["settings-history"] });
     },
     onError: (error: Error & { conflict?: boolean }) => {
-      toast.error(error.message);
+      notifyError(error.message);
       if (error.conflict) qc.invalidateQueries({ queryKey: ["settings-meta"] });
     },
   });
@@ -787,9 +787,9 @@ function Settings() {
             {canSave ? (
               <Button type="button" variant="secondary" onClick={() => {
                 void saveVisuals().then((res) => {
-                  if (!res?.success) toast.error(res?.error || "Category visuals were not saved.");
+                  if (!res?.success) notifyError(res?.error || "Category visuals were not saved.");
                   else {
-                    toast.success("Category visuals saved");
+                    notifySuccess("Category visuals saved");
                     qc.invalidateQueries({ queryKey: ["category-visuals"] });
                   }
                 });

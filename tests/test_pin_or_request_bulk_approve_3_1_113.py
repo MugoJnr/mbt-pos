@@ -484,8 +484,20 @@ class QtTests(BulkApproveTests):
                 patch.object(QMessageBox, "warning") as warned, \
                 patch.object(QMessageBox, "information") as informed:
             dialog._bulk_approve("filtered")
-        shown = (warned.call_args or informed.call_args)[0][2]
-        self.assertIn("Approved 1 of 2", shown)
+        from PyQt5.QtTest import QTest
+        for _ in range(80):
+            QTest.qWait(50)
+            if not getattr(dialog, "_busy", False):
+                break
+        from desktop.utils.ui_polish import ToastNotification
+        from PyQt5.QtWidgets import QLabel
+        texts = " ".join(
+            label.text()
+            for toast in list(ToastNotification._active)
+            for label in toast.findChildren(QLabel)
+        )
+        self.assertIn("Approved 1 of 2", texts)
+        self.assertNotIn("✓ ✓", texts)
         self.assertEqual(dialog.approve_all_btn.text(), "Approve all pending (4)")
         dialog._timer.stop()
         dialog.deleteLater()
